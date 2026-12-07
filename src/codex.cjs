@@ -1,0 +1,626 @@
+'use strict';
+
+const { EventEmitter } = require('node:events');
+const { spawn, execFile } = require('node:child_process');
+const { createInterface } = require('node:readline');
+const { access } = require('node:fs/promises');
+const path = require('node:path');
+const { promisify } = require('node:util');
+const runFile = promisify(execFile);
+
+// JSON-RPC 只走子进程的管道。不要开放网络监听，也不要自行寻找或转发登录令牌。
+// 优先使用当前用户安装的桌面版二进制；商店更新会换目录，故不记录版本化路径。
+async function findBinary(given) {
+  // 环境覆盖只接受实际存在的文件；过期安装路径不阻断其他发现方式。
+  const override = process.env.SUMMON_CODEX_BINARY;
+  if (override) {
+    try {
+      if ((await require('node:fs/promises').stat(override)).isFile()) {
+        await access(override, require('node:fs').constants.X_OK);
+        return path.resolve(override);
+      }
+    } catch { /* 继续查找当前安装。 */ }
+  }
+  if (given) return given;
+  if (process.platform === 'win32') {
+    try {
+      const { stdout } = await runFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); (Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1).InstallLocation'],
+      { windowsHide: true, timeout: 10000 });
+      if (stdout.trim()) {
+        const exe = path.join(stdout.trim(), 'app', 'resources', 'codex.exe');
+        await access(exe);
+        return exe;
+      }
+    } catch { /* 不是商店安装时使用 CLI 的标准 PATH 入口。 */ }
+    return 'codex.exe';
+  }
+  if (process.platform === 'darwin') {
+    const exe = '/Applications/Codex.app/Contents/Resources/codex';
+    try { await access(exe); return exe; } catch { /* 独立安装的 CLI 仍可通过 PATH 发现。 */ }
+  }
+  return 'codex';
+}
+
+// 这是在 Codex 原有工具之外新增的工具；不替换用户原有的技能、插件或初始化指令。
+const ASK = 'summon_ask_parent';
+const ASK_TOOL = {
+  type: 'function', name: ASK, description:
+    'Ask the supervising Antigravity conversation a question and wait for its answer. Use when a missing choice or fact blocks your delegated task. Never ask for credentials here.',
+  inputSchema: { type: 'object', properties: {
+    question: { type: 'string', description: 'One specific question, with enough context to answer.' },
+    options: { type: 'array', items: { type: 'string' }, description: 'Optional suggested answers.' }
+  }, required: ['question'], additionalProperties: false }
+};
+// 这两个工具只接收资料字段，不接受父会话、路径或权限参数。
+const READ_CONTEXT = 'summon_read_context', PUBLISH_NOTE = 'summon_publish_note';
+const CONTEXT_TOOLS = [
+  { name:READ_CONTEXT, description:'List the current parent conversation’s shared context, or read one entry by id or key.',
+    inputSchema:{type:'object',properties:{id:{type:'string'},key:{type:'string'}},additionalProperties:false} },
+  { name:PUBLISH_NOTE, description:'Publish a short collaboration finding or interface contract to the current parent conversation. Never include credentials or private keys.',
+    inputSchema:{type:'object',properties:{title:{type:'string'},content:{type:'string',maxLength:12000},key:{type:'string'},
+      tags:{type:'array',items:{type:'string'}}},required:['title','content'],additionalProperties:false} },
+].map(tool => ({type:'function',...tool}));
+const STORE_WARNING = '商店版 Codex 缺少 Windows 包身份，无法使用只读或工作区沙箱。请安装独立 Codex CLI 后重连。';
+// 用单独的“应用说明”字段表达协作约定；用户交办的原文保持原样，也不替换本机
+// AGENTS.md、技能或用户自己配置的 developerInstructions。
+const DELEGATION_CONTEXT = {
+  'antigravity-summon:workflow': {
+    kind: 'application',
+    value: 'Antigravity supervises this delegated task. When work has a meaningful milestone or blocker, give a concise progress update. If a decision or fact from your supervisor is required, call summon_ask_parent and wait for its answer instead of ending your turn with a question. Never request credentials through this tool.'
+  }
+};
+const PERMISSIONS = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+// 即使增量早于 item/started，也不能把命令、计划或思考摘要误当成最终回复。
+const DELTAS = new Map([['item/agentMessage/delta','message'],['item/plan/delta','plan'],
+  ['item/commandExecution/outputDelta','tool'],['item/fileChange/outputDelta','tool'],['item/reasoning/summaryTextDelta','progress']]);
+const APPROVALS = new Set(['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval']);
+const uniq = values => [...new Set(values)].sort();
+const printable = value => typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value);
+
+// 额度按窗口长度分类，不能假定 primary 一定是五小时，更不能把“没有返回”显示成零。
+function windows(pool = {}, prior, credits) {
+  // 全量读取从空窗口开始；推送则以已知窗口作基线，缺失百分比不是 0%。
+  const result = { fiveHour: null, weekly: null, ...prior,
+    limitId: pool.limitId ?? prior?.limitId ?? null,
+    planType: pool.planType || prior?.planType || null,
+    ordinaryUsageAllowed: pool.ordinaryUsageAllowed ?? prior?.ordinaryUsageAllowed ?? null,
+    resetCreditsCount: prior?.resetCreditsCount ?? null,
+    extraWindows: [...(prior?.extraWindows || [])] };
+  if ((typeof credits === 'number' || (typeof credits === 'string' && credits.trim())) && Number.isFinite(Number(credits)))
+    result.resetCreditsCount = Number(credits);
+  for (const slot of ['primary', 'secondary']) {
+    const w = pool[slot];
+    if (!w) continue;
+    const mins = w.windowDurationMins ?? [prior?.fiveHour, prior?.weekly, ...result.extraWindows].find(x => x?.slot === slot)?.windowDurationMins;
+    if (!Number.isFinite(mins) || mins <= 0) continue;
+    const key = mins === 300 ? 'fiveHour' : mins === 10080 ? 'weekly' : null;
+    const index = result.extraWindows.findIndex(x => x.windowDurationMins === mins);
+    const old = key ? result[key] : result.extraWindows[index];
+    const usedPercent = Number.isFinite(w.usedPercent) ? w.usedPercent : old?.usedPercent;
+    if (!Number.isFinite(usedPercent)) continue;
+    const value = { usedPercent, remainingPercent: Math.max(0, Math.min(100, Math.round((100-usedPercent)*10)/10)),
+      windowDurationMins: mins, resetsAt: Number.isFinite(w.resetsAt)
+        ? (w.resetsAt < 1e11 ? w.resetsAt * 1000 : w.resetsAt) : old?.resetsAt ?? null, slot };
+    if (key) result[key] = value;
+    else if (index < 0) result.extraWindows.push(value);
+    else result.extraWindows[index] = value;
+  }
+  return result;
+}
+
+// Win32 包身份由进程决定，不能把二进制恰好位于 WindowsApps 当成已有身份。
+// 直接查询当前 Node 进程；只有明确返回无包身份（15700）才作诊断。
+async function binaryDetails(exe) {
+  // PATH 后备入口也记录为真实路径（含符号链接目标），方便定位具体安装版本。
+  const candidates = path.basename(exe) === exe
+    ? (process.env.PATH || '').split(path.delimiter).filter(Boolean).map(dir => path.resolve(dir,exe))
+    : [exe];
+  for (const candidate of candidates) {
+    try {
+      await access(candidate, require('node:fs').constants.X_OK);
+      if (!(await require('node:fs/promises').stat(candidate)).isFile()) continue;
+      exe = await require('node:fs/promises').realpath(candidate);
+      break;
+    } catch { /* 未命中，继续按 PATH 顺序查找。 */ }
+  }
+  const info = { path: exe, isWindowsStorePackage: process.platform === 'win32' && /[\\/]WindowsApps[\\/]/i.test(exe), sandboxNotice: null };
+  if (info.isWindowsStorePackage) {
+    const script = `Add-Type -Name Package -Namespace Summon -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll", ExactSpelling=true, CharSet=System.Runtime.InteropServices.CharSet.Unicode)] public static extern int GetPackageFullName(System.IntPtr h, ref uint n, System.Text.StringBuilder s);'; $n=[uint32]0; [Summon.Package]::GetPackageFullName((Get-Process -Id ${process.pid}).Handle,[ref]$n,$null)`;
+    try {
+      const {stdout} = await runFile('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],{windowsHide:true,timeout:4000});
+      if (stdout.trim() === '15700') info.sandboxNotice = STORE_WARNING;
+    } catch { /* 无法确认身份时不误报。 */ }
+  }
+  return info;
+}
+
+// 标准 MCP 表单只有基础类型。保留字段名及选项的真实值；连接器收到的数字与布尔值
+// 不能是字符串。专用桌面表单、密钥和浏览器验证留在连接器自身的受信界面。
+function formQuestions(schema) {
+  return Object.entries(schema?.properties || {}).map(([id, f]) => {
+    const choices = f.oneOf || f.anyOf || f.items?.anyOf;
+    const options = f.enum || f.items?.enum || choices?.map(v => v.const) || (f.type === 'boolean' ? ['true','false'] : []);
+    return { id, text: [f.title || id, f.description].filter(Boolean).join('：'), options, optional: !(schema.required || []).includes(id) };
+  });
+}
+
+function formValue(f, values) {
+  const raw = values[0], allowed = f.enum || f.items?.enum || (f.oneOf || f.items?.anyOf)?.map(o => o.const);
+  if (allowed && values.some(v => !allowed.includes(v))) throw new Error('请选择表单列出的选项。');
+  if (f.type === 'array') return values;
+  if (f.type === 'boolean') {
+    if (!['true','false'].includes(raw)) throw new Error('布尔字段请选择 true 或 false。');
+    return raw === 'true';
+  }
+  if (f.type === 'number' || f.type === 'integer') {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || (f.type === 'integer' && !Number.isInteger(n))) throw new Error('请输入有效数字。');
+    if (n < (f.minimum ?? -Infinity) || n > (f.maximum ?? Infinity)) throw new Error('数字不在表单允许范围内。');
+    return n;
+  }
+  return raw;
+}
+
+// 只展示公开摘要，不订阅原始推理或把 MCP 的二进制结果直接塞进面板。
+function presentItem(i) {
+  const fields = (kind, title, text = '') => ({ kind, title, text: printable(text) });
+  switch (i.type) {
+    case 'userMessage': case 'hookPrompt': return null;
+    case 'reasoning': return fields('progress', '思考摘要', (i.summary || []).join('\n'));
+    case 'agentMessage': return fields(i.phase === 'commentary' ? 'progress' : 'message', i.phase === 'commentary' ? '进展' : 'Codex', i.text);
+    case 'plan': return fields('plan', '工作计划', i.text);
+    case 'commandExecution': return fields('tool', i.command || '运行命令', i.aggregatedOutput);
+    case 'fileChange': return fields('tool', '修改文件', i.changes?.map(c => c.path).join('\n'));
+    case 'mcpToolCall': return fields('tool', [i.server, i.tool].filter(Boolean).join(' · '), i.error?.message || i.result?.content?.filter(x => x.type === 'text').map(x => x.text).join('\n') || '');
+    case 'dynamicToolCall': return fields('tool', i.tool === ASK ? '询问反重力' : i.tool, i.contentItems?.filter(x => x.type === 'inputText').map(x => x.text).join('\n'));
+    case 'webSearch': return fields('tool', '搜索网页', i.query);
+    case 'functionCallOutput': return fields('tool', i.name || '工具结果', typeof i.output === 'string' ? i.output : '');
+    case 'contextCompaction': return fields('progress', '压缩上下文');
+    case 'subAgentActivity': return fields('progress', '子代理活动', i.kind);
+    case 'collabAgentToolCall': return fields('tool', i.tool || '协作工具');
+    default: return fields('tool', i.type, i.path || '');
+  }
+}
+
+class CodexClient extends EventEmitter {
+  constructor({ binary, spawnProcess = spawn } = {}) {
+    super();
+    this.binary = binary;
+    // 允许离线测试替换管道对端；生产仍直接启动真实二进制，不经过 shell。
+    this.spawnProcess = spawnProcess;
+    this.pending = new Map();
+    this.starting = new Map();
+    this.questions = new Map();
+    this.owned = new Set();
+    this.contextHandlers = new Map();
+    this.releasing = new Map();
+    this.nextId = 1;
+    this.lastLimits = windows();
+    this.limitsGen = 0;
+    this.child = null;
+    this.connecting = null;
+    this.closed = false;
+    this.connection = {status:'idle',binaryPath:null,binaryKind:null,pid:null,connectedAt:null,
+      lastActivityAt:null,lastError:null,lastErrorAt:null,reconnectCount:0,sandboxWarning:null};
+  }
+
+  event(type, fields) { this.emit('event', { type, at: Date.now(), ...fields }); }
+
+  statusSnapshot() { return {...this.connection}; }
+
+  _status(patch) {
+    Object.assign(this.connection,patch);
+    this.emit('status');
+  }
+
+  _sandboxWarning(reason) {
+    if (/\b15700\b|APPMODEL_ERROR_NO_PACKAGE|no package identity|does not have a package identity/i.test(reason)
+      && this.connection.sandboxWarning !== STORE_WARNING) this._status({sandboxWarning:STORE_WARNING});
+  }
+
+  _connectionError(status, reason) {
+    this._sandboxWarning(reason);
+    this._status({status,lastError:reason,lastErrorAt:Date.now()});
+  }
+
+  async connect() { return this.restarting || this._ensureConnection(); }
+
+  async _ensureConnection(manual = false) {
+    if (this.closed) throw new Error('Codex 连接已经关闭。');
+    if (!this.connecting) {
+      const reconnectCount = this.connection.reconnectCount + Number(!!this.attempted || manual);
+      this.attempted = true;
+      const attempt = this._connect().catch(err => {
+        if (this.connecting === attempt) {
+          this.connecting = null;
+          if (!this.closed) this._connectionError('error',err.message);
+        }
+        throw err;
+      });
+      this.connecting = attempt;
+      this._status({status:'connecting',reconnectCount});
+    }
+    return this.connecting;
+  }
+
+  async _connect() {
+    const exe = await findBinary(this.binary);
+    if (this.closed) throw new Error('Codex 连接已经关闭。');
+    this.binaryInfo = await binaryDetails(exe);
+    if (this.closed) throw new Error("Codex 连接已经关闭。");
+    this._status({binaryPath:this.binaryInfo.path,binaryKind:this.binaryInfo.isWindowsStorePackage ? 'store'
+      : (this.binary || (process.env.SUMMON_CODEX_BINARY && path.resolve(process.env.SUMMON_CODEX_BINARY) === exe)) ? 'custom' : 'standalone',
+      sandboxWarning:this.binaryInfo.sandboxNotice});
+    const child = this.spawnProcess(exe, ['app-server', '--listen', 'stdio://'], {
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, shell: false
+    });
+    this.child = child;
+    this._status({pid:child.pid ?? null});
+    // 保持 stderr 畅通；只留启动诊断的末尾，不写进会话历史。
+    let diagnostic = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', b => { diagnostic = (diagnostic + b).slice(-2048); });
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    lines.on('line', line => {
+      if (child !== this.child || !line.trim()) return;
+      let message;
+      try { message = JSON.parse(line); } catch { this._lost(child, 'Codex 返回了无效的 JSON 行。'); return; }
+      this._receive(message);
+    });
+    child.once('error', err => this._lost(child, '无法启动 Codex：' + err.message));
+    child.stdin.on('error', err => this._lost(child, 'Codex 管道已断开：' + err.message));
+    child.once('close', (code, signal) => this._lost(child, 'Codex 已断开（' + (signal || code) + '）' +
+      (diagnostic ? '：' + diagnostic.trim().split(/\r?\n/).at(-1) : '。')));
+    try {
+      const result = await this._rpc('initialize', { clientInfo: { name: 'antigravity_summon_hud', title: 'agy召唤符', version: '1.0.0' },
+        capabilities: { experimentalApi: true, requiredHumanApproval: true, requestAttestation: false } });
+      this._write({ method: 'initialized' });
+      this._status({status:'connected',connectedAt:Date.now()});
+      this.event('connected');
+      return result;
+    } catch (err) {
+      this._lost(child, err.message);
+      throw err;
+    }
+  }
+
+  _lost(child, reason, graceful = false) {
+    if (this.child !== child) return;
+    const duringHandshake = this.connection.status === 'connecting';
+    this.child = null;
+    this.connecting = null;
+    this.owned.clear();
+    this.contextHandlers.clear();
+    this.releasing.clear();
+    this.questions.clear();
+    for (const gate of this.starting.values()) gate.reject(new Error(reason));
+    this.starting.clear();
+    for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error(reason)); }
+    this.pending.clear();
+    if (child && child.exitCode == null && !child.killed) {
+      // 正常停止先关闭输入，让 app-server 有机会刷新磁盘历史并退出子工具。
+      if (graceful && !child.stdin.destroyed) {
+        child.stdin.end();
+        const timeout = setTimeout(() => { if (child.exitCode == null) child.kill(); }, 3000);
+        timeout.unref();
+        child.once('close', () => clearTimeout(timeout));
+      } else child.kill();
+    }
+    this.connection.pid = null;
+    if (graceful) this._status({status:'disconnected'});
+    else this._connectionError(duringHandshake ? 'error' : 'disconnected',reason);
+    if (!this.closed) this.event('disconnect', { error: reason });
+  }
+
+  // 只查管道是否应答，不刷新登录令牌、不启动模型，也不碰当前轮次。
+  async healthCheck() {
+    try {
+      await this.connect();
+      const child = this.child;
+      try { await this._rpc('account/read',{refreshToken:false},5000); }
+      catch (err) {
+        if (child && this.child === child) this._connectionError('error',err.message);
+        throw err;
+      }
+      if (this.child === child && this.connection.status !== 'connected') this._status({status:'connected'});
+    } catch { /* 诊断通过快照交付；连接失败的原因已记录。 */ }
+    return this.statusSnapshot();
+  }
+
+  async reconnect({force = false} = {}) {
+    if (this.closed) throw new Error('Codex 连接已经关闭。');
+    if (this.restarting) return this.restarting;
+    if (!force && (this.connection.status === 'connected' || this.owned.size || this.starting.size)) return this.healthCheck();
+    // 正在握手的连接直接复用；强制重连时先等它结束，保证只有一个子进程所有者。
+    const pending = this.connecting;
+    const restart = Promise.resolve().then(async () => {
+      if (this.connection.status === 'connecting') {
+        if (!force) { await pending; return; }
+        // 已经起了子进程即可中止握手；若还在查找二进制，等启动流程交出句柄。
+        if (!this.child) await pending?.catch(() => {});
+      }
+      if (this.closed) return;
+      if (this.child) {
+        const child = this.child;
+        const exited = new Promise(resolve => child.once('close',resolve));
+        this._lost(child,'用户手动重连 Codex，原轮次已中断。',true);
+        await exited;
+      }
+      await this._ensureConnection(true);
+    }).catch(() => { /* 握手失败已写入状态，保留明确的错误给 HUD。 */ })
+      .then(() => this.statusSnapshot()).finally(() => { this.restarting = null; });
+    this.restarting = restart;
+    return restart;
+  }
+
+  _write(frame) {
+    if (!this.child?.stdin.writable) throw new Error('Codex 未连接。');
+    this.child.stdin.write(JSON.stringify(frame) + '\n');
+    this.connection.lastActivityAt = Date.now();
+  }
+
+  _rpc(method, params, timeoutMs = 90000) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      // 超时不会自动重发 turn/start；Codex 可能已接收，重试会派出两遍任务。
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error('Codex 请求超时：' + method)); }, timeoutMs);
+      timer.unref?.();
+      this.pending.set(id, { resolve, reject, timer });
+      try { this._write({ id, method, params }); }
+      catch (err) { this.pending.delete(id); clearTimeout(timer); reject(err); }
+    });
+  }
+
+  _receive(frame) {
+    this.connection.lastActivityAt = Date.now();
+    if (frame.id != null && !frame.method) {
+      const p = this.pending.get(frame.id);
+      if (!p) return;
+      this.pending.delete(frame.id);
+      clearTimeout(p.timer);
+      if (frame.error) {
+        const reason = frame.error.message || printable(frame.error);
+        this._sandboxWarning(reason);
+        p.reject(new Error(reason));
+      }
+      else p.resolve(frame.result);
+      return;
+    }
+    const { method, params: p = {} } = frame;
+    if (frame.id != null) { this._request(frame); return; }
+    if (method === 'account/rateLimits/updated') {
+      // 多种独立模型池可能交错推送；不把其它池的已用比例误当作账户主额度。
+      const pool = p.rateLimits;
+      if (pool?.limitId !== (this.limitId || 'codex')) {
+        if (pool?.limitId == null && this.limitId) this.event('limitsStale');
+        return;
+      }
+      this.limitsGen++;
+      this.limitId = pool.limitId;
+      this.lastLimits = windows(pool, this.lastLimits);
+      this.event('limits', { limits: { ...this.lastLimits } });
+      return;
+    }
+    if (!p.threadId || !this.owned.has(p.threadId)) return;
+    const ids = { threadId: p.threadId, turnId: p.turnId || p.turn?.id };
+    if (method === 'turn/started' || method === 'turn/completed') {
+      this.starting.get(p.threadId)?.resolve(ids.turnId);
+      if (method === 'turn/started') return;
+    }
+    if (method === 'item/started' || method === 'item/completed') {
+      const i = p.item, view = presentItem(i);
+      if (view) this.event('item', { ...ids, itemId: i.id, ...view, phase: method === 'item/started' ? 'started' : 'completed',
+        status: i.status, startedAt:i.startedAtMs, completedAt:i.completedAtMs,
+        durationMs: i.durationMs ?? (i.completedAtMs != null && i.startedAtMs != null ? i.completedAtMs - i.startedAtMs : null) });
+    } else if (DELTAS.has(method)) {
+      this.event('delta', { ...ids, itemId: p.itemId, text: p.delta, kind:DELTAS.get(method) });
+    } else if (method === 'item/mcpToolCall/progress') {
+      this.event('delta', { ...ids, itemId: p.itemId, text: p.message + '\n',kind:'tool' });
+    } else if (method === 'turn/plan/updated') {
+      this.event('item', { ...ids, itemId: 'plan:' + ids.turnId, phase: 'completed', kind:'plan', title:'任务计划',
+        text: [p.explanation, ...(p.plan || []).map(s => (s.status === 'completed' ? '✓ ' : '· ') + s.step)].filter(Boolean).join('\n') });
+    } else if (method === 'thread/tokenUsage/updated') {
+      const u = p.tokenUsage;
+      this.event('usage', { ...ids, used: u.last.totalTokens, total: u.total.totalTokens, window: u.modelContextWindow });
+    } else if (method === 'serverRequest/resolved') {
+      const id = String(p.requestId);
+      if (this.questions.delete(id)) this.event('questionResolved', { ...ids, requestId: id });
+    } else if (method === 'turn/completed') {
+      for (const [id, q] of this.questions) if (q.params.threadId === p.threadId && q.params.turnId === ids.turnId) this.questions.delete(id);
+      this.releaseThread(p.threadId);
+      this.event('done', { ...ids, status: p.turn.status, error: p.turn.error?.message || undefined });
+    } else if (method === 'error' && p.willRetry) {
+      this.event('item', { ...ids, itemId: 'retry:' + ids.turnId, kind: 'progress', title: 'Codex 正在重试', text: p.error?.message || '', phase: 'completed' });
+    }
+  }
+
+  _request(frame) {
+    const { id, method, params: p = {} } = frame;
+    const reject = msg => this._write({ id, error: { code: -32601, message: msg } });
+    if (!this.owned.has(p.threadId)) { reject('This client does not own the requested thread.'); return; }
+    if (method === 'item/tool/call' && (p.tool === READ_CONTEXT || p.tool === PUBLISH_NOTE)) {
+      const handle = this.contextHandlers.get(p.threadId);
+      if (!handle) { reject('Shared context is not enabled for this task.'); return; }
+      // 资料操作在同一个事件循环内提交，不创建 questions，也不切换任务状态。
+      let result;
+      try { result = { success:true, contentItems:[{type:'inputText',text:JSON.stringify(handle(p.tool,p.arguments))}] }; }
+      catch (err) { result = {success:false,contentItems:[{type:'inputText',text:err.message}]}; }
+      this._write({id,result});
+      return;
+    }
+    let questions, options = [], kind = 'question', text, humanOnly = false;
+    if (method === 'item/tool/call' && p.tool === ASK) {
+      text = p.arguments?.question;
+      options = Array.isArray(p.arguments?.options) ? p.arguments.options.filter(x => typeof x === 'string') : [];
+      if (typeof text !== 'string' || !text.trim()) { reject('A non-empty question is required.'); return; }
+    } else if (method === 'item/tool/requestUserInput') {
+      if (p.questions.some(q => q.isSecret)) { reject('Secret input must be entered in the originating service, not in chat history.'); return; }
+      questions = p.questions.map(q => ({ id: q.id, text: q.question, options: (q.options || []).map(o => o.label) }));
+      text = questions.map(q => q.text).join('\n');
+      if (questions.length === 1) options = questions[0].options;
+    } else if (APPROVALS.has(method)) {
+      kind = 'approval';
+      options = ['accept', 'decline'].filter(x => !p.availableDecisions || p.availableDecisions.includes(x));
+      text = [p.reason, p.command, p.grantRoot, p.cwd, printable(p.permissions || p.additionalPermissions)].filter(Boolean).join('\n') || 'Codex 请求本次执行许可';
+    } else if (method === 'mcpServer/elicitation/request' && p.mode === 'form') {
+      // 这是连接器向本人收集的输入，不允许负责人代理替用户完成确认或填写。
+      humanOnly = true;
+      questions = formQuestions(p.requestedSchema);
+      text = [p.serverName, p.message, ...questions.map(q => q.text)].filter(Boolean).join('\n');
+      if (!questions.length) { kind = 'approval'; options = ['accept','decline']; }
+      else if (questions.length === 1) options = questions[0].options;
+    } else if (method === 'mcpServer/elicitation/request') {
+      // URL 中可能含短期登录票据，不把链接写入永久历史，也不假装已完成浏览器核验。
+      this._write({ id, result: { action: 'decline', content: null, _meta: null } });
+      this.event('item', { threadId: p.threadId, turnId: p.turnId, itemId: 'mcp-request:' + id, kind: 'progress', phase: 'completed',
+        title: '连接器需要额外输入', text: '请在 ' + p.serverName + ' 原有界面完成授权或表单后重试。' });
+      return;
+    } else { reject('Unsupported client request: ' + method); return; }
+    const key = String(id);
+    this.questions.set(key, { ...frame, questions, options, kind });
+    this.event('question', { threadId: p.threadId, turnId: p.turnId, requestId: key, text, kind, options, questions, humanOnly });
+  }
+
+  // 尚未发出 turn/start 时没有完成事件，由调度器主动退订。
+  releaseThread(threadId) {
+    // 解除订阅后 Codex 自己回收闲置线程；磁盘历史不动。迅速续聊时先等退订，
+    // 避免迟到的旧请求把新一轮实时通知也关掉。
+    this.owned.delete(threadId);
+    this.contextHandlers.delete(threadId);
+    const releasing = this._rpc('thread/unsubscribe', { threadId }).catch(err => {
+      if (this.child) this.emit('diagnostic', '释放闲置线程失败：' + err.message);
+    }).finally(() => {
+      if (this.releasing.get(threadId) === releasing) this.releasing.delete(threadId);
+    });
+    this.releasing.set(threadId, releasing);
+    return releasing;
+  }
+
+  async open({ threadId, cwd, model, permission = 'danger-full-access', contextTool }) {
+    if (!PERMISSIONS.has(permission)) throw new Error('未知的 Codex 访问权限。');
+    await this.connect();
+    if (threadId) await this.releasing.get(threadId);
+    const params = { cwd, model: model || undefined, sandbox: permission,
+      approvalPolicy: permission === 'workspace-write' ? 'on-request' : 'never' };
+    const result = threadId ? await this._rpc('thread/resume', { ...params, threadId, excludeTurns: true })
+      : await this._rpc('thread/start', { ...params, dynamicTools: contextTool ? [ASK_TOOL,...CONTEXT_TOOLS] : [ASK_TOOL] });
+    this.owned.add(result.thread.id);
+    if (contextTool) this.contextHandlers.set(result.thread.id,contextTool);
+    return { threadId: result.thread.id, model: result.model };
+  }
+
+  async turn(threadId, text, { effort, model, sharedContext } = {}) {
+    if (!this.owned.has(threadId)) throw new Error('请先创建或恢复这个 Codex 会话。');
+    if (typeof text !== 'string' || !text.trim()) throw new Error('任务内容不能为空。');
+    if (this.starting.has(threadId)) throw new Error('上一轮请求仍在启动。');
+    // turn/start 的应答只表示“收到”，可能早于真正的 turn/started；此时 Codex
+    // 会拒绝立即中断。等到事件再交付 turnId，启动期间的停止就不会误伤或丢失。
+    let timer;
+    const started = new Promise((resolve,reject) => {
+      this.starting.set(threadId,{resolve,reject});
+      timer = setTimeout(() => reject(new Error('Codex 未发送本轮启动通知。')),90000);
+      timer.unref();
+    });
+    try {
+      // 应用上下文和原始用户输入分开发送；无引用时协议形状与原来一致。
+      const additionalContext = sharedContext ? {...DELEGATION_CONTEXT,'antigravity-summon:shared-context':{
+        kind:'application',value:sharedContext}} : DELEGATION_CONTEXT;
+      const [r, startedId] = await Promise.all([this._rpc('turn/start', { threadId, input: [{ type: 'text', text, text_elements: [] }],
+        effort: effort || undefined, model: model || undefined, additionalContext }), started]);
+      if (startedId !== r.turn.id) throw new Error('Codex 确认的轮次与启动事件不符。');
+      return { turnId: r.turn.id };
+    } finally {
+      clearTimeout(timer);
+      this.starting.delete(threadId);
+    }
+  }
+
+  async interrupt(threadId, turnId) {
+    if (!this.owned.has(threadId) || !turnId) throw new Error('该轮任务没有在当前连接运行。');
+    await this._rpc('turn/interrupt', { threadId, turnId });
+  }
+
+  async answer(threadId, requestId, text, answers) {
+    const key = String(requestId), q = this.questions.get(key);
+    if (!q || q.params.threadId !== threadId) throw new Error('这个问题已经过期或不属于此会话。');
+    let result;
+    if (q.kind === 'approval') {
+      if (!q.options.includes(text)) throw new Error('请选择这次请求列出的审批决定。');
+      if (q.method === 'mcpServer/elicitation/request') {
+        result = { action: text, content: text === 'accept' ? {} : null, _meta: null };
+      } else if (q.method === 'item/permissions/requestApproval') {
+        const permissions = text === 'accept' ? Object.fromEntries(Object.entries(q.params.permissions).filter(([,v]) => v != null)) : {};
+        result = { permissions, scope: 'turn' };
+      } else result = { decision: text };
+    } else if (q.questions) {
+      const form = q.method === 'mcpServer/elicitation/request';
+      const mapped = Object.create(null);
+      for (const item of q.questions) {
+        const values = answers?.[item.id] || (q.questions.length === 1 ? [text] : []);
+        if (item.optional && Array.isArray(values) && (!values.length || values.every(v => v == null || v === ''))) continue;
+        if (!Array.isArray(values) || !values.length || values.some(x => typeof x !== 'string' || !x.trim())) throw new Error('请分别回答：' + item.text);
+        mapped[item.id] = form ? formValue(q.params.requestedSchema.properties[item.id],values) : { answers: values };
+      }
+      result = form ? { action: 'accept', content: mapped, _meta: null } : { answers: mapped };
+    } else {
+      if (typeof text !== 'string' || !text.trim()) throw new Error('回复不能为空。');
+      result = { contentItems: [{ type: 'inputText', text }], success: true };
+    }
+    this._write({ id: q.id, result });
+    this.questions.delete(key);
+  }
+
+  async limits() {
+    await this.connect();
+    const gen = ++this.limitsGen;
+    const r = await this._rpc('account/rateLimits/read', {});
+    if (gen !== this.limitsGen) return this.lastLimits;
+    const pool = r.rateLimits || {};
+    this.limitId = pool.limitId;
+    // 账户字段与默认池字段分开返回的版本也保留元数据；其它池不参与合并。
+    this.lastLimits = windows({...pool, planType:pool.planType ?? r.planType,
+      ordinaryUsageAllowed:pool.ordinaryUsageAllowed ?? r.ordinaryUsageAllowed}, undefined,
+      r.rateLimitResetCredits?.availableCount);
+    return { ...this.lastLimits };
+  }
+
+  async _pages(method, params) {
+    const out = [];
+    let cursor;
+    do {
+      const r = await this._rpc(method, { ...params, cursor, limit: 100 });
+      out.push(...r.data);
+      cursor = r.nextCursor;
+    } while (cursor);
+    return out;
+  }
+
+  async capabilities(cwd) {
+    await this.connect();
+    const names = ['models', 'skills', 'plugins', 'tools'];
+    const results = await Promise.allSettled([
+      this._pages('model/list', {}).then(rows => rows.filter(m => !m.hidden).map(m => ({ id: m.model, name: m.displayName, efforts: m.supportedReasoningEfforts.map(e => e.reasoningEffort) }))),
+      this._rpc('skills/list', { cwds: cwd ? [cwd] : [] }).then(r => uniq(r.data.flatMap(g => g.skills.filter(s => s.enabled).map(s => s.name)))),
+      this._rpc('plugin/list', { cwds: cwd ? [cwd] : [] }).then(r => uniq(r.marketplaces.flatMap(g => g.plugins.filter(p => p.installed && p.enabled).map(p => p.name)))),
+      this._pages('mcpServerStatus/list', { detail: 'toolsAndAuthOnly' }).then(rows => uniq(rows.flatMap(s => Object.keys(s.tools || {}).map(t => s.name + '/' + t))))
+    ]);
+    const out = { errors: {}, sandboxNotice: this.binaryInfo?.sandboxNotice ?? null };
+    results.forEach((r, i) => {
+      out[names[i]] = r.status === 'fulfilled' ? r.value : [];
+      if (r.status === 'rejected') out.errors[names[i]] = r.reason.message;
+    });
+    return out;
+  }
+
+  close() {
+    if (this.closePromise) return this.closePromise;
+    this.closed = true;
+    const child = this.child;
+    this.closePromise = child ? new Promise(resolve => child.once('close', resolve)) : this.restarting || Promise.resolve();
+    if (child) this._lost(child, 'Codex 连接已经关闭。',true);
+    return this.closePromise;
+  }
+}
+
+module.exports = { CodexClient, findBinary, binaryDetails };

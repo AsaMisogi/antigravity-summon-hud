@@ -1,0 +1,175 @@
+import { readFile } from 'node:fs/promises';
+import { timingSafeEqual } from 'node:crypto';
+import { homedir } from 'node:os';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { call as ipcCall } from '../../src/client.cjs';
+import actions from '../../host/ui-actions.cjs';
+
+// 源码 host/sidecar 与安装后的 sidecars/panel 都离插件根两层。
+const uiRoot = new URL('../../ui/', import.meta.url);
+const bridgeFile = new URL('./sidecar-bridge.js', import.meta.url);
+const loopback = '(localhost|127\\.0\\.0\\.1|\\[::1\\])';
+const hostPattern = new RegExp('^' + loopback + '(?::([0-9]{1,5}))?$', 'i');
+const originPattern = new RegExp('^https?://' + loopback + '(?::[0-9]{1,5})?$', 'i');
+const header = (req, name) => req?.headers?.get?.(name) ??
+  Object.entries(req?.headers ?? {}).find(([key]) => key.toLowerCase() === name)?.[1];
+
+/** 既防外部域名指回回环地址，也隔开本机其他端口；无 Host 不放行。 */
+export function isLocalHostRequest(req) {
+  const host = header(req, 'host'), origin = header(req, 'origin'), site = header(req, 'sec-fetch-site');
+  const match = typeof host === 'string' && hostPattern.exec(host);
+  if (!match || (match[2] && (+match[2] < 1 || +match[2] > 65535))) return false;
+  if (site != null && site !== 'same-origin' && site !== 'none') return false;
+  if (origin == null) return true;
+  if (typeof origin !== 'string' || !originPattern.test(origin)) return false;
+  try {
+    // SDK 在本机提供 HTTP；Fetch Request 则用自身的协议比较 Origin。
+    const scheme = req.url?.startsWith('https://') ? 'https:' : 'http:';
+    return new URL(origin).origin === new URL(scheme + '//' + host).origin;
+  } catch { return false; }
+}
+
+const assets = new Map([
+  ['/', ['index.html', 'text/html']],
+  ['/style.css', ['style.css', 'text/css']],
+  ['/bridge.js', [null, 'application/javascript']],
+  ['/components.js', ['components.js', 'application/javascript']],
+  ['/app.js', ['app.js', 'application/javascript']]
+]);
+const apiMethods = new Map([['/api/snapshot','POST'], ['/api/action','POST'], ['/api/health','GET']]);
+const result = (status, body, type) => ({status, body, contentType:type + '; charset=utf-8',
+  headers:{'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff'}});
+const json = (status, data) => result(status, JSON.stringify(data), 'application/json');
+const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const validId = value => typeof value === 'string' && value.trim().length > 0;
+const snapshotFields = new Map([
+  ['taskId', validId], ['parentId', validId], ['panelOpened', value => typeof value === 'boolean'],
+  ['since', value => Number.isSafeInteger(value) && value >= 0]
+]);
+function validSnapshot(payload) {
+  return record(payload) && Object.entries(payload).every(([key,value]) => snapshotFields.get(key)?.(value));
+}
+
+// 原样读取 JSON，避免 SDK 将数组或数字并入对象后丢失根类型；长度留出 IPC 封包空间。
+async function readBody(req) {
+  const maxBytes = 480000;
+  if (!/^application\/json(?:\s*;|$)/i.test(header(req, 'content-type') || ''))
+    throw Error('请使用 application/json 请求。');
+  if (req.text) {
+    const text = await req.text();
+    if (Buffer.byteLength(text) > maxBytes) throw Error('请求内容过长。');
+    return JSON.parse(text);
+  }
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of req.iterator({destroyOnReturn:false})) {
+    bytes += chunk.length;
+    if (bytes > maxBytes) throw Error('请求内容过长。');
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
+/** 路由只依赖本地文件与调度函数，离线测试不用启动反重力。 */
+export function createSidecarHandlers({call=ipcCall, uiDir=uiRoot, bridgePath=bridgeFile} = {}) {
+  return async (req) => {
+    if (!isLocalHostRequest(req)) return json(403, {error:'仅接受同源回环请求。'});
+    const pathname = new URL(req.url, 'http://localhost').pathname;
+    if (assets.has(pathname)) {
+      if (req.method !== 'GET') return json(405, {error:'不支持此请求方法。'});
+      const [file,type] = assets.get(pathname);
+      let body;
+      try {
+        body = await readFile(file ? (uiDir instanceof URL ? new URL(file, uiDir) : resolve(uiDir,file)) : bridgePath, 'utf8');
+      } catch (err) {
+        if (err.code === 'ENOENT' && pathname === '/components.js') body = '/* components */';
+        else return json(err.code === 'ENOENT' ? 404 : 500, {error:'无法读取面板资源。'});
+      }
+      // 只给 Sidecar 页面装载宿主预加载器。MCP 的同一份 HTML 不依赖外部脚本。
+      if (pathname === '/') body = body.replace(/<\/head>/i, '<script src="/preload.js"></script></head>');
+      return result(200, body, type);
+    }
+    if (!apiMethods.has(pathname)) return json(404, {error:'没有此面板接口。'});
+    if (req.method !== apiMethods.get(pathname)) return json(405, {error:'不支持此请求方法。'});
+    if (pathname === '/api/health') {
+      try {
+        // 只看守护进程基础状态；探测本身不启动守护进程或模型。
+        return json(200, {sidecar:{ok:true}, daemon:{...await call('health', {}, {start:false}), ok:true}});
+      } catch { return json(503, {sidecar:{ok:true}, daemon:{ok:false}}); }
+    }
+    let data;
+    try { data = await readBody(req); }
+    catch (err) { return json(400, {error:err instanceof SyntaxError ? '请求体不是有效 JSON。' : err.message}); }
+    let action = 'snapshot', payload = data;
+    if (pathname === '/api/action') {
+      if (!record(data) || Object.keys(data).some(key => key !== 'action' && key !== 'payload'))
+        return json(400, {error:'请求须包含 action 和可选的对象 payload。'});
+      action = data.action;
+      if (!actions.includes(action)) return json(403, {error:'此操作不属于面板接口。'});
+      payload = data.payload === undefined ? {} : data.payload;
+    }
+    if (!record(payload) || (action === 'snapshot' && !validSnapshot(payload)))
+      return json(400, {error:'面板请求参数无效。'});
+    try { return json(200, await call(action,payload)); }
+    catch (err) { return json(502, {error:err.message || '本机调度服务未应答。'}); }
+  };
+}
+
+async function loadSdk() {
+  try { return await import('sidecar_sdk'); }
+  catch (err) {
+    if (err.code !== 'ERR_MODULE_NOT_FOUND' || !err.message.includes("'sidecar_sdk'")) throw err;
+    // 某些宿主只给清单的 "node" 注入加载器；使用绝对 Node 路径时仍可找到宿主安装的 SDK。
+    const installed = resolve(homedir(), '.gemini/antigravity/lib/node_modules/sidecar_sdk/index.mjs');
+    return import(pathToFileURL(installed).href);
+  }
+}
+
+function validToken(req, url, token) {
+  if (!token) return true; // 与宿主 SDK 一致：宿主未签发令牌时，仍要求同源回环。
+  const supplied = header(req,'x-sidecar-token') || url.searchParams.get('token') || '';
+  const expected = Buffer.from(token), actual = Buffer.from(typeof supplied === 'string' ? supplied : '');
+  return actual.length === expected.length && timingSafeEqual(actual,expected);
+}
+
+export async function startSidecar({sdk, ...options} = {}) {
+  const {SidecarApp, Response} = sdk ?? await loadSdk();
+  const app = new SidecarApp();
+  const server = await app.run();
+  // SDK 的 API 回调在部分宿主只收到合并后的 data，没有原始请求。接管自有路由的
+  // HTTP 入口，保留 SDK 的监听端口与预加载路由，并在读取业务正文前验证宿主令牌。
+  const [sdkRequest] = server.listeners('request');
+  const handle = createSidecarHandlers(options);
+  const token = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
+  server.removeListener('request',sdkRequest);
+  server.on('request', async (req,res) => {
+    try {
+      let reply;
+      if (!isLocalHostRequest(req)) reply = json(403,{error:'仅接受同源回环请求。'});
+      else {
+        const url = new URL(req.url,'http://localhost');
+        if (!assets.has(url.pathname) && !apiMethods.has(url.pathname)) {
+          return await sdkRequest.call(server,req,res);
+        }
+        reply = req.method !== 'GET' && !validToken(req,url,token)
+          ? json(401,{error:'无法验证宿主面板令牌。'}) : await handle(req);
+      }
+      const response = new Response(reply.body,reply);
+      res.writeHead(response.status,{'Content-Type':response.contentType,...response.headers});
+      res.end(response.body);
+    } catch {
+      if (!res.headersSent) res.writeHead(500,{'Content-Type':'text/plain; charset=utf-8'});
+      res.end('面板服务未能处理请求。');
+    }
+  });
+  return app;
+}
+
+// 作为脚本运行才加载宿主 SDK；测试导入时不监听端口。
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  startSidecar().catch(err => {
+    console.error('agy召唤符 Sidecar 启动失败：' + err.message);
+    process.exitCode = 1;
+  });
+}

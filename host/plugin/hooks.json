@@ -1,0 +1,9 @@
+{
+  "summon-hud-identity": {
+    "SessionStart": [{ "type": "command", "command": "node ./host/hook.cjs", "timeout": 6 }],
+    "PreToolUse": [{
+      "matcher": "mcp_summon[-_]hud_desk_.*|call_mcp_tool|read_resource",
+      "hooks": [{ "type": "command", "command": "node ./host/hook.cjs", "timeout": 4 }]
+    }]
+  }
+}

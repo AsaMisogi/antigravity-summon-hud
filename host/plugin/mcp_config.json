@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "desk": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/host/server.cjs"],
+      "tools": {
+        "codex_dispatch": {"eager": true}, "codex_wait": {"eager": true},
+        "codex_status": {"eager": true}, "codex_reply": {"eager": true},
+        "codex_cancel": {"eager": true}, "open_summon_panel": {"eager": true},
+        "codex_context_publish": {"eager": true}, "codex_context_list": {"eager": true}
+      }
+    }
+  }
+}

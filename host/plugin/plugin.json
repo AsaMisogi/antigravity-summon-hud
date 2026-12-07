@@ -1,0 +1,9 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "summon-hud",
+  "displayName": "agy召唤符",
+  "version": "2.0.0",
+  "description": "从当前反重力对话派发、跟踪和继续本机 Codex 的分析与开发任务。",
+  "logo": "assets/summon.svg",
+  "suggestedPrompts": ["打开 agy召唤符", "让 Codex 只读分析当前项目，然后将结论发给我"]
+}

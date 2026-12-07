@@ -1,0 +1,18 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "agy召唤符",
+  "description": "在右侧栏统筹、派发、跟踪和协作管理本机 Codex 任务。",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "agy召唤符",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "agy召唤符"
+      }
+    ]
+  }
+}

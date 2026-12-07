@@ -1,0 +1,8 @@
+# 包括 host/node_modules/；host/dist/ 是离线安装产物，保留。
+node_modules/
+*.log
+.cache/
+/playwright-report/
+/test-results/
+/ui-captures/
+.DS_Store
