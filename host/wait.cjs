@@ -42,23 +42,11 @@ function parseArgs(argv) {
   return { taskIds:unique, mode, timeoutSec, since, parentId };
 }
 
-// 和资料板一样只取本轮最终回复，略过思考、工具输出以及更早轮次的消息。
-function excerpt(task) {
-  let text = task.summary || '';
-  for (let i = (task.events?.length || 0) - 1; i >= 0; i--) {
-    const event = task.events[i];
-    if (event.kind === 'user' && ['任务说明', '继续任务'].includes(event.title)) break;
-    if (event.kind === 'message' && event.text?.trim()) { text = event.text; break; }
-  }
-  const compact = text.trim().replace(/\s+/g, ' ');
-  return compact.length > 480 ? compact.slice(0, 479) + '…' : compact;
-}
-
-/** 只发送一次 wait；未设时限时额外读取一次快照中的设置，不写设置也不轮询。 */
+/** 只发送一次 wait；默认时限走轻量设置接口，摘要直接用调度器的统一摘录。 */
 async function runWait({taskIds, mode, timeoutSec, since, parentId}, {call=ipcCall, now=Date.now} = {}) {
   const scope = parentId === undefined ? {} : {parentId};
   if (timeoutSec === undefined) {
-    try { timeoutSec = (await call('snapshot', scope)).settings?.defaultWaitCapSec; }
+    try { timeoutSec = (await call('waitDefaults', scope)).defaultWaitCapSec; }
     catch { /* 设置不可读时沿用 600 秒；若调度服务不可用，由 wait 报告错误。 */ }
   }
   const timeoutMs = Math.round(1000 * clampSec(Number.isFinite(timeoutSec) ? timeoutSec : 600));
@@ -73,7 +61,7 @@ async function runWait({taskIds, mode, timeoutSec, since, parentId}, {call=ipcCa
     elapsedMs:Math.max(0, finished - started),
     tasks:(result.tasks || [result]).map(task => ({
       id:task.id, title:task.title, status:task.status, revision:task.revision,
-      pending:task.pending ?? null, summary:excerpt(task),
+      pending:task.pending ?? null, summary:task.waitSummary ?? task.summary ?? '',
       // 任务耗时累计实际轮次，不把排队与两轮之间的空闲算进去。
       elapsedMs:(task.priorDurationMs ?? 0) + (task.turnStartedAt == null ? 0 :
         Math.max(0, (task.finishedAt ?? finished) - task.turnStartedAt))

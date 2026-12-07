@@ -29,7 +29,7 @@ test('只允许回环主机和匹配的来源；拒绝缺失 Host、别名、跨
   ]) assert.equal(isLocalHostRequest({headers}),false,JSON.stringify(headers));
 });
 
-test('静态资源从盘读取、禁止缓存；缺少组件时仅补空 JS',async t=>{
+test('静态资源缺件返回 404，赞赏码返回 JPEG 原始字节，入口注入版本',async t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'summon-sidecar-test-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const bridgePath=path.join(dir,'sidecar-bridge.js');
@@ -42,9 +42,20 @@ test('静态资源从盘读取、禁止缓存；缺少组件时仅补空 JS',asy
     const res=await handle(request(url+'?fresh=1'));
     assert.equal(res.status,200);assert.equal(res.headers['Cache-Control'],'no-store');
     assert.ok(res.contentType.startsWith(type));
-    assert.equal(res.body,url==='/'?content.replace('</head>','<script src="/preload.js"></script></head>'):content);
+    if(url==='/') {
+      const meta=JSON.parse(res.body.match(/window\.__SUMMON_PANEL_META__=(.*?);<\/script>/)[1]);
+      assert.deepEqual(meta,{version:'2.1.0',commit:null,rewardSrc:'/assets/wechat-reward.jpg'});
+      assert.match(res.body,/<script src="\/preload\.js"><\/script>/);
+    } else assert.equal(res.body,content);
   }
-  assert.equal((await handle(request('/components.js'))).body,'/* components */');
+  assert.equal((await handle(request('/components.js'))).status,404);
+  assert.equal((await handle(request('/assets/wechat-reward.jpg'))).status,404);
+  fs.mkdirSync(path.join(dir,'assets'));
+  const jpeg=fs.readFileSync(path.join(__dirname,'../ui/assets/wechat-reward.jpg'));
+  fs.writeFileSync(path.join(dir,'assets/wechat-reward.jpg'),jpeg);
+  const reward=await handle(request('/assets/wechat-reward.jpg'));
+  assert.equal(reward.contentType,'image/jpeg');
+  assert.deepEqual(reward.body,jpeg);
   fs.writeFileSync(path.join(dir,'components.js'),'/* new component */');
   assert.equal((await handle(request('/components.js'))).body,'/* new component */');
   fs.writeFileSync(path.join(dir,'app.js'),'/* new app */');
@@ -56,14 +67,24 @@ test('静态资源从盘读取、禁止缓存；缺少组件时仅补空 JS',asy
 test('API 校验正文和方法，只放行面板动作且探活不拉起调度器',async()=>{
   const {createSidecarHandlers}=await sidecar;
   const calls=[];
-  const handle=createSidecarHandlers({call:async(...args)=>{calls.push(args);return {version:'test'};}});
+  const updates=[];
+  const updater={
+    getUpdateStatus(){updates.push(['status']);return {};},
+    checkForUpdates(options){updates.push(['check',options]);return {};},
+    applyUpdate(commit){updates.push(['apply',commit]);return {};}
+  };
+  const handle=createSidecarHandlers({updater,call:async(...args)=>{calls.push(args);return {version:'test'};}});
   const data={taskId:'a',parentId:'p',panelOpened:true,since:0};
   assert.equal((await handle(post('/api/snapshot',data,{origin:'http://'+host}))).status,200);
   assert.deepEqual(calls.pop(),['snapshot',data]);
-  for(const action of actions){
+  for(const action of actions.filter(name=>!['updateStatus','checkUpdate','applyUpdate'].includes(name))){
     assert.equal((await handle(post('/api/action',{action}))).status,200,action);
     assert.deepEqual(calls.pop(),[action,{}]);
   }
+  for(const [action,payload] of [['updateStatus',{}],['checkUpdate',{}],['applyUpdate',{commit:'a'.repeat(40)}]])
+    assert.equal((await handle(post('/api/action',{action,payload}))).status,200);
+  assert.equal((await handle(post('/api/action',{action:'checkUpdate',payload:{remote:'bad'}}))).status,502);
+  assert.deepEqual(updates,[['status'],['check',{force:true}],['apply','a'.repeat(40)]]);
   for(const action of ['get','registerParent','agentDispatch','agentReply','wait','stopIfIdle','health','constructor','__proto__'])
     assert.equal((await handle(post('/api/action',{action,payload:{}}))).status,403);
   for(const value of [null,[],1,{since:1.5},{taskId:4},{panelOpened:'true'},{parentId:''},{unspecified:1}])
@@ -106,10 +127,16 @@ test('SDK HTTP 入口保留 preload，业务请求必须通过宿主令牌和真
     if(server?.listening)await new Promise(resolve=>server.close(resolve));
   });
   const calls=[];
-  await startSidecar({sdk:{SidecarApp,Response},call:async(...args)=>{calls.push(args);return {revision:1};}});
+  const timers=[];
+  await startSidecar({sdk:{SidecarApp,Response},updater:{scheduleStartupCheck:ms=>timers.push(ms)},
+    call:async(...args)=>{calls.push(args);return {revision:1};}});
+  assert.deepEqual(timers,[5000]);
   const base='http://127.0.0.1:'+server.address().port;
   const options={method:'POST',headers:{'Content-Type':'application/json'},body:'{}'};
   assert.equal(await (await fetch(base+'/preload.js')).text(),'host preload');
+  const reward=await fetch(base+'/assets/wechat-reward.jpg');
+  assert.equal(reward.headers.get('content-type'),'image/jpeg');
+  assert.deepEqual(Buffer.from(await reward.arrayBuffer()),fs.readFileSync(path.join(__dirname,'../ui/assets/wechat-reward.jpg')));
   assert.equal((await fetch(base+'/api/snapshot',options)).status,401);
   options.headers['X-Sidecar-Token']='test-token';
   const result=await fetch(base+'/api/snapshot',options);
@@ -119,13 +146,15 @@ test('SDK HTTP 入口保留 preload，业务请求必须通过宿主令牌和真
   assert.deepEqual(calls,[['snapshot',{}]]);
 });
 
-test('浏览器桥接：增量、选中项、退避、隐身、重连和宿主主题',async()=>{
-  const timers=new Map(), links=[], states=[], seen=[], queue=[];
+test('浏览器桥接：快照调度、重连、宿主主题和安全外链',async()=>{
+  const timers=new Map(), links=[], states=[], seen=[], queue=[], opened=[];
   const styles=new Map(), events={};
   const root={dataset:{},style:{getPropertyValue:name=>styles.get(name)||''}};
   const media={matches:false,addEventListener:(name,fn)=>events.media=fn};
   const doc={documentElement:root,hidden:false,addEventListener:(name,fn)=>events[name]=fn};
-  const window={matchMedia:()=>media,fetch:()=>assert.fail('应当使用宿主带令牌的 fetch'),sidecar:{
+  let popup={};
+  const window={matchMedia:()=>media,fetch:()=>assert.fail('应当使用宿主带令牌的 fetch'),
+    open:(...args)=>{opened.push(args);if(popup instanceof Error)throw popup;return popup;},sidecar:{
     async fetch(url,options){seen.push([url,JSON.parse(options.body),options.signal]);
       assert.ok(queue.length,'未预期的请求');
       const outcome=queue.shift();
@@ -139,11 +168,21 @@ test('浏览器桥接：增量、选中项、退避、隐身、重连和宿主�
     timers.delete(id);await entry.fn();
   };
   const source=fs.readFileSync(path.join(__dirname,'../host/sidecar/sidecar-bridge.js'),'utf8');
-  vm.runInNewContext(source,{window,document:doc,AbortController,
+  vm.runInNewContext(source,{window,document:doc,AbortController,URL,
     MutationObserver:class{constructor(cb){events.mutation=cb;}observe(node,opts){assert.equal(node,root);assert.equal(opts.attributeFilter[0],'style');}},
     setTimeout:(fn,ms)=>{const id=Symbol();timers.set(id,{fn,ms});return id;},clearTimeout:id=>timers.delete(id)});
   const bridge=window.summonBridge;
   assert.equal(bridge.mode,'sidecar');assert.equal(root.dataset.theme,'light');
+  for(const unsafe of ['http://example.test','javascript:alert(1)','https://'])
+    assert.equal(bridge.openLink(unsafe).opened,false);
+  assert.deepEqual(opened,[]);
+  const url='https://github.com/AsaMisogi/antigravity-summon-hud';
+  assert.equal(bridge.openLink(url).opened,true);
+  assert.deepEqual(opened.pop(),[url,'_blank','noopener,noreferrer']);
+  popup=null;
+  assert.equal(bridge.openLink(url).opened,false);
+  popup=Error('宿主限制弹窗');
+  assert.equal(bridge.openLink(url).opened,false);
   styles.set('--background','#111111');events.mutation();assert.equal(root.dataset.theme,'dark');
   styles.set('color-scheme','light');events.mutation();assert.equal(root.dataset.theme,'light');
   styles.clear();media.matches=true;events.media();assert.equal(root.dataset.theme,'dark');
@@ -165,6 +204,12 @@ test('浏览器桥接：增量、选中项、退避、隐身、重连和宿主�
   doc.hidden=false;events.visibilitychange();
   queue.push({revision:4,tasks:[]});await run(0);
   assert.deepEqual(links,[true,false,true]);
+  const scheduled=[...timers.keys()][0];
+  for(const action of ['snapshot','locate','listContext','updateStatus','checkUpdate','applyUpdate']){
+    queue.push({action});
+    assert.equal((await bridge.action(action)).action,action);
+    assert.equal([...timers.keys()][0],scheduled);
+  }
   queue.push({id:'a'});
   assert.equal((await bridge.action('cancel',{taskId:'a'})).id,'a');
   assert.deepEqual(seen.at(-1).slice(0,2),['/api/action',{action:'cancel',payload:{taskId:'a'}}]);

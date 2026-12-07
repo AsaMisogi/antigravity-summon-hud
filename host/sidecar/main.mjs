@@ -1,13 +1,19 @@
+// Sidecar 只在真实 HTTP 入口认证一次；固定白名单提供右栏资源。
+// 更新动作在宿主进程内完成，静态图片和版本状态都不依赖 daemon。
 import { readFile } from 'node:fs/promises';
 import { timingSafeEqual } from 'node:crypto';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { call as ipcCall } from '../../src/client.cjs';
+import { createUpdater, UPDATE_ACTIONS, updateAction } from '../../src/updater.cjs';
+import { panelMeta, panelScript } from '../../src/install-meta.cjs';
+import { leaveInstallCwd } from '../../src/paths.cjs';
 import actions from '../../host/ui-actions.cjs';
 
 // 源码 host/sidecar 与安装后的 sidecars/panel 都离插件根两层。
 const uiRoot = new URL('../../ui/', import.meta.url);
+const pluginRoot = fileURLToPath(new URL('../../',import.meta.url));
 const bridgeFile = new URL('./sidecar-bridge.js', import.meta.url);
 const loopback = '(localhost|127\\.0\\.0\\.1|\\[::1\\])';
 const hostPattern = new RegExp('^' + loopback + '(?::([0-9]{1,5}))?$', 'i');
@@ -35,10 +41,11 @@ const assets = new Map([
   ['/style.css', ['style.css', 'text/css']],
   ['/bridge.js', [null, 'application/javascript']],
   ['/components.js', ['components.js', 'application/javascript']],
-  ['/app.js', ['app.js', 'application/javascript']]
+  ['/app.js', ['app.js', 'application/javascript']],
+  ['/assets/wechat-reward.jpg', ['assets/wechat-reward.jpg', 'image/jpeg']]
 ]);
 const apiMethods = new Map([['/api/snapshot','POST'], ['/api/action','POST'], ['/api/health','GET']]);
-const result = (status, body, type) => ({status, body, contentType:type + '; charset=utf-8',
+const result = (status, body, type) => ({status, body, contentType:Buffer.isBuffer(body) ? type : type + '; charset=utf-8',
   headers:{'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff'}});
 const json = (status, data) => result(status, JSON.stringify(data), 'application/json');
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -71,24 +78,23 @@ async function readBody(req) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-/** 路由只依赖本地文件与调度函数，离线测试不用启动反重力。 */
-export function createSidecarHandlers({call=ipcCall, uiDir=uiRoot, bridgePath=bridgeFile} = {}) {
-  return async (req) => {
-    if (!isLocalHostRequest(req)) return json(403, {error:'仅接受同源回环请求。'});
-    const pathname = new URL(req.url, 'http://localhost').pathname;
+function sidecarRoutes({call=ipcCall,uiDir=uiRoot,bridgePath=bridgeFile,pin=false,updater=createUpdater({root:pluginRoot})}={}) {
+  const meta = panelScript(panelMeta(pluginRoot,'/assets/wechat-reward.jpg'));
+  async function readAsset(pathname) {
+    const [file,type] = assets.get(pathname);
+    try {
+      const filePath = !file ? bridgePath : uiDir instanceof URL ? new URL(file,uiDir) : resolve(uiDir,file);
+      let body = await readFile(filePath,type === 'image/jpeg' ? undefined : 'utf8');
+      if (pathname === '/') body = body.replace(/<\/head>/i,()=>'<script>'+meta+'</script><script src="/preload.js"></script></head>');
+      return result(200,body,type);
+    } catch (err) { return json(err.code === 'ENOENT' ? 404 : 500,{error:'无法读取面板资源。'}); }
+  }
+  // 运行中的旧面板继续使用本进程启动时的 UI，避免换版后桥接和脚本跨版本混装。
+  const pinned = pin ? new Map([...assets.keys()].map(key => [key,readAsset(key)])) : null;
+  return async (req,pathname) => {
     if (assets.has(pathname)) {
       if (req.method !== 'GET') return json(405, {error:'不支持此请求方法。'});
-      const [file,type] = assets.get(pathname);
-      let body;
-      try {
-        body = await readFile(file ? (uiDir instanceof URL ? new URL(file, uiDir) : resolve(uiDir,file)) : bridgePath, 'utf8');
-      } catch (err) {
-        if (err.code === 'ENOENT' && pathname === '/components.js') body = '/* components */';
-        else return json(err.code === 'ENOENT' ? 404 : 500, {error:'无法读取面板资源。'});
-      }
-      // 只给 Sidecar 页面装载宿主预加载器。MCP 的同一份 HTML 不依赖外部脚本。
-      if (pathname === '/') body = body.replace(/<\/head>/i, '<script src="/preload.js"></script></head>');
-      return result(200, body, type);
+      return pinned?.get(pathname) ?? readAsset(pathname);
     }
     if (!apiMethods.has(pathname)) return json(404, {error:'没有此面板接口。'});
     if (req.method !== apiMethods.get(pathname)) return json(405, {error:'不支持此请求方法。'});
@@ -111,9 +117,16 @@ export function createSidecarHandlers({call=ipcCall, uiDir=uiRoot, bridgePath=br
     }
     if (!record(payload) || (action === 'snapshot' && !validSnapshot(payload)))
       return json(400, {error:'面板请求参数无效。'});
-    try { return json(200, await call(action,payload)); }
+    try { return json(200, await (UPDATE_ACTIONS.has(action) ? updateAction(updater,action,payload) : call(action,payload))); }
     catch (err) { return json(502, {error:err.message || '本机调度服务未应答。'}); }
   };
+}
+
+/** 无 SDK 的离线入口，测试也经过同一 Host 门禁和路由。 */
+export function createSidecarHandlers(options) {
+  const route = sidecarRoutes(options);
+  return req => isLocalHostRequest(req) ? route(req,new URL(req.url,'http://localhost').pathname)
+    : json(403,{error:'仅接受同源回环请求。'});
 }
 
 async function loadSdk() {
@@ -133,14 +146,15 @@ function validToken(req, url, token) {
   return actual.length === expected.length && timingSafeEqual(actual,expected);
 }
 
-export async function startSidecar({sdk, ...options} = {}) {
+export async function startSidecar({sdk,updater=createUpdater({root:pluginRoot}),...options} = {}) {
   const {SidecarApp, Response} = sdk ?? await loadSdk();
   const app = new SidecarApp();
   const server = await app.run();
   // SDK 的 API 回调在部分宿主只收到合并后的 data，没有原始请求。接管自有路由的
   // HTTP 入口，保留 SDK 的监听端口与预加载路由，并在读取业务正文前验证宿主令牌。
   const [sdkRequest] = server.listeners('request');
-  const handle = createSidecarHandlers(options);
+  if (!sdkRequest) throw Error('Sidecar SDK 未提供 HTTP 请求入口。');
+  const handle = sidecarRoutes({...options,updater,pin:true});
   const token = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
   server.removeListener('request',sdkRequest);
   server.on('request', async (req,res) => {
@@ -153,7 +167,7 @@ export async function startSidecar({sdk, ...options} = {}) {
           return await sdkRequest.call(server,req,res);
         }
         reply = req.method !== 'GET' && !validToken(req,url,token)
-          ? json(401,{error:'无法验证宿主面板令牌。'}) : await handle(req);
+          ? json(401,{error:'无法验证宿主面板令牌。'}) : await handle(req,url.pathname);
       }
       const response = new Response(reply.body,reply);
       res.writeHead(response.status,{'Content-Type':response.contentType,...response.headers});
@@ -163,11 +177,13 @@ export async function startSidecar({sdk, ...options} = {}) {
       res.end('面板服务未能处理请求。');
     }
   });
+  updater.scheduleStartupCheck(5000);
   return app;
 }
 
 // 作为脚本运行才加载宿主 SDK；测试导入时不监听端口。
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  leaveInstallCwd(pluginRoot);
   startSidecar().catch(err => {
     console.error('agy召唤符 Sidecar 启动失败：' + err.message);
     process.exitCode = 1;

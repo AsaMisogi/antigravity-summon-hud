@@ -27,7 +27,7 @@ test('单次 IPC 等待携带两个相同超时值；摘要只摘本轮最终回
     call:async(...args)=>{
       calls.push(args);
       return {id:'a',title:'前端',status:'completed',revision:5,wakeReason:'completed',timedOut:false,turnStartedAt:30,
-        finishedAt:80,priorDurationMs:10,summary:'运行中', events:[
+        finishedAt:80,priorDurationMs:10,summary:'运行中',waitSummary:'最终 '+'字'.repeat(476)+'…',events:[
           {kind:'message',text:'上一轮的正文'},{kind:'user',title:'继续任务'},
           {kind:'message',text:' 最终\n'+ '字'.repeat(600)},{kind:'tool',text:'工具日志'}]};
     },now:(()=>{const stamps=[55,85];return ()=>stamps.shift();})()});
@@ -43,15 +43,15 @@ test('默认上限只读取一次；退回 600 秒，超时巡检保留全部监
     const summary={id:'a',title:'任务 A',status:'waiting',revision:3,pending,summary:'已有进展'};
     const result=await runWait(parse('--tasks','a,b','--parent','p'),{call:async(...args)=>{
       calls.push(args);
-      if(args[0]==='snapshot'){
+      if(args[0]==='waitDefaults'){
         if(cap==='error')throw Error('设置不可读');
-        return {settings:{defaultWaitCapSec:cap}};
+        return {defaultWaitCapSec:cap};
       }
       return {wakeReason:'timeout_checkin',timedOut:true,triggeredTaskId:null,tasks:[summary,
         {id:'b',title:'任务 B',status:'queued',revision:1}]};
     }});
     const timeoutMs=(cap===85?85:cap===2000?1800:600)*1000;
-    assert.deepEqual(calls,[['snapshot',{parentId:'p'}],['wait',{taskIds:['a','b'],parentId:'p',
+    assert.deepEqual(calls,[['waitDefaults',{parentId:'p'}],['wait',{taskIds:['a','b'],parentId:'p',
       mode:'actionable',timeoutMs},{timeoutMs}]]);
     assert.equal(result.timedOut,true);assert.equal(result.triggeredTaskId,null);
     assert.deepEqual(result.tasks,[{...summary,elapsedMs:0},

@@ -191,6 +191,21 @@ button.danger,
 .signature {
   margin-right: auto;
 }
+#update-notice {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 4px 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: .85rem;
+  white-space: nowrap;
+  transition: none;
+}
+#update-notice:hover { background: var(--soft); color: var(--text-primary); }
 .mark {
   width: 28px;
   color: var(--accent);
@@ -1397,11 +1412,79 @@ dialog::backdrop {
   background: var(--surface-panel);
 }
 .settings-group + .settings-group { margin-top: 10px; }
-.settings-group h3 { margin-bottom: 7px; }
+.settings-group h2 { font-size: 1.0714rem; margin-bottom: 7px; }
 .settings-group > .subtext { margin-bottom: 9px; font-size: .92rem; }
 .settings-group .field { margin-bottom: 9px; }
 .settings-group .field > span { font-size: .9rem; font-weight: 550; }
 .settings-panel .form-actions { margin: 11px 0; }
+.settings-fields { margin: 0; padding: 0; border: 0; }
+/* 关于区：身份在画布上留白，卡片只包住更新操作和独立的赞赏入口。 */
+.about-intro { padding: 12px 3px 17px; }
+.about-brand, .release-identity, .about-links {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 9px;
+}
+.about-brand h2 { font-size: 1.64rem; letter-spacing: -.03em; line-height: 1.2; }
+.release-version, .release-commit { font-size: .85rem; color: var(--muted); white-space: nowrap; }
+.release-version { border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; }
+.release-commit { font-variant-numeric: tabular-nums; }
+.about-tagline { margin-top: 7px; color: var(--muted); text-wrap: pretty; }
+.about-links { margin-top: 7px; gap: 4px 18px; }
+.about-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  border-radius: 3px;
+  color: var(--accent);
+  text-underline-offset: .2em;
+}
+.about-link:hover { color: var(--text-primary); }
+.about-link .ico { width: 12px; height: 12px; }
+.about-link:focus-visible, #version-update:focus {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+#version-update { padding: 15px 16px; scroll-margin-block: 8px; }
+.update-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px 16px;
+}
+.update-state { font-weight: 550; overflow-wrap: anywhere; }
+.update-copy .hint { margin-top: 3px; }
+.update-copy time { font-variant-numeric: tabular-nums; }
+.update-candidate {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 3px 16px;
+  margin-top: 12px;
+  padding-top: 11px;
+  border-top: 1px solid var(--line);
+}
+.update-candidate .subtext { grid-column: 1; overflow-wrap: anywhere; }
+.update-candidate .primary { grid-area: 1 / 2 / 3; align-self: center; justify-self: start; }
+.update-feedback {
+  margin-top: 10px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.reward-card { display: flex; align-items: center; justify-content: space-between; gap: 12px 22px; }
+.reward-frame {
+  flex: none;
+  max-width: 100%;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: #ffffff;
+  color-scheme: light;
+  forced-color-adjust: none;
+}
+.reward-frame img { display: block; width: 156px; max-width: 100%; height: auto; }
 .permission-note {
   padding: 7px 9px;
   background: var(--selected);
@@ -1484,6 +1567,12 @@ dialog::backdrop {
 [data-density='compact'] .detail-head, [data-density='compact'] .settings-group { padding-block: 8px; }
 @media (max-width: 520px) {
   .diagnostic-grid { grid-template-columns: 1fr; }
+  #update-notice { width: 28px; padding-inline: 0; }
+  #update-notice span { display: none; }
+  .update-candidate { grid-template-columns: minmax(0, 1fr); }
+  .update-candidate .primary { grid-area: auto; justify-self: start; }
+  .update-candidate .primary { margin-top: 6px; }
+  .reward-card { flex-direction: column; text-align: center; }
 }
 @media (max-width: 779px) {
   .layout {
@@ -1537,8 +1626,13 @@ dialog::backdrop {
 @media (max-width: 365px) {
   .settings-subnav-bar button { white-space: normal; line-height: 1.2; }
 }
-@media (max-width: 340px) {
-  .topbar .mark { display: none; }
+@media (max-width: 400px) {
+  .topbar { padding-inline: 8px; gap: 4px; }
+  .topbar .mark, #limits .meter-remain { display: none; }
+  .signature, .signature > *, #quota-btn, #settings { flex: none; }
+  #quota-btn { padding-inline: 6px; }
+  #limits { gap: 8px; }
+  #limits .meter + .meter::before { left: -4px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *,

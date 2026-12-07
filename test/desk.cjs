@@ -163,7 +163,8 @@ test('actionable 多等忽略流式更新，返回明确触发项；change 保�
   await assert.rejects(h.call('wait',{}),/taskId/);
   await assert.rejects(h.call('wait',{taskId:a,mode:'bad'}),/模式/);
   const now = await h.get(a);
-  assert.deepEqual(await h.call('wait',{taskId:a,timeoutMs:0,since:now.revision}),{...now,timedOut:true,wakeReason:'timeout_checkin'});
+  assert.deepEqual(await h.call('wait',{taskId:a,timeoutMs:0,since:now.revision}),{...now,waitSummary:'流式增量',
+    timedOut:true,wakeReason:'timeout_checkin'});
   const controller = new AbortController();
   const abandoned = h.desk.call('wait',{taskId:a,mode:'actionable'},{signal:controller.signal});
   assert.equal(h.desk.listenerCount('change'),1);
@@ -173,6 +174,26 @@ test('actionable 多等忽略流式更新，返回明确触发项；change 保�
   const stopping = h.call('wait',{taskId:a,mode:'actionable'});
   await h.call('cancel',{taskId:a});
   assert.equal((await stopping).wakeReason,'stop_requested');
+});
+
+test('同一条本轮最终回复用于单等和多等，忽略随后出现的进展',async ctx=>{
+  const h=harness(ctx);await h.setup(2,'p');
+  const id=await h.dispatch('p','任务甲'), other=await h.dispatch('p','任务乙');await pump();
+  const turn=h.wire.turns[0], text='本轮结论\n'+'字'.repeat(500);
+  h.wire.event(turn,{type:'item',kind:'message',itemId:'final',text});
+  h.wire.event(turn,{type:'item',kind:'progress',itemId:'late',text:'稍后写入的进展'});
+  h.wire.event(turn,{type:'done',status:'completed'});
+  const single=await h.call('wait',{taskId:id,mode:'actionable'});
+  const multi=await h.call('wait',{taskIds:[other,id],mode:'actionable'});
+  assert.equal(single.summary,'稍后写入的进展');
+  assert.equal(single.waitSummary,'本轮结论 '+'字'.repeat(474)+'…');
+  assert.equal(multi.tasks[1].waitSummary,single.waitSummary);
+  assert.equal(multi.tasks[1].events,undefined);
+  await h.call('reply',{taskId:id,text:'继续'});await pump();
+  const next=h.wire.turns.find(t=>t.turnId!==turn.turnId && t.threadId===turn.threadId);
+  h.wire.event(next,{type:'item',kind:'progress',itemId:'empty',text:'本轮没有正文'});
+  h.wire.event(next,{type:'done',status:'completed'});
+  assert.equal((await h.call('wait',{taskId:id})).waitSummary,'本轮没有正文');
 });
 
 test('长等到期返回完整状态，默认 20 秒并限制为 30 分钟；关库也清理监听', async ctx => {
@@ -544,6 +565,21 @@ test('新偏好完整验证；Sidecar 和面板读到同一个默认等待上限
   assert.deepEqual(after.uiPrefs,{...prefs,defaultWaitCapSec:60});
   assert.equal(after.settings.defaultWaitCapSec,60);
   assert.equal(after.settings.sharedContextEnabled,false);
+  assert.equal(h.desk.store.preference('uiPrefs').defaultWaitCapSec,undefined);
+  assert.deepEqual(await h.call('waitDefaults'),{defaultWaitCapSec:60});
+});
+
+test('旧库等待上限只迁移一次，后续只从 settings 读取', async ctx=>{
+  const h=harness(ctx);
+  h.desk.store.save('uiPrefs',{defaultWaitCapSec:90,fontScale:'lg'});
+  await h.restart();
+  assert.deepEqual(await h.call('waitDefaults'),{defaultWaitCapSec:90});
+  assert.equal(h.desk.store.preference('settings').defaultWaitCapSec,90);
+  assert.equal(h.desk.store.preference('uiPrefs').defaultWaitCapSec,undefined);
+  assert.equal((await h.call('snapshot')).uiPrefs.fontScale,'lg');
+  await h.call('settings',{defaultWaitCapSec:120});
+  await h.restart();
+  assert.deepEqual(await h.call('waitDefaults'),{defaultWaitCapSec:120});
 });
 
 test('重启恢复：已在运行的任务不重放，尚未提交的续聊在原线程执行，历史与输入都保留', async (ctx) => {
@@ -781,6 +817,14 @@ test('按最长项目根、普通目录和无项目分组；最近有任务动�
   assert.deepEqual(state.parents.filter(p=>p.projectKey.startsWith('cwd:')).map(p=>p.projectName).sort(),['甲/demo','乙/demo'].sort());
   const none=state.parents.find(p=>p.id==='none');
   assert.deepEqual([none.projectKey,none.projectName,none.projectId,none.projectRoot],['__no_project__','无项目',null,'']);
+  await pump();
+  const before=await h.call('snapshot');
+  assert.deepEqual(await h.call('snapshot',{since:before.revision}),{unchanged:true,revision:before.revision});
+  config('inner','改名后的项目',sub);
+  h.desk.projects.until=0;
+  const renamed=await h.call('snapshot',{since:before.revision});
+  assert.ok(renamed.revision>before.revision);
+  assert.equal(renamed.parents.find(p=>p.id==='p').projectName,'改名后的项目');
 });
 
 test('面板偏好持久化、去重，非法补丁不能部分写入', async ctx => {

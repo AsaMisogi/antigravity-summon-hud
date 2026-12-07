@@ -135,7 +135,10 @@ test('长 Codex 结果可按事件续读，不仅保留首段',()=>{
 
 // 通过真实 stdin/stdout 握手，覆盖宿主发现、非 UI 客户端以及单文件界面资源。
 async function session(t,capabilities) {
-  const child=spawn(process.execPath,[path.resolve(__dirname,'../host/server.cjs')],{stdio:['pipe','pipe','pipe'],windowsHide:true});
+  const home=tmp(t);
+  const child=spawn(process.execPath,[path.resolve(__dirname,'../host/server.cjs')],{
+    stdio:['pipe','pipe','pipe'],windowsHide:true,env:{...process.env,SUMMON_HUD_HOME:home,SUMMON_HUD_UPDATE_STARTUP_MS:'off'}
+  });
   t.after(()=>child.kill());
   const lines=createInterface({input:child.stdout}),pending=new Map();let id=0;
   lines.on('line',line=>{const msg=JSON.parse(line);const p=pending.get(msg.id);if(!p)return;pending.delete(msg.id);msg.error?p.reject(Error(msg.error.message)):p.resolve(msg.result);});
@@ -145,14 +148,15 @@ async function session(t,capabilities) {
   }
   const init=await request('initialize',{protocolVersion:'2025-11-25',capabilities,clientInfo:{name:'contract-test',version:'1.0'}});
   assert.equal(init.serverInfo.name,'summon-hud');
-  assert.equal(init.serverInfo.version,'2.0.0');
+  assert.equal(init.serverInfo.version,'2.1.0');
   child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
-  return request;
+  return Object.assign(request,{home});
 }
-test('原生 App: 仅侧栏、隔离的 app-only 操作、ui:// 资源可从 stdio 读取',{timeout:12000},async t=>{
+test('原生 App：右栏与全局入口、隔离的更新动作、内联赞赏码',{timeout:12000},async t=>{
   const send=await session(t,{extensions:{'io.modelcontextprotocol/ui':{},'com.google.antigravity/ui':{entrypoints:['aux_pane','global']}}});
   const {tools}=await send('tools/list');const panel=tools.find(x=>x.name===PANEL),action=tools.find(x=>x.name===APP_TOOL);
-  assert.deepEqual(panel._meta['com.google.antigravity/ui'].entrypoints.map(e=>e.type),['aux_pane']);
+  assert.deepEqual(tools.filter(x=>x._meta?.['com.google.antigravity/ui']),[panel]);
+  assert.deepEqual(panel._meta['com.google.antigravity/ui'].entrypoints.map(e=>e.type),['aux_pane','global']);
   assert.equal(panel.title,'agy召唤符');
   assert.ok(panel._meta['com.google.antigravity/ui'].entrypoints.every(e=>e.title==='agy召唤符'));
   assert.deepEqual(action._meta.ui.visibility,['app']);
@@ -162,6 +166,12 @@ test('原生 App: 仅侧栏、隔离的 app-only 操作、ui:// 资源可从 std
   assert.ok(Buffer.byteLength(r.text,'utf8')<10*1024*1024);
   assert.equal((await send('tools/call',{name:APP_TOOL,arguments:{viewKey:'fake',action:'settings',payload:{}}})).isError,true);
   assert.equal((await send('tools/call',{name:PANEL,arguments:{}})).isError,undefined);
+  const key=JSON.parse(r.text.match(/window\.__summonViewKey=(.*?);/)[1]);
+  const update=(name,payload={})=>send('tools/call',{name:APP_TOOL,arguments:{viewKey:key,action:name,payload}});
+  assert.equal((await update('updateStatus')).structuredContent.current.version,'2.1.0');
+  assert.equal((await update('checkUpdate',{remote:'fixture'})).isError,true);
+  assert.equal((await update('applyUpdate',{commit:'a'.repeat(40),path:'fixture'})).isError,true);
+  assert.deepEqual(fs.readdirSync(send.home),[]);
 });
 test('非界面客户端不会发现或调用人工操作接口',async t=>{
   const send=await session(t,{});
@@ -192,9 +202,9 @@ test('登记失败可重试；工作区去重，省略的权限不被宿主覆�
   assert.equal(jobs,1);
 });
 
-test('ui:// 内联组件，兼容没有组件标签和组件尚未落盘两种旧版状态',t=>{
+test('ui:// 严格要求组件、赞赏码和加载顺序，并转义内联脚本',t=>{
   const dir=tmp(t);
-  for(const folder of ['ui','host/dist'])fs.mkdirSync(path.join(dir,folder),{recursive:true});
+  for(const folder of ['ui/assets','host/dist'])fs.mkdirSync(path.join(dir,folder),{recursive:true});
   const write=(file,text)=>fs.writeFileSync(path.join(dir,file),text);
   const index=components=>write('ui/index.html',`<html><head><link href="/style.css" rel="stylesheet">
     <script defer src="/bridge.js"></script>${components?'<script defer src="/components.js"></script>':''}
@@ -202,18 +212,24 @@ test('ui:// 内联组件，兼容没有组件标签和组件尚未落盘两种�
   write('host/dist/bridge.js','/* bridge fixture */');
   write('ui/app.js','/* app fixture */');
   write('ui/style.css','body{color:black}');
+  write('package.json','{"version":"2.1.0"}');
   index(true);
-  assert.ok(renderResource('key',dir).text.includes('<script>/* components */</script>'));
+  assert.throws(()=>renderResource('key',dir),/wechat-reward\.jpg/);
+  const reward=fs.readFileSync(path.join(__dirname,'../ui/assets/wechat-reward.jpg'));
+  write('ui/assets/wechat-reward.jpg',reward);
+  assert.throws(()=>renderResource('key',dir),/components\.js/);
   write('ui/components.js','console.log("</script>")');
   const {text}=renderResource('key',dir);
   assert.match(text,/<style>body\{color:black\}<\/style>/);
   assert.ok(text.includes('<script>/* bridge fixture */</script><script>console.log("<\\/script>")</script><script>/* app fixture */</script>'));
+  const meta=JSON.parse(text.match(/window\.__SUMMON_PANEL_META__=(.*?);<\/script>/)[1]);
+  assert.deepEqual(meta,{version:'2.1.0',commit:null,rewardSrc:'data:image/jpeg;base64,'+reward.toString('base64')});
   assert.doesNotMatch(text,/<script[^>]*src=/);
   index(false);
-  assert.ok(!renderResource('key',dir).text.includes('console.log('));
+  assert.throws(()=>renderResource('key',dir),/按顺序/);
 });
 
-test('MCP 桥接首连失败和 onclose 都会换 App；手动重连丢弃旧回包',async()=>{
+test('MCP 桥接版本、外链能力、首连失败与重连隔离',async()=>{
   const instances=[], timers=new Map(), states=[], links=[];
   class PostMessageTransport {
     sent=[];
@@ -221,7 +237,7 @@ test('MCP 桥接首连失败和 onclose 都会换 App；手动重连丢弃旧回
     async start(){}
   }
   class App {
-    constructor(){this.index=instances.push(this)-1;}
+    constructor(info){this.info=info;this.index=instances.push(this)-1;}
     async connect(transport){
       this.transport=transport;
       this.received=[];
@@ -232,6 +248,12 @@ test('MCP 桥接首连失败和 onclose 都会换 App；手动重连丢弃旧回
     }
     async close(){this.closed=true;this.onclose?.();}
     getHostContext(){return {theme:'light'};}
+    getHostCapabilities(){return this.hostCaps;}
+    async openLink({url}){
+      this.linkUrl=url;
+      if(this.openResult instanceof Error)throw this.openResult;
+      return this.openResult || {};
+    }
     async callServerTool({arguments:{action,payload}}){
       this.body=payload;
       if(action==='listContext')return {structuredContent:{items:[{id:'note'}]}};
@@ -239,7 +261,7 @@ test('MCP 桥接首连失败和 onclose 都会换 App；手动重连丢弃旧回
       return {structuredContent:{revision:this.index,tasks:[]}};
     }
   }
-  const window={__summonViewKey:'key'},root={dataset:{}};
+  const window={__summonViewKey:'key',__SUMMON_PANEL_META__:{version:'2.1.7'}},root={dataset:{}};
   const run=async delay=>{
     const [id,entry]=[...timers.entries()][0] || [];
     assert.equal(entry?.delay,delay);
@@ -248,20 +270,38 @@ test('MCP 桥接首连失败和 onclose 都会换 App；手动重连丢弃旧回
   };
   const code=fs.readFileSync(path.join(__dirname,'../host/bridge.mjs'),'utf8').replace(/^import [^\n]*\n/,'');
   // 用可控计时器和 SDK 替身验证桥接状态，不等真实退避秒数。
-  vm.runInNewContext(code,{window,document:{documentElement:root,addEventListener(){}},App,PostMessageTransport,
+  vm.runInNewContext(code,{window,document:{documentElement:root,addEventListener(){}},App,PostMessageTransport,URL,
     applyDocumentTheme(){},applyHostStyleVariables(){},
     setTimeout:(fn,delay)=>{const id=Symbol();timers.set(id,{fn,delay});return id;},
     clearTimeout:id=>timers.delete(id)});
   const bridge=window.summonBridge;
+  const url='https://space.bilibili.com/315312';
   assert.equal(bridge.mode,'mcp-app');
+  assert.equal((await bridge.openLink(url)).opened,false);
   const stop=bridge.subscribe(state=>states.push(state.revision),link=>links.push(link));
   await run(0);
   assert.deepEqual(links,[false]);assert.equal(instances[0].closed,true);
   await run(1500);
   assert.deepEqual(states,[1]);assert.equal(root.dataset.theme,'light');
+  const current=instances[1];
+  assert.equal(current.info.version,'2.1.7');
+  assert.equal((await bridge.openLink(url)).opened,false);
+  assert.equal(current.linkUrl,undefined);
+  current.hostCaps={openLinks:{}};
+  for(const unsafe of ['http://example.test','javascript:alert(1)','https://'])
+    assert.equal((await bridge.openLink(unsafe)).opened,false);
+  assert.equal(current.linkUrl,undefined);
+  assert.equal((await bridge.openLink(url)).opened,true);
+  assert.equal(current.linkUrl,url);
+  current.openResult={isError:true};
+  assert.equal((await bridge.openLink(url)).opened,false);
+  current.openResult=Error('宿主连接中断');
+  assert.equal((await bridge.openLink(url)).opened,false);
+  delete window.__SUMMON_PANEL_META__;
   assert.deepEqual(await bridge.action('listContext',{}),[{id:'note'}]);
   instances[1].onclose();
   await run(1500);
+  assert.equal(instances[2].info.version,'2.1.0');
   assert.deepEqual(states,[1,2]);
   let finishOld;
   instances[2].later=new Promise(resolve=>{finishOld=resolve;});
@@ -283,11 +323,19 @@ test('MCP 桥接首连失败和 onclose 都会换 App；手动重连丢弃旧回
 });
 
 test('离线暂存安装能加载发布产物；缺少 Sidecar 或残留外部脚本会拒绝升级',async t=>{
+  const home=process.env.SUMMON_HUD_HOME;
+  process.env.SUMMON_HUD_HOME=tmp(t);
+  t.after(()=>{if(home===undefined)delete process.env.SUMMON_HUD_HOME;else process.env.SUMMON_HUD_HOME=home;});
   const installed=await install({config:tmp(t),stop:()=>assert.fail('首装不用停服务')});
   const stage=installed.path;
   const file=name=>path.join(stage,name);
   assert.equal(installed.installed,true);
   assert.ok(fs.existsSync(file('host/wait.cjs')));
+  for (const excluded of ['docs','test','node_modules'])
+    assert.equal(fs.existsSync(file(excluded)),false,excluded);
+  assert.deepEqual(fs.readdirSync(stage,{recursive:true}).filter(name=>/\.md$/i.test(name))
+    .map(name=>name.split(path.sep).join('/')),['skills/summon-codex/SKILL.md']);
+  assert.equal(JSON.parse(fs.readFileSync(file('.install-meta.json'))).version,'2.1.0');
   assert.equal(JSON.parse(fs.readFileSync(file('sidecars/panel/sidecar.json'),'utf8')).command,process.execPath);
   // 从安装后的两层目录导入，验证 client、白名单和 UI 路径不是只在源码布局有效。
   const {createSidecarHandlers}=await import(require('node:url').pathToFileURL(file('sidecars/panel/main.mjs')).href);
@@ -297,6 +345,12 @@ test('离线暂存安装能加载发布产物；缺少 Sidecar 或残留外部�
   fs.writeFileSync(index,html.replace('</head>','<script src="/遗漏.js"></script></head>'));
   assert.throws(()=>verifyStage(stage),/面板资源不完整/);
   fs.writeFileSync(index,html);
+  for (const name of ['ui/components.js','ui/assets/wechat-reward.jpg']) {
+    const bytes=fs.readFileSync(file(name));
+    fs.unlinkSync(file(name));
+    assert.throws(()=>verifyStage(stage),new RegExp(path.basename(name)));
+    fs.writeFileSync(file(name),bytes);
+  }
   fs.renameSync(file('sidecars/panel/sidecar-bridge.js'),file('sidecars/panel/sidecar-bridge.missing'));
   assert.throws(()=>verifyStage(stage),/sidecar-bridge\.js/);
 });

@@ -1,4 +1,4 @@
-/* 面板共用的原生控件和纯计算；同一份逻辑也供 Node 离线测试使用。 */
+/* 模块地图：时间线、分页与更新文案等纯逻辑 → 图标 → 下拉、菜单与开关。纯逻辑也供 Node 测试。 */
 (() => {
   'use strict';
 
@@ -30,12 +30,14 @@
   }
   const isStep = (e) => e.kind === 'tool' ||
     (e.kind === 'progress' && (e.title === '思考摘要' || !String(e.text ?? '').trim()));
+  // 同一条流式事件可原地更新；结构类别变了才重建，不能把旧工具按钮用来画正文。
+  const eventKey = (e) => JSON.stringify([e.id, e.kind]);
 
   // 以第一条步骤 ID 锚定分组：追加成员或变更运行状态不会改变组键。
   function groupTimeline(events) {
     const groups = [];
     for (const event of events) {
-      if (!isStep(event)) groups.push({ key: 'event:' + event.id, event });
+    if (!isStep(event)) groups.push({ key: 'event:' + eventKey(event), event });
       else if (groups.at(-1)?.steps) groups.at(-1).steps.push(event);
       else groups.push({ key: 'steps:' + event.id, steps: [event] });
     }
@@ -72,9 +74,30 @@
     return { visible, hidden: items.length - visible.length };
   }
 
+  const updateLabels = {
+    not_checked: '尚未检查更新',
+    up_to_date: '当前已是最新版本',
+    update_available: '发现可用更新',
+    updating: '正在安装更新…',
+    updated_pending_reload: '更新已安装，请重启或重载 Antigravity 生效',
+    access_required: '无法访问 Git 仓库，请确认当前 Git 身份有读取权限',
+    offline: '暂时离线，无法检查更新',
+    timeout: '连接 Git 仓库超时，请稍后重试',
+    git_unavailable: '未找到 Git，无法检查更新',
+    ref_missing: '更新来源中没有配置的 Git 引用',
+    busy: '正在检查或安装更新，请稍后再试',
+    error: '暂时无法获取更新，请稍后重试',
+  };
+  function updateNotice(status) {
+    if (status === 'update_available') return { text: '有更新', label: '有更新，查看版本与更新' };
+    if (status === 'updated_pending_reload') return { text: '待重启', label: '更新待重启，查看版本与更新' };
+    return null;
+  }
+
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = { isLiveTask, isActiveTask, taskDuration, isRunningEvent, eventClock,
-      eventDuration, groupTimeline, stepStats, pageTimeline, clipPinned, TIMELINE_PAGE };
+      eventDuration, eventKey, groupTimeline, stepStats, pageTimeline, clipPinned, TIMELINE_PAGE,
+      updateLabels, updateNotice };
     return;
   }
 
@@ -87,7 +110,7 @@
   function symbol(id) {
     const ns = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(ns, 'svg'), use = document.createElementNS(ns, 'use');
-    svg.setAttribute('class', 'ico');
+    svg.setAttribute('class', id === 'go' ? 'ico chevron' : 'ico');
     svg.setAttribute('aria-hidden', 'true');
     svg.setAttribute('viewBox', '0 0 24 24');
     use.setAttribute('href', '#icon-' + id);
@@ -359,7 +382,8 @@
     return { el: control, setChecked };
   }
 
-  window.summonUI = { createCustomSelect, createContextMenu, createToggleSwitch, isLiveTask,
+  window.summonUI = { symbol, createCustomSelect, createContextMenu, createToggleSwitch, isLiveTask,
     isActiveTask, taskDuration, isRunningEvent, eventClock, groupTimeline, stepStats,
-    pageTimeline, clipPinned, TIMELINE_PAGE, closePopup: (restore) => activePopup?.(restore) };
+    eventKey, pageTimeline, clipPinned, TIMELINE_PAGE, updateLabels, updateNotice,
+    closePopup: (restore) => activePopup?.(restore) };
 })();

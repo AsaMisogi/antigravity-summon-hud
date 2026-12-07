@@ -1,5 +1,6 @@
 import {App,PostMessageTransport,applyDocumentTheme,applyHostStyleVariables} from '@modelcontextprotocol/ext-apps/app-with-deps';
 
+// 模块地图：会话握手 → 快照订阅 → 面板操作与外链。
 // 官方 Apps 协议通过父窗口通信；不向网页公开端口、文件路径或 daemon 凭证。
 const key=window.__summonViewKey;
 delete window.__summonViewKey;
@@ -102,7 +103,8 @@ function disconnect(current){
 }
 function connect(){
   if(session)return session.handshake;
-  const app=new App({name:'summon-hud-panel',title:'agy召唤符',version:'1.0.0'},{},{autoResize:false});
+  const app=new App({name:'summon-hud-panel',title:'agy召唤符',
+    version:window.__SUMMON_PANEL_META__?.version || '2.1.0'},{},{autoResize:false});
   const current=session={app,ready:false,ongoing:false,again:false};
   app.ontoolresult=r=>{
     if(current!==session||typeof r.structuredContent?.parentId!=='string')return;
@@ -144,11 +146,21 @@ window.summonBridge={
     return connect();
   },
   async action(name,payload={}){
-    if(name==='selectTask'){selectTask(payload.taskId);return;}
     const current=session;
     if(!current?.ready)throw Error('agy召唤符未连接宿主，请重连后再试。');
     const result=await request(current,name,payload);
-    if(current===session&&!['snapshot','locate','listContext'].includes(name))invalidate();
+    if(current===session&&!['snapshot','locate','listContext','updateStatus','checkUpdate','applyUpdate'].includes(name))invalidate();
     return result;
+  },
+  async openLink(url){
+    // 宿主可能正常回包却拒绝打开；两类失败都交回 UI 提供复制。
+    const current=session;
+    if(typeof url!=='string'||!url.startsWith('https://')||!current?.ready)return {opened:false};
+    try{
+      new URL(url);
+      if(!current.app.getHostCapabilities()?.openLinks)return {opened:false};
+      const result=await current.app.openLink({url});
+      return {opened:!result.isError};
+    }catch{return {opened:false};}
   }
 };

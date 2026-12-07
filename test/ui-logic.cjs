@@ -2,10 +2,26 @@
 // 使用固定时间和纯快照，不启动浏览器、调度器或 Codex。
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { groupTimeline, stepStats, taskDuration, eventDuration, eventClock, pageTimeline, clipPinned,
-  isActiveTask, isLiveTask, TIMELINE_PAGE } = require('../ui/components.js');
+const { eventKey, groupTimeline, stepStats, taskDuration, eventDuration, eventClock, pageTimeline, clipPinned,
+  isActiveTask, isLiveTask, TIMELINE_PAGE, updateLabels, updateNotice } = require('../ui/components.js');
 
 const event = (id, kind, extra = {}) => ({ id, kind, text: '正文', ...extra });
+test('事件节点只在换结构时换键；普通流式更新保留原键', () => {
+  const before = event('id:a', 'progress');
+  const after = { ...before, text: '新正文' };
+  assert.equal(eventKey(before), eventKey(after));
+  assert.notEqual(eventKey(before), eventKey({ ...after, kind: 'message' }));
+  assert.notEqual(groupTimeline([before])[0].key, groupTimeline([{ ...after, kind: 'user' }])[0].key);
+});
+
+test('更新提示只认两种需要关注的状态，其余状态只在设置页解释', () => {
+  assert.deepEqual(Object.keys(updateLabels).filter(updateNotice), ['update_available', 'updated_pending_reload']);
+  for (const text of Object.values(updateLabels)) assert(text.length > 0);
+  assert.match(updateNotice('update_available').label, /有更新.*版本与更新/);
+  assert.match(updateNotice('updated_pending_reload').label, /待重启.*版本与更新/);
+  assert.equal(updateNotice(undefined), null);
+});
+
 test('工具与思考摘要连续合组；所有主里程碑独立，单条也折叠', () => {
   const events = [
     event('u', 'user'), event('reason', 'progress', { title: '思考摘要' }), event('one', 'tool'),

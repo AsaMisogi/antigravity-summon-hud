@@ -1,4 +1,4 @@
-/* Sidecar 页面只向自己的 HTTP 入口取数据，和 MCP 面板共用渲染器。 */
+/* 模块地图：宿主主题 → 同源快照订阅 → 面板操作与外链。两种宿主共用渲染器。 */
 (() => {
   'use strict';
   const root = document.documentElement;
@@ -111,10 +111,19 @@
     },
     selectTask,
     async action(name,payload={}) {
-      if (name === 'selectTask') { selectTask(payload.taskId); return; }
       const data = await post('/api/action',{action:name,payload});
-      invalidate(); // 业务操作成功后不能等到下次定时刷新。
+      // 只读操作和独立更新引擎都不改变调度快照。
+      if (!['snapshot','locate','listContext','updateStatus','checkUpdate','applyUpdate'].includes(name)) invalidate();
       return data;
+    },
+    openLink(url) {
+      if (typeof url !== 'string' || !url.startsWith('https://')) return {opened:false};
+      try {
+        new URL(url);
+        // noopener 下标准浏览器可能不返回窗口句柄；未能确认时可复制链接。
+        const win = window.open(url,'_blank','noopener,noreferrer');
+        return {opened:Boolean(win)};
+      } catch { return {opened:false}; }
     },
     reconnect() {
       abortRefresh();

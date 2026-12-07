@@ -4,7 +4,7 @@
 
 ```powershell
 $env:SUMMON_CODEX_LIVE = '1'
-try { node --test test/codex-live.cjs } finally { Remove-Item Env:SUMMON_CODEX_LIVE }
+try { npm run test:live } finally { Remove-Item Env:SUMMON_CODEX_LIVE }
 ```
 
 ## 一次派单怎样走到结果
@@ -37,4 +37,4 @@ try { node --test test/codex-live.cjs } finally { Remove-Item Env:SUMMON_CODEX_L
 
 ## 哪些数据来自宿主
 
-项目不是 Codex 线程属性。调度器只读 Antigravity 项目配置，按父会话目录匹配项目；目录分组不改变派单权限或任务归属。宿主只注册右侧栏 `aux_pane`；桥接层从 MCP Apps 上下文接收深浅主题及样式变量，和 Codex 的任务事件分开处理。匹配规则与接入点见[宿主说明](../host/README.md)。
+项目不是 Codex 线程属性。[调度器](../src/projects.cjs)只读 Antigravity 项目配置，按父会话目录匹配项目；目录分组不改变派单权限或任务归属。[MCP 面板](../host/server.cjs)注册左栏整页和右栏入口，[Sidecar](../host/sidecar/sidecar.json)仅注册右栏。宿主提供的主题与 Codex 的任务事件分别处理。

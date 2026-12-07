@@ -1,9 +1,13 @@
 'use strict';
+// MCP 公开代理工具与两个面板入口；面板凭证只在当前连接有效。
+// 更新动作直接交给独立引擎，查看版本不需要唤醒任务调度器。
 const crypto = require('node:crypto');
 const path = require('node:path');
 const {AGENT_TOOLS,APP_TOOL,PANEL,registration,verify,withoutBinding} = require('./binding.cjs');
 const {URI,MIME,renderResource} = require('./resource.cjs');
 const {version} = require('../package.json');
+const {createUpdater,UPDATE_ACTIONS,updateAction} = require('../src/updater.cjs');
+const {leaveInstallCwd} = require('../src/paths.cjs');
 const sdk = require('./dist/sdk.cjs');
 const str={type:'string'},int={type:'integer',minimum:0};
 const strings={type:'array',items:str}, bool={type:'boolean'};
@@ -11,8 +15,10 @@ const waitMaxMs=60000;
 const binding={type:'string',description:'由 Antigravity Hook 注入，请省略。'};
 const obj=(properties,required=[])=>({type:'object',properties,required,additionalProperties:false});
 const id={taskId:str}, bound=(props,req)=>obj({...props,hostBinding:binding},req);
-// 宿主只登记右侧栏；不创建重复的全局面板。
-const panelMeta={ui:{resourceUri:URI},'com.google.antigravity/ui':{entrypoints:[{type:'aux_pane',title:'agy召唤符'}]}};
+// 左栏只由 MCP 注册；Sidecar 仍只占对话旁的右栏入口。
+const panelMeta={ui:{resourceUri:URI},'com.google.antigravity/ui':{entrypoints:[
+  {type:'aux_pane',title:'agy召唤符'},{type:'global',title:'agy召唤符'}
+]}};
 const UI_ACTIONS=new Set(require('./ui-actions.cjs'));
 const toolDefs=[
   {name:PANEL,title:'agy召唤符',description:'打开侧面板查看任务、额度、设置和待答问题。',inputSchema:bound({}),_meta:panelMeta},
@@ -60,16 +66,19 @@ function watchCommand(taskId,parentId) {
   return `node ${quote(path.join(__dirname,'wait.cjs'))} --task ${arg(taskId)} --parent ${arg(parentId)}`;
 }
 
-function createServer({call=(...args)=>require('../src/client.cjs').call(...args),dir,root}={}) {
+function createServer({call=(...args)=>require('../src/client.cjs').call(...args),dir,root,updater=createUpdater({root})}={}) {
   const server=new sdk.Server({name:'summon-hud',title:'agy召唤符',version},{capabilities:{tools:{},resources:{}}});
   // 面板能力仅限当前 stdio 宿主连接。它不能连调度 daemon，也不能用于 agent 工具。
   const viewKey=crypto.randomBytes(24).toString('base64url');
+  const resource=renderResource(viewKey,root);
   const supportsUI=()=>Boolean(server.getClientCapabilities()?.extensions?.['io.modelcontextprotocol/ui']);
   const spent=new Map();
   async function invoke(name,args) {
     if(name===APP_TOOL) {
       if(!supportsUI()||args.viewKey!==viewKey||!UI_ACTIONS.has(args.action))throw Error('仅限本机agy召唤符界面。');
-      const result=await call(args.action,args.payload||{});
+      const result=await (UPDATE_ACTIONS.has(args.action)
+        ? updateAction(updater,args.action,args.payload)
+        : call(args.action,args.payload||{}));
       // MCP structuredContent 必须是对象；浏览器桥接恢复资料列表的原始数组。
       return {content:[{type:'text',text:'agy召唤符已更新。'}],structuredContent:Array.isArray(result)?{items:result}:result};
     }
@@ -96,7 +105,8 @@ function createServer({call=(...args)=>require('../src/client.cjs').call(...args
     // 资料和多任务等待有自己的返回形状，不能套用单任务 report。
     if(name==='codex_wait'){
       const result=await call('wait',payload,{timeoutMs:payload.timeoutMs});
-      return textResult(result.tasks ? result : {...report(result,args),timedOut:result.timedOut,wakeReason:result.wakeReason});
+      return textResult(result.tasks ? result : {...report(result,args),waitSummary:result.waitSummary,
+        timedOut:result.timedOut,wakeReason:result.wakeReason});
     }
     const result=await call(AGENT_TOOLS[name],payload);
     if(name==='codex_context_publish'||name==='codex_context_list')return textResult(result);
@@ -112,9 +122,15 @@ function createServer({call=(...args)=>require('../src/client.cjs').call(...args
   server.setRequestHandler(sdk.ListResourcesRequestSchema,async()=>({resources:supportsUI()?[{name:'agy召唤符',uri:URI,mimeType:MIME}]:[]}));
   server.setRequestHandler(sdk.ReadResourceRequestSchema,async({params})=>{
     if(!supportsUI()||params.uri!==URI)throw Error('未知界面资源。');
-    return {contents:[renderResource(viewKey,root)]};
+    return {contents:[resource]};
   });
   return {server,invoke};
 }
-if(require.main===module)createServer().server.connect(new sdk.StdioServerTransport()).catch(e=>{console.error(e.message);process.exitCode=1;});
+if(require.main===module) {
+  const updater=createUpdater();
+  leaveInstallCwd(path.resolve(__dirname,'..'));
+  createServer({updater}).server.connect(new sdk.StdioServerTransport())
+    .then(()=>updater.scheduleStartupCheck(8000))
+    .catch(e=>{console.error(e.message);process.exitCode=1;});
+}
 module.exports={createServer,report,toolDefs};

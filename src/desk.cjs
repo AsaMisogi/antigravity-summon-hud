@@ -1,11 +1,13 @@
 'use strict';
+// Desk 是任务、设置和 revision 的唯一写入者。SQLite 先提交，订阅者再读快照；
+// 宿主项目配置虽由反重力写入，也参与快照失效。
 const { EventEmitter } = require('node:events');
 const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
 
 const {Projects, workspacePaths} = require('./projects.cjs');
-const {patchPrefs,validWaitCap} = require('./ui-prefs.cjs');
+const {patchPrefs} = require('./ui-prefs.cjs');
 const {homedir} = require('node:os');
 const {waitMs} = require('./ipc.cjs');
 const {ContextBoard,ContextInputError,ids,keyOf} = require('./context.cjs');
@@ -25,6 +27,7 @@ const tie = (a,b) => b.createdAt-a.createdAt || (a.id < b.id ? -1 : a.id > b.id 
 const LEVELS = ['read-only', 'workspace-write', 'danger-full-access'];
 const DEFAULTS = { model: '', effort: '', permission: 'danger-full-access', maxConcurrent: 3,
   sharedContextEnabled:true,defaultWaitCapSec:600 };
+const validWaitCap = n => Number.isInteger(n) && n >= 60 && n <= 1800;
 const ACTIVE = new Set(['running', 'waiting']);
 const TERMINAL = new Set(['completed', 'cancelled', 'interrupted', 'failed']);
 const BAD_DEPENDENCY = new Set(['cancelled','interrupted','failed']);
@@ -81,10 +84,18 @@ class Desk extends EventEmitter {
     this.streams = new Map();
     this.runs = new Map();
     this.projects = new Projects(projectsDir);
-    const savedPrefs = store.preference('uiPrefs') || {};
-    this.settings = options(store.preference('settings') || {},
-      {...DEFAULTS,defaultWaitCapSec:savedPrefs.defaultWaitCapSec ?? DEFAULTS.defaultWaitCapSec});
-    this.uiPrefs = patchPrefs({}, {...savedPrefs,defaultWaitCapSec:this.settings.defaultWaitCapSec});
+    this.projectSignature = null;
+    const {defaultWaitCapSec:legacyCap,...savedPrefs} = store.preference('uiPrefs') || {};
+    const savedSettings = store.preference('settings') || {};
+    this.settings = options(savedSettings,
+      {...DEFAULTS,defaultWaitCapSec:validWaitCap(legacyCap) ? legacyCap : DEFAULTS.defaultWaitCapSec});
+    this.uiPrefs = patchPrefs({},savedPrefs);
+    // 旧偏好只迁移一次。若 settings 已有值，它始终优先。
+    if (legacyCap !== undefined) store.transaction(() => {
+      if (savedSettings.defaultWaitCapSec === undefined && validWaitCap(legacyCap))
+        store.save('settings',this.settings);
+      store.save('uiPrefs',this.uiPrefs);
+    });
     this.quotaState = {status:'loading', updatedAt:null, error:null, data:emptyQuota()};
     this.quotaGen = 0;
     this.quotaAttempt = 0;
@@ -759,16 +770,26 @@ class Desk extends EventEmitter {
   }
   snapshot(p) {
     const scoped = p.parentId === undefined ? null : this.parent(p.parentId);
-    const tasks = [...this.tasks.values()].filter(t => !scoped || t.parentId === scoped.id)
-      .sort((a,b) => activity(b)-activity(a) || tie(a,b));
-    const parentsInScope = scoped ? [scoped] : [...this.parents.values()];
+    const projectRows = this.projects.read();
+    if (projectRows !== this.projectRows) {
+      const signature = JSON.stringify(projectRows);
+      if (this.projectSignature !== null && this.projectSignature !== signature) this.changed();
+      this.projectSignature = signature;
+      this.projectRows = projectRows;
+    }
     // 老面板选中的任务可能已不存在，仍回到最近一项；带父 ID 时不允许借此读到其它会话。
     if (scoped && p.taskId !== undefined) this.task(p);
-    const selected = this.tasks.get(p.taskId) || tasks[0];
+    const compare = (a,b) => activity(b)-activity(a) || tie(a,b);
+    const inScope = t => !scoped || t.parentId === scoped.id;
+    let selected = this.tasks.get(p.taskId);
+    if (!selected) for (const t of this.tasks.values())
+      if (inScope(t) && (!selected || compare(t,selected) < 0)) selected = t;
+    const parentsInScope = scoped ? [scoped] : [...this.parents.values()];
     const caps = this.discover(selected?.cwd || parentsInScope.at(-1)?.cwd)?.value;
     // 首次握手即使在缓存期内也读一次；普通轮询复用缓存或在途请求。
     this.refreshLimits(p.panelOpened === true && !this.quotaPending);
     if (p.since === this.rev) return { unchanged: true, revision: this.rev };
+    const tasks = [...this.tasks.values()].filter(inScope).sort(compare);
     // 一次遍历任务行统计父会话，不为每个父会话重复扫描历史。
     const counts = scoped ? new Map([[scoped.id,this.store.contextCount(scoped.id)]]) : this.store.contextCounts();
     const parents = parentsInScope.map(v => ({...parentView(v),
@@ -801,10 +822,19 @@ class Desk extends EventEmitter {
       contextCounts:Object.fromEntries(parents.map(v => [v.id,v.contextCount])),
       connection:this.connectionView(),
       limits: this.limitsView(),
-      uiPrefs: this.uiPrefs,
+      uiPrefs: this.prefsView(),
       models: caps?.models || [],
       capabilities: caps || { skills: [], plugins: [], tools: [], errors: {} },
     };
+  }
+  prefsView() {
+    // 旧面板可继续读原字段；这个值只是 settings 的投影，不进入 uiPrefs 存储。
+    return {...this.uiPrefs,defaultWaitCapSec:this.settings.defaultWaitCapSec};
+  }
+  waitView(t,detail=false) {
+    const final = t.status === 'completed' ? this.store.finalMessage(t.id) : '';
+    const text = (final || t.summary || '').trim().replace(/\s+/g,' ');
+    return {...this.view(t,detail),waitSummary:text.length > 480 ? text.slice(0,479)+'…' : text};
   }
   async wait(p, external) {
     const multi = p.taskIds !== undefined, mode = p.mode ?? 'change';
@@ -844,8 +874,8 @@ class Desk extends EventEmitter {
       signal.addEventListener('abort',aborted,{once:true});
     }) : timeout);
     const timedOut = wakeReason === 'timeout_checkin';
-    return multi ? {wakeReason,timedOut,triggeredTaskId,tasks:watched.map(t => this.view(t))}
-      : {...this.view(watched[0],true),timedOut,wakeReason};
+    return multi ? {wakeReason,timedOut,triggeredTaskId,tasks:watched.map(t => this.waitView(t))}
+      : {...this.waitView(watched[0],true),timedOut,wakeReason};
   }
   async call(action, p = {}, {signal} = {}) {
     this.lastClientAt = Date.now();
@@ -859,6 +889,9 @@ class Desk extends EventEmitter {
         return this.view(this.task(p), true);
       case 'wait':
         return this.wait(p,signal);
+      case 'waitDefaults':
+        if (p.parentId !== undefined) this.parent(p.parentId);
+        return {defaultWaitCapSec:this.settings.defaultWaitCapSec};
       case 'publishContext': return this.publishContext(p);
       case 'listContext': return this.board.list(this.parent(p.parentId).id,p);
       case 'deleteContext': {
@@ -878,28 +911,25 @@ class Desk extends EventEmitter {
         return this.cancel(p);
       case 'refreshLimits': return this.refreshLimits(true);
       case 'uiPrefs': {
-        const next = patchPrefs(this.uiPrefs,p);
-        const waitChanged = next.defaultWaitCapSec !== this.settings.defaultWaitCapSec;
-        const settings = {...this.settings,defaultWaitCapSec:next.defaultWaitCapSec};
-        // 界面偏好和 Sidecar 读的是同一默认等待上限，两条写入入口在同一事务内对齐。
-        this.store.transaction(() => {
-          this.store.save('uiPrefs',next);
-          if (waitChanged) this.store.save('settings',settings);
-        });
-        if (waitChanged) this.settings = settings;
+        if (!p || typeof p !== 'object' || Array.isArray(p)) fail('界面偏好必须是对象。');
+        const {defaultWaitCapSec,...patch} = p;
+        const next = patchPrefs(this.uiPrefs,patch);
+        const hasPrefs = Object.keys(patch).length > 0;
+        const settings = defaultWaitCapSec === undefined ? this.settings : options({defaultWaitCapSec},this.settings);
+        const write = () => {
+          if (hasPrefs) this.store.save('uiPrefs',next);
+          if (settings !== this.settings) this.store.save('settings',settings);
+        };
+        if (hasPrefs && settings !== this.settings) this.store.transaction(write);
+        else write();
+        this.settings = settings;
         this.uiPrefs = next;
         this.changed();
-        return next;
+        return this.prefsView();
       }
       case 'settings': {
         const next = options(p, this.settings);
-        const waitChanged = next.defaultWaitCapSec !== this.uiPrefs.defaultWaitCapSec;
-        const prefs = {...this.uiPrefs,defaultWaitCapSec:next.defaultWaitCapSec};
-        this.store.transaction(() => {
-          this.store.save('settings',next);
-          if (waitChanged) this.store.save('uiPrefs',prefs);
-        });
-        if (waitChanged) this.uiPrefs = prefs;
+        this.store.save('settings',next);
         this.settings = next;
         this.changed();
         this.schedule();
@@ -936,4 +966,4 @@ class Desk extends EventEmitter {
     return this.shutdown;
   }
 }
-module.exports = { Desk, DEFAULTS };
+module.exports = { Desk };

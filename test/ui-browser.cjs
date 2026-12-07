@@ -18,7 +18,8 @@ test(
   { skip: !chromium && '设置 PLAYWRIGHT_PATH 或提供 Playwright 后运行' },
   async (ctx) => {
     const server = http.createServer((req, res) => {
-      const files = { '/': 'index.html', '/components.js': 'components.js', '/app.js': 'app.js', '/style.css': 'style.css' };
+      const files = { '/': 'index.html', '/components.js': 'components.js', '/app.js': 'app.js',
+        '/style.css': 'style.css', '/assets/wechat-reward.jpg': 'assets/wechat-reward.jpg' };
       if (req.url === '/bridge.js') {
         res.setHeader('content-type', 'text/javascript');
         return res.end('');
@@ -34,7 +35,7 @@ test(
           ? 'text/javascript'
           : f.endsWith('.css')
             ? 'text/css'
-            : 'text/html; charset=utf-8',
+            : f.endsWith('.jpg') ? 'image/jpeg' : 'text/html; charset=utf-8',
       );
       res.end(fs.readFileSync(path.join(root, f)));
     });
@@ -56,12 +57,17 @@ test(
       fixture = {
         parents: [
           { id: 'p', title: '梳理项目启动流程', titleSource: 'antigravity', locateText: '先梳理项目',
-            cwd: 'E:\\Studio\\workspace' },
-          { id: 'p2', title: '复核导入数据', createdAt: t - 20 * 86400000 },
+            cwd: 'E:\\Studio\\workspace', projectKey: 'cwd:e:\\studio\\workspace',
+            projectName: 'workspace', projectRoot: 'E:\\Studio\\workspace' },
+          { id: 'p2', title: '复核导入数据', projectKey: '__no_project__', projectName: '无项目',
+            projectRoot: '', createdAt: t - 20 * 86400000 },
           {
             id: 'old',
             title: '历史会话',
             cwd: 'e:/studio/WORKSPACE/',
+            projectKey: 'cwd:e:\\studio\\workspace',
+            projectName: 'workspace',
+            projectRoot: 'E:\\Studio\\workspace',
             createdAt: t - 2 * 86400000,
             lastActivityAt: t - 2 * 86400000,
           },
@@ -79,6 +85,8 @@ test(
           effort: 'medium',
           permission: 'danger-full-access',
           maxConcurrent: 3,
+          defaultWaitCapSec: 600,
+          sharedContextEnabled: true,
         },
         limits: { fiveHour: { usedPercent: 26 }, weekly: { usedPercent: 18 } },
         connection: {
@@ -158,6 +166,8 @@ test(
     await page.addInitScript((s) => {
       window.fixture = s;
       window.calls = [];
+      window.__SUMMON_PANEL_META__ = { version: '2.1.0', commit: '62ee39c8', rewardSrc: '/assets/wechat-reward.jpg' };
+      window.updateStatus = { status: 'not_checked', checkedAt: null, candidate: null };
       let on;
       const snap = () => {
         const x = structuredClone(s);
@@ -178,15 +188,29 @@ test(
           s.detailTaskId = id;
           snap();
         },
+        openLink(url) {
+          window.calls.push(['openLink', url]);
+          return { opened: !window.denyLinks };
+        },
+        async reconnect() { window.link(Boolean(window.bridgeReconnects)); },
         async action(k, p) {
           window.calls.push([k, p]);
+          if (k === 'updateStatus') return window.updateStatus;
+          if (k === 'checkUpdate' || k === 'applyUpdate') {
+            if (window.holdUpdate === k) return new Promise((resolve) => { window.finishUpdate = resolve; });
+            return window.updateStatus;
+          }
           if (k === 'reply' && window.failReply) throw Error('回复暂未送达');
           if (k === 'uiPrefs') s.uiPrefs = { ...s.uiPrefs, ...p };
           if (k === 'dispatch') return { taskId: 'b' };
-          if (k === 'settings') return Object.assign(s.settings, p);
+          if (k === 'settings') {
+            if (window.failSettings) throw Error('暂时无法保存设置');
+            return Object.assign(s.settings, p);
+          }
           if (k === 'healthCheck') return { connection: s.connection, limits: s.limits };
+          if (k === 'refreshLimits') return window.quotaResult || { ...s.limits, status: 'ready' };
           if (k === 'reconnectCodex') {
-            s.connection.codex.status = 'connected';
+            s.connection.codex.status = window.reconnectStatus || 'connected';
             return s.connection;
           }
           if (k === 'syncTitles') return { parents: s.parents.filter((x) => !p.parentId || p.parentId === x.id), antigravity: s.connection.antigravity };
@@ -210,6 +234,7 @@ test(
       });
     }, fixture);
     // 正常访问本地页面，只替换桥，不绕过页面自己的订阅、操作或 DOM 代码。
+    await page.clock.install();
     await page.goto('http://127.0.0.1:' + server.address().port);
     assert.equal(await page.title(), 'agy召唤符 · Codex 调度台');
     assert.equal(await page.locator('.signature strong').textContent(), 'agy召唤符');
@@ -242,6 +267,135 @@ test(
     }
     await checkFilterRows();
     await page.screenshot({ path: path.join(artifacts, 'desktop.png'), animations: 'disabled' });
+    await ctx.test('静默更新：启动与回前台读缓存，键盘直达更新卡，宽窄明暗主题都不溢出', async (sub) => {
+      sub.after(async () => {
+        await page.setViewportSize({ width: 1100, height: 750 });
+        await page.emulateMedia({ colorScheme: 'dark' });
+      });
+      const notice = page.locator('#update-notice');
+      const candidate = {
+        version: '2.2.0', commit: '0123abcd'.repeat(5), shortCommit: '0123abcd',
+        title: '减少协作面板首次打开时的等待，让长任务的状态更容易读',
+      };
+      const state = { status: 'update_available', checkedAt: '2026-12-07T08:00:00.000Z', candidate };
+      const reads = () => page.evaluate(() => window.calls.filter(([k]) => k === 'updateStatus').length);
+      assert.equal(await reads(), 1);
+      assert(await notice.isHidden());
+      await page.evaluate((state) => { window.updateStatus = state; }, state);
+      await page.clock.fastForward(15_000);
+      await notice.waitFor();
+      assert.equal(await reads(), 2);
+      assert(await page.locator('#toast').isHidden());
+      const status = async (status) => {
+        await page.clock.fastForward(2100);
+        const before = await reads();
+        await page.evaluate((status) => {
+          window.updateStatus.status = status;
+          document.dispatchEvent(new Event('visibilitychange'));
+          window.dispatchEvent(new Event('focus'));
+        }, status);
+        assert.equal(await reads(), before + 1);
+      };
+      for (const value of ['up_to_date', 'not_checked', 'access_required', 'offline', 'timeout', 'git_unavailable', 'error']) {
+        await status(value);
+        assert(await notice.isHidden(), value);
+      }
+      await status('update_available');
+      const card = page.getByRole('region', { name: '版本与更新' });
+      const about = page.getByRole('region', { name: '关于 agy召唤符' });
+      const reward = page.getByAltText('朝禊ASOGI 微信赞赏码');
+      for (const width of [960, 365]) {
+        for (const colorScheme of ['dark', 'light']) {
+          await page.setViewportSize({ width, height: 740 });
+          await page.emulateMedia({ colorScheme });
+          await page.waitForFunction((theme) => document.documentElement.dataset.colorScheme === theme, colorScheme);
+          assert.equal(await notice.locator('span').isVisible(), width === 960);
+          assert.equal(await notice.locator('svg').isVisible(), true);
+          assert.deepEqual(await page.evaluate(() => {
+            const controls = [...document.querySelectorAll('.topbar > *, .signature > *')].filter((n) => n.clientWidth);
+            return controls.filter((n) => n.getBoundingClientRect().right > innerWidth || n.scrollWidth > n.clientWidth + 1)
+              .map((n) => [n.id || n.localName, n.clientWidth, n.scrollWidth, n.getBoundingClientRect().right]);
+          }), []);
+          await page.locator('#quota-btn').focus();
+          await page.keyboard.press('Tab');
+          assert(await notice.evaluate((n) => n === document.activeElement && n.matches(':focus-visible')));
+          await page.screenshot({ path: path.join(artifacts, `update-bar-${width}-${colorScheme}.png`), animations: 'disabled' });
+          await page.keyboard.press('Enter');
+          assert(await card.evaluate((n) => n === document.activeElement &&
+            n.getBoundingClientRect().top >= n.closest('.settings-panel').getBoundingClientRect().top));
+          assert.equal(await page.getByRole('tab', { name: '协作与关于' }).getAttribute('aria-selected'), 'true');
+          assert(await page.evaluate(() => [...document.querySelectorAll('[role=tab]')].every((n) =>
+            document.getElementById(n.getAttribute('aria-controls'))?.getAttribute('role') === 'tabpanel')));
+          await reward.evaluate((n) => n.decode());
+          assert.deepEqual(await reward.evaluate((n) => {
+            const frame = getComputedStyle(n.parentElement), img = getComputedStyle(n);
+            const panel = n.closest('.settings-panel');
+            return { loaded: n.naturalWidth > 0, frame: frame.backgroundColor, padding: frame.paddingTop,
+              filter: img.filter, opacity: img.opacity, layout: getComputedStyle(n.closest('.reward-card')).flexDirection,
+              fits: panel.scrollWidth === panel.clientWidth && document.documentElement.scrollWidth === innerWidth };
+          }), { loaded: true, frame: 'rgb(255, 255, 255)', padding: '10px', filter: 'none', opacity: '1',
+            layout: width === 365 ? 'column' : 'row', fits: true });
+          await page.screenshot({ path: path.join(artifacts, `settings-about-${width}-${colorScheme}.png`), animations: 'disabled' });
+          if (width === 365) {
+            await reward.scrollIntoViewIfNeeded();
+            await page.screenshot({ path: path.join(artifacts, `reward-${colorScheme}.png`), animations: 'disabled' });
+          }
+          await page.getByRole('button', { name: '返回工作台' }).click();
+          assert(await notice.evaluate((n) => n === document.activeElement));
+        }
+      }
+      await notice.click();
+      assert.match(await about.innerText(), /agy召唤符[\s\S]*v2\.1\.0[\s\S]*62ee39c8[\s\S]*以此符召唤来自codex的灵体们，为你而战/);
+      const author = about.getByRole('link', { name: '朝禊ASOGI' });
+      const repo = about.getByRole('link', { name: 'GitHub 仓库' });
+      assert.equal(await author.getAttribute('href'), 'https://space.bilibili.com/315312');
+      assert.equal(await repo.getAttribute('href'), 'https://github.com/AsaMisogi/antigravity-summon-hud');
+      assert.equal(await repo.getAttribute('target'), '_blank');
+      assert.equal(await repo.getAttribute('rel'), 'noopener noreferrer');
+      await author.click();
+      assert.deepEqual(await page.evaluate(() => window.calls.at(-1)), ['openLink', 'https://space.bilibili.com/315312']);
+      assert(await page.locator('#toast').isHidden());
+      await page.evaluate(() => { window.denyLinks = true; });
+      await repo.click();
+      assert.equal(await page.evaluate(() => window.copied), 'https://github.com/AsaMisogi/antigravity-summon-hud');
+      assert.match(await page.locator('#toast').textContent(), /链接已复制/);
+      await page.evaluate(() => { document.querySelector('#toast').hidden = true; window.holdUpdate = 'checkUpdate'; });
+      await card.getByRole('button', { name: '检查更新' }).click();
+      assert(await card.getByRole('button', { name: '检查中…' }).isDisabled());
+      assert(await card.getByRole('button', { name: '立即增量更新' }).isDisabled());
+      await page.evaluate((state) => window.finishUpdate(state), state);
+      await card.getByText('发现可用更新').waitFor();
+      assert.match(await card.innerText(), /上次检查：[\s\S]*v2\.2\.0[\s\S]*0123abcd/);
+      assert(await card.getByText(candidate.title, { exact: true }).isVisible());
+      assert.equal(await page.locator('#version-update time').getAttribute('datetime'), state.checkedAt);
+
+      const install = card.getByRole('button', { name: '立即增量更新' });
+      await page.evaluate(() => { window.holdUpdate = 'applyUpdate'; });
+      await install.click();
+      assert.deepEqual(await page.evaluate(() => window.calls.at(-1)), ['applyUpdate', { commit: candidate.commit }]);
+      assert(await card.getByRole('button', { name: '更新中…' }).isDisabled());
+      await page.evaluate(() => window.finishUpdate({ status: 'busy', message: '请等待运行中的任务结束后再更新' }));
+      await card.getByText('请等待运行中的任务结束后再更新').waitFor();
+      assert(await install.isEnabled());
+      await install.click();
+      await page.evaluate((candidate) => window.finishUpdate({ status: 'error', candidate, message: '未能切换，已恢复旧版' }), candidate);
+      await card.getByText('未能切换，已恢复旧版').waitFor();
+      assert(await install.isEnabled());
+      await install.click();
+      await page.evaluate(() => {
+        window.updateStatus = { status: 'updated_pending_reload', checkedAt: window.updateStatus.checkedAt };
+        window.finishUpdate(window.updateStatus);
+      });
+      await card.getByText('更新已安装，请重启或重载 Antigravity 生效').waitFor();
+      assert.match(await notice.getAttribute('aria-label'), /待重启/);
+      assert(await install.isHidden());
+      assert.equal(await page.locator('dialog[open]').count(), 0);
+      assert(await page.locator('#toast').isHidden());
+      await page.getByRole('tab', { name: 'Codex', exact: true }).click();
+      await page.getByRole('button', { name: '返回工作台' }).click();
+      await status('up_to_date');
+      assert(await notice.isHidden());
+    });
     await ctx.test('Sidecar 与 MCP App 宿主变量分别覆盖本地配色', async () => {
       const actual = await page.evaluate(() => {
         const tokens = document.documentElement.style;
@@ -344,6 +498,33 @@ test(
         window.calls.some(([k, p]) => k === 'uiPrefs' && p.viewTab === 'all'),
       );
     });
+    await ctx.test('事件 ID 不变时，只有结构类别改变才重建节点', async () => {
+      await page.evaluate(() => {
+        const progress = document.querySelector('.timeline > .kind-progress');
+        const group = document.querySelector('.step-summary');
+        window.eventNodes = { progress, group, events: structuredClone(window.fixture.tasks[0].events) };
+        window.fixture.tasks[0].events[1].text = '同一条事件追加正文';
+        window.tick();
+      });
+      assert(await page.locator('.timeline > .kind-progress').evaluate((n) => n === window.eventNodes.progress));
+      await page.locator('.step-summary').click();
+      await page.evaluate(() => {
+        window.eventNodes.tool = document.querySelector('.step-events .kind-tool');
+        window.fixture.tasks[0].events[1].kind = 'message';
+        Object.assign(window.fixture.tasks[0].events[2], { kind: 'progress', title: '思考摘要' });
+        window.tick();
+      });
+      assert(await page.getByText('同一条事件追加正文', { exact: true }).evaluate((n) =>
+        n.closest('.kind-message') && !window.eventNodes.progress.isConnected));
+      assert(await page.locator('.step-events .kind-progress .event-title').evaluate((n) =>
+        n.tagName === 'DIV' && !window.eventNodes.tool.isConnected));
+      assert(await page.locator('.step-summary').evaluate((n) => n === window.eventNodes.group));
+      await page.locator('.step-summary').click();
+      await page.evaluate(() => {
+        window.fixture.tasks[0].events = window.eventNodes.events;
+        window.tick();
+      });
+    });
     await ctx.test('流式工具、代码与表格、历史锚点及失败后的续聊草稿', async () => {
       await page.locator('.step-summary').click();
       await page.locator('.kind-tool .event-title').click();
@@ -391,7 +572,7 @@ test(
         window.tick();
       });
       assert.equal(await page.locator('#timeline > li:not(.timeline-pager)').count(), 240);
-      assert.equal(await page.locator('#timeline > li').first().getAttribute('data-key'), 'event:1');
+      assert(await page.locator('#timeline > li').first().evaluate((n) => n.classList.contains('kind-user')));
       assert.equal(await page.locator('.prose table th').count(), 2);
       assert.equal(await page.locator('.prose img').count(), 0);
       await page.locator('#earlier').scrollIntoViewIfNeeded();
@@ -541,9 +722,9 @@ test(
       await page.evaluate(() => {
         const s = window.fixture, now = Date.now(), projectKey = 'workspace-test';
         window.beforePaging = structuredClone({ parents: s.parents, tasks: s.tasks });
-        Object.assign(s.parents[0], { projectKey, projectName: '分页项目', lastActivityAt: now - 90_000 });
+        Object.assign(s.parents[0], { projectKey, projectName: '分页项目', projectRoot: 'E:/Paging', lastActivityAt: now - 90_000 });
         s.parents.unshift(...Array.from({ length: 18 }, (_, i) => ({
-          id: 'page-p' + i, title: '批量会话 ' + i, projectKey, projectName: '分页项目',
+          id: 'page-p' + i, title: '批量会话 ' + i, projectKey, projectName: '分页项目', projectRoot: 'E:/Paging',
           lastActivityAt: now - i * 1000, runningCount: i === 17 ? 1 : 0,
         })));
         s.tasks.push(...Array.from({ length: 9 }, (_, i) => ({
@@ -588,6 +769,46 @@ test(
       await page.evaluate(() => { Object.assign(window.fixture, window.beforePaging); window.tick(); });
       await page.setViewportSize({ width: 1100, height: 750 });
     });
+    await ctx.test('设置表单跟随其他面板的改动，只提交草稿字段，失败后仍能重试', async () => {
+      await page.getByRole('button', { name: '调度设置' }).click();
+      await page.getByRole('tab', { name: 'Codex', exact: true }).click();
+      const edit = page.getByLabel('同时运行任务数'), wait = page.getByLabel('默认等待检查上限（秒）'),
+        model = page.getByRole('combobox', { name: '默认模型' }), effort = page.getByRole('combobox', { name: '推理强度' }),
+        permission = page.getByRole('combobox', { name: '访问权限' }), save = page.getByRole('button', { name: '保存设置' });
+      await edit.fill('8');
+      await page.getByRole('tab', { name: '界面与目录' }).click();
+      await page.evaluate(() => {
+        window.savedFixtureSettings = { ...window.fixture.settings };
+        Object.assign(window.fixture.settings, { model: 'analysis-2', effort: 'high',
+          permission: 'read-only', defaultWaitCapSec: 300, maxConcurrent: 5 });
+        window.tick();
+      });
+      await page.getByRole('tab', { name: 'Codex', exact: true }).click();
+      assert.equal(await edit.inputValue(), '8');
+      assert.equal(await wait.inputValue(), '300');
+      assert.match(await model.textContent(), /分析模型 2/);
+      assert.match(await effort.textContent(), /高/);
+      assert.match(await permission.textContent(), /只读/);
+      await page.evaluate(() => { window.failSettings = true; });
+      await save.click();
+      await page.getByRole('alert').filter({ hasText: '暂时无法保存设置' }).waitFor();
+      assert.equal(await edit.inputValue(), '8');
+      await page.evaluate(() => {
+        window.failSettings = false;
+        window.fixture.settings.defaultWaitCapSec = 900;
+        window.tick();
+      });
+      assert.equal(await wait.inputValue(), '900');
+      await save.click();
+      assert.deepEqual(await page.evaluate(() => window.calls.filter(([k]) => k === 'settings').slice(-2)),
+        [['settings', { maxConcurrent: 8 }], ['settings', { maxConcurrent: 8 }]]);
+      await page.evaluate(() => {
+        window.fixture.settings = window.savedFixtureSettings;
+        window.tick();
+      });
+      assert.equal(await edit.inputValue(), '3');
+      await page.getByRole('button', { name: '返回工作台' }).click();
+    });
     await ctx.test('窄栏诊断、顶部状态、设置页签、搜索下拉和偏好保存', async () => {
       await page.setViewportSize({ width: 365, height: 710 });
       const chip = page.locator('#connection');
@@ -609,6 +830,20 @@ test(
       await page.screenshot({ path: path.join(artifacts, 'settings-diagnostics.png'), animations: 'disabled' });
       await diag.getByRole('button', { name: '健康检测', exact: true }).click();
       assert.equal((await page.evaluate(() => window.calls.at(-1)))[0], 'healthCheck');
+      assert.match(await page.locator('#toast').textContent(), /健康检测结果：Codex 异常/);
+      await page.evaluate(() => { window.quotaResult = { status: 'error', error: '账户额度暂不可用' }; });
+      await diag.getByRole('button', { name: '刷新额度', exact: true }).click();
+      assert.match(await page.locator('#toast').textContent(), /额度未刷新：账户额度暂不可用/);
+      await page.evaluate(() => { delete window.quotaResult; window.link(false); });
+      await diag.getByRole('button', { name: '重新连接面板' }).click();
+      assert.match(await page.locator('#toast').textContent(), /面板仍未连接/);
+      await page.evaluate(() => { window.bridgeReconnects = true; });
+      await diag.getByRole('button', { name: '重新连接面板' }).click();
+      assert.match(await page.locator('#toast').textContent(), /面板已重新连接/);
+      await page.evaluate(() => { window.reconnectStatus = 'disconnected'; });
+      await diag.getByRole('button', { name: '立即重连 Codex' }).click();
+      assert.match(await page.locator('#toast').textContent(), /重连结果：Codex 离线/);
+      await page.evaluate(() => { delete window.reconnectStatus; });
       await diag.getByRole('button', { name: '强制重启 Codex', exact: true }).click();
       await page.keyboard.press('Escape');
       assert.equal(await page.evaluate(() => window.calls.some(([k, p]) => k === 'reconnectCodex' && p.force)), false);
@@ -882,7 +1117,7 @@ test(
         await narrow.getByRole('button', { name: /分析应用启动/ }).click();
         const tool = narrow.locator('.kind-tool'),
           head = tool.locator('.event-title'),
-          bubble = narrow.locator('[data-key="event:brief"] .event-body'),
+          bubble = narrow.locator('.kind-user .event-body').first(),
           area = bubble.locator('.prompt-scroll'),
           toggle = bubble.locator('.prompt-toggle'),
           cmd = tool.locator('.command-text'),
@@ -907,7 +1142,7 @@ test(
         assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
         const preview = (await area.boundingBox()).height;
         assert(preview > 0 && preview < 70);
-        assert(await narrow.locator('[data-key="event:brief-short"] .prompt-toggle').isHidden());
+        assert(await narrow.locator('.kind-user .prompt-toggle').last().isHidden());
 
         // 展开后，分别从两块复制；包括双引号、回车和换行在内的原始内容必须不变。
         await head.click();
@@ -968,7 +1203,7 @@ test(
 
         await toggle.click();
         await narrow.waitForFunction(
-          () => document.querySelector('[data-key="event:brief"] .prompt-scroll').clientHeight === 260,
+          () => document.querySelector('.kind-user .prompt-scroll').clientHeight === 260,
         );
         assert((await bubble.boundingBox()).height <= 360);
         assert(
@@ -996,7 +1231,7 @@ test(
         await narrow.waitForFunction(
           (h) =>
             Math.abs(
-              document.querySelector('[data-key="event:brief"] .prompt-scroll').clientHeight - h,
+              document.querySelector('.kind-user .prompt-scroll').clientHeight - h,
             ) <= 1,
           preview,
         );

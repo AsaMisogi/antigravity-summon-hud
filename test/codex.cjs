@@ -15,6 +15,26 @@ function wire() {
   return { client, output, events, server };
 }
 
+test('异常 JSON 形状不会中断另一条线程；坏请求收到错误而不是进入任务状态',()=>{
+  const {client,output,events,server}=wire(), diagnostics=[];
+  client.on('diagnostic',s=>diagnostics.push(s));
+  client._receive(null);
+  server('item/completed',{threadId:'a'});
+  server('item/completed',{threadId:'a',item:{id:'f',type:'fileChange',changes:[null]}});
+  server('thread/tokenUsage/updated',{threadId:'a',tokenUsage:{last:null}});
+  server('turn/completed',{threadId:'a',turnId:'t',turn:null});
+  server('turn/plan/updated',{threadId:'a',plan:[null]});
+  server('item/tool/requestUserInput',{threadId:'a',questions:[null]},5);
+  server('mcpServer/elicitation/request',{threadId:'a',mode:'form',requestedSchema:{properties:{x:null}}},6);
+  assert.equal(diagnostics.length,6);
+  assert.deepEqual(output.map(x=>x.id),[5,6]);
+  assert.ok(output.every(x=>x.error));
+  assert.equal(client.questions.size,0);
+  assert.equal(events.length,0);
+  server('item/completed',{threadId:'b',turnId:'t',item:{id:'m',type:'agentMessage',text:'照常工作'}});
+  assert.deepEqual(events.map(e=>[e.threadId,e.text]),[['b','照常工作']]);
+});
+
 test('服务端请求与客户端 RPC 可以使用相同的 ID；问题只能由自己的线程回答一次', async () => {
   const { client, output, events, server } = wire();
   const rpc = client._rpc('model/list', {});
@@ -156,7 +176,7 @@ test('二进制覆盖与路径诊断对应实际安装文件', async t=>{
   assert.equal(await findBinary('fallback'),process.execPath);
   assert.equal((await binaryDetails(process.execPath)).path, await require('node:fs/promises').realpath(process.execPath));
   process.env.SUMMON_CODEX_BINARY=process.execPath+'.missing';
-  assert.equal(await findBinary('fallback'),'fallback');
+  await assert.rejects(findBinary('fallback'),/SUMMON_CODEX_BINARY.*missing/);
 });
 
 test('协作工具仅按需注册，立即应答并沿用线程归属；原始输入和资料分开', async () => {

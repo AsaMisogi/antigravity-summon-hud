@@ -52,6 +52,12 @@
           <rect x="8" y="8" width="12" height="13" rx="2" />
           <path d="M16 8V3H3v13h5" />
         </symbol>
+        <symbol id="icon-update" viewBox="0 0 24 24">
+          <path d="M12 16V4m-4 4 4-4 4 4M5 15v5h14v-5" />
+        </symbol>
+        <symbol id="icon-reload" viewBox="0 0 24 24">
+          <path d="M20 5v5h-5m4.4-.3a8 8 0 1 0 .5 5.3" />
+        </symbol>
       </defs>
     </svg>
     <template id="first-use-art"
@@ -76,6 +82,7 @@
       <button id="quota-btn" aria-label="账户额度" popovertarget="quota-pop">
         <span id="limits"></span>
       </button>
+      <button id="update-notice" type="button" aria-controls="settings-view" hidden><span></span></button>
       <button id="settings" class="icon-btn" aria-label="调度设置" title="调度设置"></button>
     </header>
     <!-- 原生 popover 负责 Esc、外部点击和触发器焦点恢复。 -->

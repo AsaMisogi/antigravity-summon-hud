@@ -1,52 +1,87 @@
-# agy召唤符 2.0
+# agy召唤符（Antigravity Summon HUD）
 
-在反重力左侧栏点击「插件」下的 **agy召唤符**，右侧就会打开 Sidecar 工作台，中间仍是原对话。你可以直接在对话里说：「用 agy召唤符 让 Codex 只读分析这个项目，告诉我最值得先解决的问题。」也可以用 `open_summon_panel` 打开同一工作台的 MCP App 入口。
+<p>
+  <img alt="Version 2.1.0" src="https://img.shields.io/badge/version-2.1.0-5B63D3">
+  <a href="LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/license-MIT-2E7D5A"></a>
+  <img alt="Node.js &gt;=22" src="https://img.shields.io/badge/Node.js-%3E%3D22-3C873A">
+  <img alt="Antigravity Plugin" src="https://img.shields.io/badge/Antigravity-Plugin-444C67">
+</p>
 
-## v2.0 可以做什么
+**以此符召唤来自codex的灵体们，为你而战**
 
-- **派单后让反重力等通知。** 后台等待命令监听本机事件，不需要模型轮询；等候期间不消耗模型 token。任务完成、需要回复或审批等可处理状态会唤醒反重力。默认 10 分钟兜底检查，可设 1–30 分钟；到点只报告状态，不停止任务、不重派。
-- **让同会话任务接力。** 借鉴蜂巢的协作方式，每场反重力会话有独立资料板。即使资料板为空，第一个子任务也能发布接口契约或发现；后续任务可引用资料或已完成任务的最终回复。用依赖关系（DAG）让任务等齐前置结果，独立任务仍可并行。成功后的最终回复也可自动写回资料板。
-- **从任务顶部读起。** 打开或切换任务先看说明、状态和待答事项。连续的工具调用与思考摘要默认折叠；要跟随输出时点「回到底部」。目录、任务详情和运行中的步骤每秒计时；续聊区分本轮与累计耗时。
-- **找得到原对话，也管理得了长列表。** 目录按「项目 → 反重力会话 → Codex 任务」排列。父会话优先显示同步来的反重力真实标题，找原聊天仍用复制的定位词在反重力按 **Ctrl+K** 搜索。右键父会话或按 **Shift+F10** 可派单、复制定位词、同步标题或管理资料。项目下的会话与会话下的任务都可点「显示更多」；也可直接搜索、筛选或排序。
-- **知道哪里断了。** 「连接与诊断」分别显示面板桥接、本机调度器、Codex 服务三层状态，另列标题同步。可手动重连或健康检测；强制重启 Codex 要二次确认，会中断活跃轮次。
-- **设置按用途分四页。** 在「Codex」「连接与诊断」「界面与目录」「协作与关于」分别管理默认权限、连接、分页和协作等设置。全局下拉框共用主题、键盘操作和选项较多时的搜索。
+在 Antigravity 对话里把工作交给本机 Codex。左边开整页统筹多条任务，右边开侧栏跟进当前聊天；任务跑起来后，不必让模型反复问「做完了吗」。
 
-## 派单权限与回复
+[![深色整页工作台：左边是项目、会话与任务；右边是任务结论与可折叠的执行时间线。](docs/screenshots/workspace-wide.png)](docs/screenshots/workspace-wide.png)
 
-常规开发、构建、测试任务让 `codex_dispatch` **省略 `permission`**，继承你在设置中选的默认权限；只有纯只读分析或审计才显式传 `permission: "read-only"`。不要把常规任务额外降为 `workspace-write`，以免出现本可避免的审批弹窗。
+*整页工作台：多项目任务与执行时间线一屏可见，额度和更新提示留在顶栏。文中截图使用虚构项目、任务、额度和更新数据，点击可看原图。*
 
-初始为「完整权限」，可按当前系统用户的权限读写文件、执行命令；也可在设置里改为「工作区可写」或「只读」。反重力不能替你提权或批准请求。普通追问可由反重力答复，也可在面板中回答；权限审批由本人处理。停止或结束后可在原任务续聊，关闭侧栏不取消任务。默认最多并发 3 个任务，可调至 1–12 个。
+## 快速开始
 
-顶栏显示账户额度的**剩余比例**，点开可看重置时间和服务上报的权益；只上报周窗口时只显示周额度。任务的上下文用量另列在「运行信息」。
+需要 **Windows**、支持 Sidecar 或 MCP Apps 的 **Antigravity 桌面版**、已登录的本机 **Codex**，以及 **Node.js 22.13 或更新版本**。用 Git 获取源码或使用面板增量更新时，还需要命令行能找到 **Git**。
 
-## 安装、更新与卸载（Windows）
+1. 用 PowerShell 克隆仓库并安装：
 
-需要支持 Sidecar 或 MCP Apps 的 Antigravity App、已登录的本机 Codex 和 Node.js **22.13+**。在项目根目录运行：
+   ```powershell
+   git clone https://github.com/AsaMisogi/antigravity-summon-hud.git
+   cd antigravity-summon-hud
+   npm run install:local
+   ```
+
+   已下载 ZIP 时只需在解压后的项目根目录运行最后一行。仓库附带宿主运行包，安装前无需运行 `npm install`。从 2.0 升级时，请先等任务结束并退出 Antigravity，让旧侧板释放安装目录。
+
+2. 重新打开 Antigravity。在左栏「插件」下点击 **agy召唤符**，即可打开整页工作台。
+3. 打开一个项目对话，直接说：
+
+   > 用 agy召唤符让 Codex 只读分析当前项目：找出启动时最耗时的一步，给我依据和一个改进建议。
+
+## 派出去，再接着聊
+
+- **左栏整页统筹，右栏贴着对话。** 整页按「项目 → Antigravity 会话 → Codex 任务」组织，可以搜索和筛选。只想看眼前这条任务时，从对话右侧打开 **agy召唤符**，或在对话里说「打开 agy召唤符」。两处是同一套任务；关掉面板不会取消任务。
+- **零 Token 后台等待。** 派单后由本机事件通知 Antigravity；任务完成、需要追问或审批时再接着处理。后台等候本身不消耗模型 Token，Codex 执行任务仍使用账户额度。默认 10 分钟兜底报告一次状态，到点不停止、不重派。
+- **让任务接力，不用手动搬结果。** 比如请 Codex「先梳理导出字段并发布到协作资料板，再让另一个任务引用这份资料写校验测试」。有依赖的任务等前置结果，独立任务可以并行；资料只在同一个 Antigravity 会话内共享。
+- **进度、结论和额度分开看。** 顶栏显示账户剩余额度，点开可看重置时间；任务详情保留结构化时间线，折叠工具步骤，把任务指令、进展和结论留在阅读区。打开「运行信息」可查看本轮的模型和上下文占用。
+
+| 右栏侧板 · 浅色 | 协作与关于 · 深色 |
+| :---: | :---: |
+| <a href="docs/screenshots/sidepane-narrow.png"><img width="246" src="docs/screenshots/sidepane-narrow.png" alt="窄侧栏：在聊天旁查看待答问题、可选答案和任务进展。"></a> | <a href="docs/screenshots/about-update.png"><img width="440" src="docs/screenshots/about-update.png" alt="协作与关于：当前版本、可安装的新提交和微信赞赏码。"></a> |
+| 不离开聊天，直接回答 Codex 的问题。 | 确认新提交后再更新，无需重新下载整个仓库。 |
+
+### 权限由你决定
+
+`设置 → Codex` 提供「只读」「工作区可写」「完整权限」。初始为**完整权限**，Codex 能以当前系统用户身份读写文件、执行命令；只做代码审阅时，派单写清「只读」即可。常规任务继承设置里的默认权限。普通追问可以让 Antigravity 回答，也可以在面板里直接答；权限审批必须由你本人确认。需要再次交代同一件事，可在原任务中续聊。
+
+## 更新、卸载与本地数据
+
+**更新。** 插件启动后默认静默检查项目 GitHub 仓库的 `main` 分支，用本地 Git 缓存增量下载新内容。检查不会启动 Codex，也不会自动安装。顶栏出现「有更新」时，点击它，或进入 **设置 → 协作与关于 → 版本与更新**。确认版本与提交后点「立即增量更新」。任务还在执行、待答或排队时，等它们结束再更新；安装完成后重启或重载 Antigravity。
+
+网络不可用或 Git 无权访问时，可以先继续使用现有版本。若从含本地修改的源码安装，插件不会覆盖这些改动；请改用干净的发布源码，再运行 `npm run install:local`。
+
+**卸载。** 等任务结束并退出 Antigravity，在源码根目录运行 `npm run uninstall:local`。这会移除插件入口，保留历史、设置与协作资料。
+
+| 位置 | 内容 |
+| --- | --- |
+| `%USERPROFILE%\.gemini\config\plugins\summon-hud` | 插件运行文件 |
+| `%LOCALAPPDATA%\SummonHUD\history.sqlite` | 任务历史、设置和协作资料 |
+| `%LOCALAPPDATA%\SummonHUD\updater\` | Git 增量缓存与检查状态 |
+
+**隐私。** 插件把历史和资料存到本机，不读取 Antigravity 聊天日志，也不打开 Codex 登录凭据文件。派发的指令、引用资料及任务读取的上下文仍可能交给 Codex 服务处理，别在其中放凭据。备份历史前先结束任务并关闭应用；如同目录里还有 SQLite 的 `-wal`、`-shm` 文件，请和数据库一起保存。
+
+遇到连接问题，先打开 **设置 → 连接与诊断**，确认是面板桥接、本机调度器还是 Codex 服务断开。若派发提示缺少会话绑定，请回到 Antigravity 项目对话中重试，并确认插件 Hooks 已启用。
+
+## 开发与测试
 
 ```powershell
-npm run install:local
-```
-
-首次安装和更新用同一个命令，目标是 `%USERPROFILE%\.gemini\config\plugins\summon-hud`。随附的 `host/dist/` 让安装无需联网或安装开发依赖。安装器不改应用程序或其他插件；有任务执行或排队时不会更新，请等任务结束再运行。更新前一版保存在 `%USERPROFILE%\.gemini\config\.summon-hud-updates\`。
-
-安装后重开反重力，让宿主加载新入口。若只需重载 MCP，可在「插件 → 已安装 → agy召唤符 → MCP」重启 `desk`，再关掉旧面板并重新打开。用 `npm run uninstall:local` 卸载插件，历史不会删除。
-
-历史、设置和资料保存在 `%LOCALAPPDATA%\SummonHUD\history.sqlite`。意外退出后，未完成的活跃轮次会标记为中断，不自动重做；原 Codex 线程仍在时可续聊。备份请先结束任务并关闭应用，连同同目录中还存在的 SQLite `-wal`、`-shm` 文件一起保存。
-
-## 测试与排查
-
-`npm test` 运行 Node 测试。**要包含浏览器测试，先提供 Playwright 和 Chromium**：Playwright 已能从项目解析时不必设 `PLAYWRIGHT_PATH`；如果用独立安装的模块和浏览器，可分别指定它们的路径：
-
-```powershell
-$env:PLAYWRIGHT_PATH = 'C:/path/to/node_modules/playwright'
-$env:UI_CHROMIUM_PATH = 'C:/path/to/chrome-headless-shell.exe'
 npm test
+npm --prefix host ci
+npm --prefix host run build
 ```
 
-浏览器测试使用模拟任务，不调用真实 Codex；截图默认写到系统临时目录，也可用 `UI_CAPTURE_DIR` 指定，例如 `ui-captures`。真实账户协议复测另见 [Codex 协议说明](docs/codex-protocol.md)。修改 `host/bridge.mjs`、`host/sdk.mjs` 或打包依赖后，在 `host/` 运行 `npm ci`，再从根目录运行 `node host/build.cjs`；保留 `host/dist/` 的产物和许可证。
+`npm test` 默认离线，不调用真实 Codex。浏览器用例需要 Playwright 和 Chromium：可以用 `PLAYWRIGHT_PATH` 指向已有的 Playwright 安装，用 `UI_CHROMIUM_PATH` 指向已有的 Chromium 可执行文件。缺少 Playwright 时会跳过浏览器用例。修改宿主桥接后请重新构建并保留 `host/dist/` 产物；只改界面无需重打宿主包。
 
-- **缺少会话绑定：**确认在反重力对话中调用本插件，且 Hooks 已启用。不要手填会话 ID。
-- **任务、模型或额度不更新：**先看「连接与诊断」是哪一层断开。本机调度器启动错误见 `%LOCALAPPDATA%\SummonHUD\service.log`。
-- **商店版报 `registered Core process has no package identity`：**需要保留沙箱时，安装支持沙箱的独立 Codex CLI，将 `SUMMON_CODEX_BINARY` 设为其绝对路径。等任务结束、调度器退出后，从能读取新变量的进程重开宿主，再用原权限验证。插件不会为绕过错误自动放宽权限。
+需要验证当前账户的真实派单与续聊时，设置 `SUMMON_CODEX_LIVE=1` 后运行 `npm run test:live`，会使用少量模型额度。协议字段与调试步骤见 [Codex 协议说明](docs/codex-protocol.md)。
 
-进一步阅读：[工作台操作](ui/PRODUCT.md) · [界面设计](ui/DESIGN.md) · [宿主接入](host/README.md) · [后端契约](src/backend-contract.md)
+## 关于
+
+作者：[朝禊ASOGI](https://space.bilibili.com/315312) · [MIT 开源协议](LICENSE)
+
+如果 agy召唤符帮你省下了反复盯任务的时间，欢迎给仓库点个 Star，也可以在插件的「协作与关于」用微信扫码赞赏。

@@ -1,4 +1,5 @@
-/* 渲染器不持有 Codex 权限和凭证：所有操作只经过宿主注入的 summonBridge。 */
+/* 模块地图：桥接和快照 → 目录、额度与时间线 → 设置与更新 → 派发、协作与回复。
+ * 渲染器不持有 Codex 权限和凭证；业务操作统一经过宿主注入的 summonBridge。 */
 (() => {
   'use strict';
   const ui = window.summonUI;
@@ -9,18 +10,7 @@
     if (str != null) n.textContent = String(str);
     return n;
   };
-  // 图标使用文档内的静态符号。模型和会话内容只进入文本节点。
-  const ico = (key) => {
-    const ns = 'http://www.w3.org/2000/svg',
-      n = document.createElementNS(ns, 'svg');
-    n.setAttribute('class', key === 'go' ? 'ico chevron' : 'ico');
-    n.setAttribute('aria-hidden', 'true');
-    n.setAttribute('viewBox', '0 0 24 24');
-    const use = document.createElementNS(ns, 'use');
-    use.setAttribute('href', '#icon-' + key);
-    n.append(use);
-    return n;
-  };
+  const ico = ui.symbol;
   const btn = (label, cls, fn, key) => {
     const b = el('button', cls, label);
     b.type = 'button';
@@ -203,11 +193,19 @@
     if (first && taskId && taskId !== state.detailTaskId) requestDetail(taskId);
   }
   function connection(on) {
+    const becameReady = on && !connected;
     connected = !!on;
     renderConnection();
     renderSettings();
     if (!received) render();
     if (connected && Object.keys(patch).length) savePrefsSoon();
+    if (becameReady) {
+      void refreshUpdateStatus();
+      if (!startupStatusRead) {
+        // 宿主晚几秒才发起 Git 检查。启动后补读一次缓存，不用常驻轮询。
+        startupStatusRead = setTimeout(() => { if (!document.hidden) void refreshUpdateStatus(); }, 15_000);
+      }
+    }
   }
   const codexStates = {
     idle: ['已连接', 'online', 'Codex 待命'],
@@ -350,7 +348,7 @@
     ids.has(id) ? ids.delete(id) : ids.add(id);
     changeFold({ [field]: [...ids] });
   }
-  const contextCount = (p) => state.contextCounts?.[p?.id] ?? p?.contextCount ?? 0;
+  const contextCount = (p) => state.contextCounts?.[p?.id] ?? 0;
   async function runAction(name, payload, feedback) {
     try {
       const result = await act(name, payload);
@@ -427,31 +425,6 @@
     $('search').value = '';
     changePrefs({ viewTab: 'all', dateFilter: 'all', dateFrom: '', dateTo: '' });
   }
-  // 历史快照没有 projectKey。分段清理重复分隔符、点目录和尾斜杠；
-  // Windows 盘符和 UNC 路径忽略大小写，POSIX 路径则保留大小写。
-  function legacyProject(path) {
-    const source = String(path || '')
-      .trim()
-      .replace(/\\/g, '/');
-    if (!source) return { id: '__no_project__', root: '', name: '无项目' };
-    const win = /^(?:[A-Za-z]:|\/\/)/.test(source),
-      prefix = source.startsWith('//') ? '//' : source.startsWith('/') ? '/' : '';
-    const parts = [];
-    for (const part of source.split('/')) {
-      if (!part || part === '.') continue;
-      if (part === '..' && parts.length && !/^[a-z]:$/i.test(parts.at(-1))) {
-        parts.pop();
-        continue;
-      }
-      if (part !== '..') parts.push(part);
-    }
-    const root = prefix + parts.join('/') + (/^[a-z]:$/i.test(parts.join('/')) ? '/' : '');
-    return {
-      id: 'cwd:' + (win ? root.toLowerCase().replaceAll('/', '\\') : root),
-      root,
-      name: parts.at(-1) || root,
-    };
-  }
   const sorting = createSelect('排序', {
     lastActivity: '最近活跃', createdAt: '创建时间', status: '待处理优先', oldestActivity: '最早活动',
   }, prefs.sortBy, (sortBy) => changePrefs({ sortBy }), 'sortBy', '排序');
@@ -505,10 +478,7 @@
           : b.time - a.time) ||
       a.title.localeCompare(b.title);
     for (const p of state.parents) {
-      const legacy = legacyProject(p.projectRoot || p.cwd),
-        root = p.projectRoot || legacy.root;
-      const id = p.projectKey || legacy.id,
-        title = p.projectName || legacy.name;
+      const { projectKey: id, projectName: title, projectRoot: root } = p;
       if (!allProjects.has(id))
         allProjects.set(id, {
           id,
@@ -710,10 +680,11 @@
         ([key]) => key,
         () => {
           const n = el('span', 'meter'),
-            bar = el('span', 'meter-track');
+            bar = el('span', 'meter-track'), label = el('span', 'meter-name');
           bar.append(el('i'));
+          if (!detail) label.append(el('span'), el('span', 'meter-remain', ' 剩'));
           n.append(
-            el('span', 'meter-name'),
+            label,
             el('strong'),
             bar,
             el('small', 'health'),
@@ -727,7 +698,8 @@
             level = v == null ? 'unknown' : v > 30 ? 'good' : v > 15 ? 'low' : 'critical';
           n.dataset.level = level;
           const [label, num, bar, health, reset] = n.children;
-          put(label, detail ? (key === 'weekly' ? '7 天周额度' : '5 小时额度') : name + ' 剩 ');
+          if (detail) put(label, key === 'weekly' ? '7 天周额度' : '5 小时额度');
+          else put(label.firstChild, name);
           put(num, (detail ? '剩余 ' : '') + (v == null ? '—' : v + '%'));
           bar.hidden = v == null;
           bar.firstChild.style.transform = 'scaleX(' + Math.max(0, Math.min(1, v / 100)) + ')';
@@ -1198,7 +1170,7 @@
   function paintStepChildren(row) {
     // 收起时不为长命令和日志创建 DOM；已展开的节点保留以支持过渡和之后复用。
     if (row.painted === row.steps) return;
-    reconcile(row.list, row.steps, (e) => e.id, makeEvent, paintEvent);
+    reconcile(row.list, row.steps, ui.eventKey, makeEvent, paintEvent);
     row.painted = row.steps;
   }
   function paintStepSummary(row, now = Date.now()) {
@@ -1423,19 +1395,24 @@
     return ui.createCustomSelect({ id, label, prefix, options, value, onChange });
   }
   // 新任务和偏好设置复用同一组字段；空模型/空强度交给 Codex 默认配置决定。
-  function config(form, config, defaults) {
+  function config(form, initial, defaults, onEdit) {
     const permissionHints = {
       'read-only': '只读取项目，适合分析和审阅。',
       'workspace-write': '可修改工作区；超出范围的操作可能需要你确认。',
       'danger-full-access': '可在本机读取、修改文件并执行命令。只对你信任的任务使用。',
     };
-    const model = createSelect(defaults ? '默认模型' : '模型', [], config.model, () => updateEff(effort.value, false)),
-      effort = createSelect('推理强度', [], config.effort),
+    const model = createSelect(defaults ? '默认模型' : '模型', [], initial.model, () => {
+        const previous = effort.value;
+        updateEff(previous, false);
+        onEdit?.('model', ...(effort.value !== previous ? ['effort'] : []));
+      }),
+      effort = createSelect('推理强度', [], initial.effort, () => onEdit?.('effort')),
       help = el('p', 'permission-note'),
       permission = createSelect('访问权限', Object.entries(permissions).map(([value, label]) =>
-        ({ value, label, hint: permissionHints[value] })), config.permission || 'danger-full-access',
-        (value) => put(help, permissionHints[value])),
+        ({ value, label, hint: permissionHints[value] })), initial.permission,
+        (value) => { put(help, permissionHints[value]); onEdit?.('permission'); }),
       row = el('div', 'fields-row');
+    let modelSignature, effortSignature;
     function updateEff(wanted, preserveUnknown) {
       const opts = state.models?.find((m) => m.id === model.value)?.efforts || Object.keys(efforts);
       const choices = [{ value: '', label: '模型默认' }, ...opts.map((e) => ({
@@ -1445,26 +1422,32 @@
         if (preserveUnknown) choices.push({ value: wanted, label: wanted + '（已设置）' });
         else wanted = '';
       }
-      effort.setOptions(choices, wanted || '');
+      const signature = JSON.stringify(choices);
+      if (signature !== effortSignature) {
+        effortSignature = signature;
+        effort.setOptions(choices, wanted);
+      } else effort.setValue(wanted);
     }
-    let modelSignature;
-    function syncModels() {
-      const signature = JSON.stringify(state.models);
-      if (modelSignature === signature) return;
-      modelSignature = signature;
+    const read = () => ({ model: model.value, effort: effort.value, permission: permission.value });
+    function paint(values) {
       const choices = [{ value: '', label: 'Codex 默认模型' }, ...state.models.map((m) => ({
         value: m.id, label: m.name || m.id, hint: m.id !== m.name ? m.id : '',
       }))];
-      if (model.value && !choices.some((o) => o.value === model.value))
-        choices.push({ value: model.value, label: model.value + '（已设置）' });
-      model.setOptions(choices);
-      updateEff(effort.value, true);
+      if (values.model && !choices.some((o) => o.value === values.model))
+        choices.push({ value: values.model, label: values.model + '（已设置）' });
+      const signature = JSON.stringify(choices);
+      if (signature !== modelSignature) {
+        modelSignature = signature;
+        model.setOptions(choices, values.model);
+      } else model.setValue(values.model);
+      updateEff(values.effort, true);
+      permission.setValue(values.permission);
+      put(help, permissionHints[permission.value]);
     }
-    syncModels();
-    put(help, permissionHints[permission.value]);
+    paint(initial);
     row.append(field(defaults ? '默认模型' : '模型', model.el), field('推理强度', effort.el));
     form.append(row, field('访问权限', permission.el), help);
-    return { syncModels, read: () => ({ model: model.value, effort: effort.value, permission: permission.value }) };
+    return { paint, read };
   }
   function submitForm(form, caption, perform, { modal = null, cancel } = {}) {
     const actions = el('div', 'form-actions'),
@@ -1509,20 +1492,26 @@
   const settingsView = $('settings-view'), settingsContent = $('settings-content'),
     settingsNav = settingsView.querySelector('[role="tablist"]');
   const settingsTabs = [
-    ['codex', 'Codex'], ['connection', '连接与诊断'],
-    ['interface', '界面与目录'], ['collaboration', '协作与关于'],
+    ['codex', 'Codex', codexPanel], ['connection', '连接与诊断', connectionPanel],
+    ['interface', '界面与目录', interfacePanel], ['collaboration', '协作与关于', collaborationPanel],
   ];
   let settingsFocus;
   const tabPanels = new Map();
-  for (const [id, title] of settingsTabs) {
-    const tab = btn(title, '', () => selectSettingsTab(id));
+  // 四个 tabpanel 先占好位置，aria-controls 永远有目标；只有内容按需初始化。
+  for (const [i, [id, title, build]] of settingsTabs.entries()) {
+    const tab = btn(title, '', () => selectSettingsTab(id)), panel = el('div', 'settings-panel');
     tab.id = 'tab-' + id;
+    panel.id = 'settings-' + id;
     tab.setAttribute('role', 'tab');
-    tab.setAttribute('aria-controls', 'settings-' + id);
+    tab.setAttribute('aria-controls', panel.id);
+    panel.setAttribute('role', 'tabpanel');
+    panel.setAttribute('aria-labelledby', tab.id);
+    panel.hidden = true;
     settingsNav.append(tab);
+    settingsContent.append(panel);
+    tabPanels.set(id, { panel, build });
     tab.onkeydown = (e) => {
-      const index = settingsTabs.findIndex(([key]) => key === id);
-      const target = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: settingsTabs.length - 1 }[e.key];
+      const target = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: settingsTabs.length - 1 }[e.key];
       if (target === undefined) return;
       e.preventDefault();
       const next = settingsTabs[(target + settingsTabs.length) % settingsTabs.length][0];
@@ -1557,22 +1546,15 @@
       tab.setAttribute('aria-selected', selected);
       tab.tabIndex = selected ? 0 : -1;
       if (selected) settingsNav.style.setProperty('--index', i);
-      if (tabPanels.has(id)) tabPanels.get(id).el.hidden = !selected;
+      tabPanels.get(id).panel.hidden = !selected;
     }
-    if (!tabPanels.has(activeTab)) {
-      const panel = { codex: codexPanel, connection: connectionPanel,
-        interface: interfacePanel, collaboration: collaborationPanel }[activeTab]();
-      panel.el.id = 'settings-' + activeTab;
-      panel.el.setAttribute('role', 'tabpanel');
-      panel.el.setAttribute('aria-labelledby', 'tab-' + activeTab);
-      tabPanels.set(activeTab, panel);
-      settingsContent.append(panel.el);
-    }
-    tabPanels.get(activeTab).paint?.();
+    const active = tabPanels.get(activeTab);
+    active.paint ??= active.build(active.panel);
+    active.paint();
   }
   function settingGroup(title, desc) {
     const group = el('section', 'settings-group');
-    group.append(el('h3', '', title));
+    group.append(el('h2', '', title));
     if (desc) group.append(el('p', 'subtext', desc));
     return group;
   }
@@ -1581,39 +1563,68 @@
     Object.assign(n, { type: 'number', min, max, step: 1, value, required: true });
     return n;
   }
-  function codexPanel() {
-    const root = el('div', 'settings-panel'), form = el('form'),
+  function codexPanel(root) {
+    const form = el('form'), editable = el('fieldset', 'settings-fields'), dirty = new Set(),
       defaults = settingGroup('派发默认值', '新任务默认采用这些设置，派发时可单独调整。'),
-      s = state.settings || {}, fields = config(defaults, s, true),
-      concurrency = numberInput(1, 12, s.maxConcurrent ?? 3),
-      wait = numberInput(60, 1800, s.defaultWaitCapSec ?? prefs.defaultWaitCapSec ?? 600),
+      current = () => ({ model: '', effort: '', permission: 'danger-full-access',
+        maxConcurrent: 3, defaultWaitCapSec: 600, ...state.settings }),
+      s = current(), fields = config(defaults, s, true, track),
+      concurrency = numberInput(1, 12, s.maxConcurrent),
+      wait = numberInput(60, 1800, s.defaultWaitCapSec),
       limits = settingGroup('调度与等待', '降低并发上限不会中断已运行的任务。'),
       row = el('div', 'fields-row'), presets = el('div', 'wait-presets'),
       details = el('details', 'disclosure capability-list'), inventory = el('ul', 'inventory');
+    const read = () => ({ ...fields.read(), maxConcurrent: concurrency.valueAsNumber, defaultWaitCapSec: wait.valueAsNumber });
+    // 脏字段属于本次编辑，其余字段归快照；失败不清草稿，也不提交其他面板刚改的值。
+    function track(...keys) {
+      const values = read(), remote = current();
+      for (const key of keys) {
+        if (Object.is(values[key], remote[key])) dirty.delete(key);
+        else dirty.add(key);
+      }
+    }
     row.append(field('同时运行任务数', concurrency), field('默认等待检查上限（秒）', wait));
     const paintPresets = () => {
       for (const n of presets.children) n.setAttribute('aria-pressed', Number(n.dataset.seconds) === wait.valueAsNumber);
     };
     for (const minutes of [5, 10, 15, 30]) {
-      const button = btn(minutes + ' 分', '', () => { wait.value = minutes * 60; paintPresets(); });
+      const button = btn(minutes + ' 分', '', () => {
+        wait.value = minutes * 60;
+        track('defaultWaitCapSec');
+        paintPresets();
+      });
       button.dataset.seconds = minutes * 60;
       presets.append(button);
     }
-    wait.oninput = paintPresets;
-    paintPresets();
+    wait.oninput = () => { track('defaultWaitCapSec'); paintPresets(); };
+    concurrency.oninput = () => track('maxConcurrent');
     limits.append(row, presets, el('p', 'hint', '超过此时间会先返回检查结果，Codex 仍可继续执行。'));
-    form.append(defaults, limits);
+    editable.append(defaults, limits);
+    form.append(editable);
     submitForm(form, '保存设置', async () => {
-      const values = { ...fields.read(), maxConcurrent: concurrency.valueAsNumber, defaultWaitCapSec: wait.valueAsNumber };
-      const saved = await act('settings', values);
-      state.settings = { ...state.settings, ...values, ...saved };
-      toast('已保存调度设置');
+      const values = read(), remote = current();
+      const keys = [...dirty].filter((key) => !Object.is(values[key], remote[key]));
+      if (!keys.length) { dirty.clear(); toast('没有需要保存的更改'); return; }
+      ui.closePopup(false);
+      editable.disabled = true;
+      try {
+        const saved = await act('settings', Object.fromEntries(keys.map((key) => [key, values[key]])));
+        for (const key of keys) state.settings[key] = saved[key];
+        dirty.clear();
+        renderSettings();
+        toast('已保存调度设置');
+      } finally { editable.disabled = false; }
     });
     details.append(el('summary', '', 'Codex 能力清单'), inventory);
     root.append(form, details);
     let previous;
-    return { el: root, paint() {
-      fields.syncModels();
+    return () => {
+      const values = read(), remote = current();
+      const value = (key) => dirty.has(key) ? values[key] : remote[key];
+      fields.paint({ model: value('model'), effort: value('effort'), permission: value('permission') });
+      if (!dirty.has('maxConcurrent') && concurrency.valueAsNumber !== remote.maxConcurrent) concurrency.value = remote.maxConcurrent;
+      if (!dirty.has('defaultWaitCapSec') && wait.valueAsNumber !== remote.defaultWaitCapSec) wait.value = remote.defaultWaitCapSec;
+      paintPresets();
       const caps = state.capabilities || {}, key = JSON.stringify(caps);
       if (key === previous) return;
       previous = key;
@@ -1626,13 +1637,13 @@
       });
       for (const [id, msg] of Object.entries(caps.errors || {})) items.push(el('li', 'error', id + '：' + msg));
       inventory.replaceChildren(...items);
-    } };
+    };
   }
   function dateTime(ms) {
     return date(ms)?.toLocaleString('zh-CN') || '—';
   }
-  function connectionPanel() {
-    const root = el('div', 'settings-panel'), cards = el('div', 'diagnostic-grid'),
+  function connectionPanel(root) {
+    const cards = el('div', 'diagnostic-grid'),
       actions = el('div', 'diagnostic-actions'), restart = el('div', 'restart-actions');
     const card = (title, items) => {
       const group = settingGroup(title), dl = el('dl', 'diagnostic-data'), fields = {};
@@ -1659,26 +1670,40 @@
     function consume(patch) {
       if (patch) { Object.assign(state, patch); render(); }
     }
-    function operation(label, name, payload, message, apply) {
+    function operation(label, name, feedback) {
       const button = btn(label, '', async () => {
         button.disabled = true;
         button.setAttribute('aria-busy', 'true');
         try {
-          const result = await act(name, payload);
-          apply?.(result);
-          toast(message);
+          toast(feedback(await act(name, {})));
         } catch (e) { toast(fail(e)); }
         finally { button.disabled = false; button.removeAttribute('aria-busy'); }
       });
       return button;
     }
-    const connect = operation('立即重连 Codex', 'reconnectCodex', {}, 'Codex 连接检查已完成',
-      (connection) => consume({ connection }));
-    const health = operation('健康检测', 'healthCheck', {}, '健康检测已完成', consume);
-    const quota = operation('刷新额度', 'refreshLimits', {}, '额度刷新已完成', (limits) => consume({ limits }));
+    const codexFeedback = (connection, success, operation) => {
+      const service = connection.codex;
+      if (service.status === 'connected') return success;
+      return operation + '：' + (service.lastError || codexStates[service.status]?.[2] || '未取得 Codex 状态');
+    };
+    const connect = operation('立即重连 Codex', 'reconnectCodex', (connection) => {
+      consume({ connection });
+      return codexFeedback(connection, 'Codex 已连接', '重连结果');
+    });
+    const health = operation('健康检测', 'healthCheck', (snapshot) => {
+      consume(snapshot);
+      return codexFeedback(snapshot.connection, '健康检测：Codex 已连接', '健康检测结果');
+    });
+    const quota = operation('刷新额度', 'refreshLimits', (limits) => {
+      consume({ limits });
+      return limits.status === 'ready' ? '额度已刷新' : '额度未刷新：' + (limits.error || '未取得最新额度');
+    });
     const reconnectBridge = btn('重新连接面板', '', async () => {
       reconnectBridge.disabled = true;
-      try { await b.reconnect(); } catch (e) { toast(fail(e)); }
+      try {
+        await b.reconnect();
+        toast(connected ? '面板已重新连接' : '面板仍未连接，将继续自动重试');
+      } catch (e) { toast(fail(e)); }
       finally { reconnectBridge.disabled = false; }
     });
     actions.append(connect, health, quota, btn('同步全部标题', '', () => syncTitles()), reconnectBridge);
@@ -1686,11 +1711,12 @@
       btn('强制重启 Codex', 'danger', () => confirmAction('强制重启 Codex？',
         '这会中断正在运行或等待回复的轮次，不会自动重放。已排队的任务将在握手完成后继续调度。',
         '确认强制重启', async () => {
-          consume({ connection: await act('reconnectCodex', { force: true }) });
-          toast('已重启 Codex');
+          const connection = await act('reconnectCodex', { force: true });
+          consume({ connection });
+          toast(codexFeedback(connection, '已重启 Codex', '重启结果'));
         })));
     root.append(cards, actions, restart);
-    return { el: root, paint() {
+    return () => {
       const c = state.connection || {}, d = c.daemon, service = c.codex, title = c.antigravity;
       const mode = String(b?.mode || '').toLowerCase();
       bridge({ state: connected ? '已连接' : '重连中', mode: mode.includes('sidecar') ? 'Sidecar' :
@@ -1707,7 +1733,7 @@
         state: title?.titleSyncOk == null ? '尚未尝试' : title.titleSyncOk ? '可用' : '失败',
         last: dateTime(title?.lastSyncedAt), error: title?.lastError || '无' });
       reconnectBridge.hidden = connected || typeof b?.reconnect !== 'function';
-    } };
+    };
   }
   function switchRow(title, hint, control) {
     const row = el('div', 'setting-switch-row'), copy = el('div');
@@ -1715,8 +1741,8 @@
     row.append(copy, control);
     return row;
   }
-  function interfacePanel() {
-    const root = el('div', 'settings-panel'), directory = settingGroup('目录与时间线'),
+  function interfacePanel(root) {
+    const directory = settingGroup('目录与时间线'),
       appearance = settingGroup('阅读外观', '更改会立即应用到整个面板。');
     const rows = [
       [directory, 'projectPageSize', '每项目默认显示会话数', { 5: '5 个', 10: '10 个', 20: '20 个', 0: '全部' }, Number],
@@ -1734,21 +1760,152 @@
       (collapseSteps) => changePrefs({ collapseSteps }));
     directory.append(switchRow('默认折叠过程步骤', '把连续命令和思考摘要合并成一行。', foldSteps.el));
     root.append(directory, appearance);
-    return { el: root, paint() {
+    return () => {
       rows.forEach(([key, control]) => control.setValue(prefs[key]));
       foldSteps.setChecked(prefs.collapseSteps);
+    };
+  }
+  // 更新状态独立于调度快照：后台只读缓存，手动请求期间不让迟到的缓存覆盖用户操作。
+  const panelMeta = window.__SUMMON_PANEL_META__;
+  const updateButton = $('update-notice'), noticeIcon = ico('update');
+  updateButton.prepend(noticeIcon);
+  let updateView = { status: 'not_checked' }, updateFeedback = '', updateOperation = '',
+    statusReading = false, statusReadAt = -Infinity, updateEpoch = 0, startupStatusRead;
+  function paintUpdate() {
+    const notice = ui.updateNotice(updateView.status);
+    if (notice) {
+      if (updateButton.title !== notice.label) {
+        noticeIcon.firstChild.setAttribute('href', updateView.status === 'update_available' ? '#icon-update' : '#icon-reload');
+        put(updateButton.lastElementChild, notice.text);
+        updateButton.setAttribute('aria-label', notice.label);
+        updateButton.title = notice.label;
+      }
+    } else if (document.activeElement === updateButton) $('settings').focus({ preventScroll: true });
+    updateButton.hidden = !notice;
+    renderSettings();
+  }
+  async function refreshUpdateStatus() {
+    if (!connected || updateOperation || statusReading || Date.now() - statusReadAt < 2_000) return;
+    statusReading = true;
+    statusReadAt = Date.now();
+    const epoch = updateEpoch;
+    try {
+      const status = await act('updateStatus');
+      if (epoch === updateEpoch) {
+        updateView = status;
+        paintUpdate();
+      }
+    } catch { /* 后台读取失败保留上次状态，不打断用户。 */ }
+    finally { statusReading = false; }
+  }
+  async function runUpdate(name, candidate) {
+    if (updateOperation) return;
+    ++updateEpoch;
+    updateOperation = name;
+    updateFeedback = '';
+    paintUpdate();
+    try {
+      const result = await act(name, candidate ? { commit: candidate.commit } : {});
+      // 任务忙或安装失败时，后端仍保留原候选；让用户可以原地重试。
+      if (result.status === 'busy' ||
+        (candidate && result.status === 'error' && result.candidate?.commit === candidate.commit)) {
+        updateFeedback = result.message || ui.updateLabels[result.status];
+      } else updateView = result;
+    } catch (e) {
+      updateFeedback = (candidate ? '未能安装更新：' : '未能检查更新：') + fail(e);
+    } finally {
+      updateOperation = '';
+      paintUpdate();
+    }
+  }
+  function aboutLink(text, url) {
+    const link = el('a', 'about-link', text);
+    Object.assign(link, { href: url, target: '_blank', rel: 'noopener noreferrer' });
+    link.append(ico('send'));
+    if (b?.openLink) link.addEventListener('click', async (e) => {
+      e.preventDefault();
+      const { opened } = await b.openLink(url);
+      if (!opened) toast(await copy(url) ? '链接已复制，可在浏览器中粘贴打开' : '无法复制，请右键链接复制地址');
+    });
+    return link;
+  }
+  function aboutPanel() {
+    const about = el('section', 'about-intro'), brand = el('div', 'about-brand'),
+      identity = el('div', 'release-identity'), links = el('div', 'about-links');
+    about.setAttribute('aria-label', '关于 agy召唤符');
+    const commit = panelMeta?.commit;
+    identity.append(el('span', 'release-version', 'v' + (panelMeta?.version || '2.1.0')));
+    if (commit) identity.append(el('code', 'release-commit', commit.slice(0, 8)));
+    brand.append(el('h2', '', 'agy召唤符'), identity);
+    links.append(aboutLink('朝禊ASOGI', 'https://space.bilibili.com/315312'),
+      aboutLink('GitHub 仓库', 'https://github.com/AsaMisogi/antigravity-summon-hud'));
+    about.append(brand, el('p', 'about-tagline', '以此符召唤来自codex的灵体们，为你而战'), links);
+    return about;
+  }
+  function updatePanel() {
+    const card = settingGroup('版本与更新'), header = el('div', 'update-header'),
+      copy = el('div', 'update-copy'), message = el('p', 'update-state'),
+      checked = el('p', 'hint'), stamp = el('time'), feedback = el('p', 'update-feedback'),
+      details = el('div', 'update-candidate'), version = el('strong'), commit = el('code', 'release-commit'),
+      title = el('p', 'subtext'), revision = el('div', 'release-identity');
+    card.id = 'version-update';
+    card.tabIndex = -1;
+    card.firstChild.id = 'version-update-title';
+    card.setAttribute('aria-labelledby', card.firstChild.id);
+    message.setAttribute('role', 'status');
+    feedback.setAttribute('role', 'status');
+    const check = btn('检查更新', '', () => runUpdate('checkUpdate'));
+    const install = btn('立即增量更新', 'primary', () => runUpdate('applyUpdate', updateView.candidate));
+    revision.append(version, commit);
+    details.append(revision, title, install);
+    checked.append('上次检查：', stamp);
+    copy.append(card.firstChild, message, checked);
+    header.append(copy, check);
+    card.append(header, details, feedback);
+    return { card, paint() {
+      const { status, candidate, checkedAt, message: explanation } = updateView;
+      const checking = updateOperation === 'checkUpdate', installing = updateOperation === 'applyUpdate';
+      const label = checking ? '正在检查 Git 仓库…' : installing ? ui.updateLabels.updating :
+        ['error', 'busy'].includes(status) && explanation ? explanation : ui.updateLabels[status];
+      put(message, label);
+      if (checkedAt) stamp.dateTime = checkedAt;
+      else stamp.removeAttribute('datetime');
+      put(stamp, checkedAt ? dateTime(checkedAt) : '尚无记录');
+      const disabled = !connected || Boolean(updateOperation) || status === 'updating';
+      check.disabled = install.disabled = disabled;
+      put(check, checking ? '检查中…' : '检查更新');
+      put(install, installing ? '更新中…' : '立即增量更新');
+      details.hidden = status !== 'update_available' || !candidate;
+      if (!details.hidden) {
+        put(version, 'v' + candidate.version);
+        put(commit, candidate.shortCommit || candidate.commit.slice(0, 8));
+        put(title, candidate.title);
+      }
+      put(feedback, updateFeedback);
+      feedback.hidden = !updateFeedback;
     } };
   }
-  function collaborationPanel() {
-    const root = el('div', 'settings-panel'), shared = settingGroup('同会话协作'),
-      keys = settingGroup('快捷操作'), about = settingGroup('关于 agy召唤符'),
-      version = el('p', 'hint');
+  function rewardPanel() {
+    const group = settingGroup('微信赞赏'), copy = el('div'),
+      frame = el('div', 'reward-frame'), img = el('img');
+    group.classList.add('reward-card');
+    copy.append(group.firstChild, el('p', 'subtext', '如果 agy召唤符 帮到了你，欢迎微信扫码赞赏支持作者。'));
+    Object.assign(img, {
+      src: panelMeta?.rewardSrc || '/assets/wechat-reward.jpg',
+      alt: '朝禊ASOGI 微信赞赏码', width: 1024, height: 920,
+    });
+    frame.append(img);
+    group.append(copy, frame);
+    return group;
+  }
+  function collaborationPanel(root) {
+    const shared = settingGroup('同会话协作'), keys = settingGroup('快捷操作'), release = updatePanel();
     const toggle = ui.createToggleSwitch('自动启用 Codex 协作工具', state.settings.sharedContextEnabled ?? true,
       async (value) => {
         toggle.el.disabled = true;
         try {
           const saved = await act('settings', { sharedContextEnabled: value });
-          state.settings = { ...state.settings, sharedContextEnabled: value, ...saved };
+          state.settings.sharedContextEnabled = saved.sharedContextEnabled;
           toast(value ? '已开启同会话协作' : '已关闭自动启用协作工具');
         } catch (e) { toast(fail(e)); }
         finally { toggle.el.disabled = false; toggle.setChecked(state.settings.sharedContextEnabled ?? true); }
@@ -1761,12 +1918,11 @@
       row.append(el('kbd', '', key), el('span', '', text));
       keys.append(row);
     }
-    about.append(el('p', 'subtext', '面板经宿主桥接访问本机调度器，由调度器运行 Codex 并同步反重力会话标题。'), version);
-    root.append(shared, keys, about);
-    return { el: root, paint() {
+    root.append(aboutPanel(), release.card, rewardPanel(), shared, keys);
+    return () => {
       if (!toggle.el.disabled) toggle.setChecked(state.settings.sharedContextEnabled ?? true);
-      put(version, '本机调度器版本：' + (state.connection?.daemon?.version || '未取得'));
-    } };
+      release.paint();
+    };
   }
   function dispatch(parent) {
     if (!parent) return;
@@ -1822,8 +1978,7 @@
         publishKey: publishKey.value.trim() || null,
       });
       drafts.delete('new:' + parent.id);
-      const id = res?.taskId || res?.task?.id || res?.id;
-      if (id) choose(parent.id, id);
+      choose(parent.id, res.taskId);
       toast('任务已派发');
     }, { modal: dialog });
     openDialog('派发 Codex 任务', form);
@@ -2133,13 +2288,19 @@
   }
   $('settings').append(ico('settings'));
   $('settings').onclick = () => openSettings(null, $('settings'));
+  updateButton.onclick = () => {
+    openSettings('collaboration', updateButton);
+    const card = $('version-update');
+    card.scrollIntoView({ block: 'nearest' });
+    card.focus({ preventScroll: true });
+  };
   $('connection').onclick = () => openSettings('connection', $('connection'));
   $('settings-back').prepend(ico('go'));
   $('settings-back').onclick = () => {
     ui.closePopup(false);
     settingsView.hidden = true;
     $('layout').hidden = false;
-    settingsFocus?.focus({ preventScroll: true });
+    (settingsFocus?.hidden ? $('settings') : settingsFocus)?.focus({ preventScroll: true });
     syncBottom();
   };
   $('close').append(ico('cross'));
@@ -2204,7 +2365,9 @@
     const button = $('refresh');
     button.disabled = true;
     try {
-      await act('refreshLimits', {});
+      const limits = await act('refreshLimits', {});
+      state.limits = limits;
+      renderLimits();
     } catch (e) {
       toast('未能手动刷新：' + fail(e));
     } finally {
@@ -2288,7 +2451,10 @@
     if ($('quota-pop').matches(':popover-open')) renderLimits();
   }
   setInterval(tick, 1000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) { tick(); void refreshUpdateStatus(); }
+  });
+  window.addEventListener('focus', () => { if (!document.hidden) void refreshUpdateStatus(); });
   render();
   if (!b || typeof b.subscribe !== 'function') {
     connection(false);

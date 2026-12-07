@@ -1,4 +1,6 @@
 'use strict';
+// Codex 协议只走子进程的 JSON-RPC 管道。入站帧在分发前验证消费到的字段；
+// 报错限于坏消息或对应请求，不把其他线程的任务一起断开。
 
 const { EventEmitter } = require('node:events');
 const { spawn, execFile } = require('node:child_process');
@@ -11,15 +13,16 @@ const runFile = promisify(execFile);
 // JSON-RPC 只走子进程的管道。不要开放网络监听，也不要自行寻找或转发登录令牌。
 // 优先使用当前用户安装的桌面版二进制；商店更新会换目录，故不记录版本化路径。
 async function findBinary(given) {
-  // 环境覆盖只接受实际存在的文件；过期安装路径不阻断其他发现方式。
+  // 显式覆盖失效必须告诉用户，不能悄悄换到另一个安装或权限环境。
   const override = process.env.SUMMON_CODEX_BINARY;
-  if (override) {
+  if (override !== undefined) {
     try {
       if ((await require('node:fs/promises').stat(override)).isFile()) {
         await access(override, require('node:fs').constants.X_OK);
         return path.resolve(override);
       }
-    } catch { /* 继续查找当前安装。 */ }
+    } catch { /* 统一报告配置的路径。 */ }
+    throw Error('SUMMON_CODEX_BINARY 未指向可执行文件：'+(override || '（空值）'));
   }
   if (given) return given;
   if (process.platform === 'win32') {
@@ -77,6 +80,29 @@ const DELTAS = new Map([['item/agentMessage/delta','message'],['item/plan/delta'
 const APPROVALS = new Set(['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval']);
 const uniq = values => [...new Set(values)].sort();
 const printable = value => typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value);
+const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const identifier = value => typeof value === 'string' && value.length > 0;
+const rpcId = value => typeof value === 'string' || Number.isSafeInteger(value);
+const listOf = (value,predicate) => Array.isArray(value) && value.every(predicate);
+const optionalList = (value,predicate) => value == null || listOf(value,predicate);
+const option = value => record(value) && typeof value.label === 'string';
+function validItem(item) {
+  if (!record(item) || !identifier(item.id) || !identifier(item.type)) return false;
+  switch (item.type) {
+    case 'reasoning': return optionalList(item.summary,text => typeof text === 'string');
+    case 'fileChange': return optionalList(item.changes,c => record(c) && typeof c.path === 'string');
+    case 'mcpToolCall': return optionalList(item.result?.content,record);
+    case 'dynamicToolCall': return optionalList(item.contentItems,record);
+    default: return true;
+  }
+}
+function validForm(schema) {
+  const choices = value => optionalList(value,record);
+  return record(schema) && optionalList(schema.required,s => typeof s === 'string') &&
+    (schema.properties == null || record(schema.properties) && Object.values(schema.properties).every(f =>
+      record(f) && optionalList(f.enum,()=>true) && optionalList(f.items?.enum,()=>true) &&
+      choices(f.oneOf) && choices(f.anyOf) && choices(f.items?.anyOf)));
+}
 
 // 额度按窗口长度分类，不能假定 primary 一定是五小时，更不能把“没有返回”显示成零。
 function windows(pool = {}, prior, credits) {
@@ -265,7 +291,7 @@ class CodexClient extends EventEmitter {
     lines.on('line', line => {
       if (child !== this.child || !line.trim()) return;
       let message;
-      try { message = JSON.parse(line); } catch { this._lost(child, 'Codex 返回了无效的 JSON 行。'); return; }
+      try { message = JSON.parse(line); } catch { this._badFrame('JSON'); return; }
       this._receive(message);
     });
     child.once('error', err => this._lost(child, '无法启动 Codex：' + err.message));
@@ -372,9 +398,14 @@ class CodexClient extends EventEmitter {
     });
   }
 
+  _badFrame(label) {
+    this.emit('diagnostic','Codex 返回的消息缺少必要字段：'+label);
+  }
+
   _receive(frame) {
+    if (!record(frame) || (frame.id != null && !rpcId(frame.id))) { this._badFrame('JSON-RPC'); return; }
     this.connection.lastActivityAt = Date.now();
-    if (frame.id != null && !frame.method) {
+    if (frame.id != null && frame.method === undefined) {
       const p = this.pending.get(frame.id);
       if (!p) return;
       this.pending.delete(frame.id);
@@ -384,10 +415,16 @@ class CodexClient extends EventEmitter {
         this._sandboxWarning(reason);
         p.reject(new Error(reason));
       }
-      else p.resolve(frame.result);
+      else if (Object.hasOwn(frame,'result')) p.resolve(frame.result);
+      else p.reject(Error('Codex RPC 响应缺少 result。'));
       return;
     }
-    const { method, params: p = {} } = frame;
+    const { method, params:p } = frame;
+    if (!identifier(method) || !record(p)) {
+      if (frame.id != null) this._write({id:frame.id,error:{code:-32602,message:'Invalid request parameters.'}});
+      this._badFrame('JSON-RPC');
+      return;
+    }
     if (frame.id != null) { this._request(frame); return; }
     if (method === 'account/rateLimits/updated') {
       // 多种独立模型池可能交错推送；不把其它池的已用比例误当作账户主额度。
@@ -402,28 +439,36 @@ class CodexClient extends EventEmitter {
       this.event('limits', { limits: { ...this.lastLimits } });
       return;
     }
-    if (!p.threadId || !this.owned.has(p.threadId)) return;
+    if (!identifier(p.threadId) || !this.owned.has(p.threadId)) return;
     const ids = { threadId: p.threadId, turnId: p.turnId || p.turn?.id };
     if (method === 'turn/started' || method === 'turn/completed') {
+      if (!identifier(ids.turnId) || (method === 'turn/completed' &&
+          !['completed','failed','interrupted','cancelled'].includes(p.turn?.status))) return this._badFrame(method);
       this.starting.get(p.threadId)?.resolve(ids.turnId);
       if (method === 'turn/started') return;
     }
     if (method === 'item/started' || method === 'item/completed') {
+      if (!validItem(p.item)) return this._badFrame(method);
       const i = p.item, view = presentItem(i);
       if (view) this.event('item', { ...ids, itemId: i.id, ...view, phase: method === 'item/started' ? 'started' : 'completed',
         status: i.status, startedAt:i.startedAtMs, completedAt:i.completedAtMs,
         durationMs: i.durationMs ?? (i.completedAtMs != null && i.startedAtMs != null ? i.completedAtMs - i.startedAtMs : null) });
     } else if (DELTAS.has(method)) {
+      if (!identifier(p.itemId) || typeof p.delta !== 'string') return this._badFrame(method);
       this.event('delta', { ...ids, itemId: p.itemId, text: p.delta, kind:DELTAS.get(method) });
     } else if (method === 'item/mcpToolCall/progress') {
+      if (!identifier(p.itemId) || typeof p.message !== 'string') return this._badFrame(method);
       this.event('delta', { ...ids, itemId: p.itemId, text: p.message + '\n',kind:'tool' });
     } else if (method === 'turn/plan/updated') {
+      if (!listOf(p.plan,s => record(s) && typeof s.step === 'string')) return this._badFrame(method);
       this.event('item', { ...ids, itemId: 'plan:' + ids.turnId, phase: 'completed', kind:'plan', title:'任务计划',
         text: [p.explanation, ...(p.plan || []).map(s => (s.status === 'completed' ? '✓ ' : '· ') + s.step)].filter(Boolean).join('\n') });
     } else if (method === 'thread/tokenUsage/updated') {
       const u = p.tokenUsage;
+      if (!Number.isFinite(u?.last?.totalTokens) || !Number.isFinite(u?.total?.totalTokens)) return this._badFrame(method);
       this.event('usage', { ...ids, used: u.last.totalTokens, total: u.total.totalTokens, window: u.modelContextWindow });
     } else if (method === 'serverRequest/resolved') {
+      if (!rpcId(p.requestId)) return this._badFrame(method);
       const id = String(p.requestId);
       if (this.questions.delete(id)) this.event('questionResolved', { ...ids, requestId: id });
     } else if (method === 'turn/completed') {
@@ -455,15 +500,22 @@ class CodexClient extends EventEmitter {
       options = Array.isArray(p.arguments?.options) ? p.arguments.options.filter(x => typeof x === 'string') : [];
       if (typeof text !== 'string' || !text.trim()) { reject('A non-empty question is required.'); return; }
     } else if (method === 'item/tool/requestUserInput') {
-      if (p.questions.some(q => q.isSecret)) { reject('Secret input must be entered in the originating service, not in chat history.'); return; }
+      if (Array.isArray(p.questions) && p.questions.some(q => q?.isSecret)) { reject('Secret input must be entered in the originating service, not in chat history.'); return; }
+      if (!listOf(p.questions,q => record(q) && identifier(q.id) && typeof q.question === 'string' &&
+          optionalList(q.options,option)) || !p.questions.length) { reject('Invalid user input questions.'); return; }
       questions = p.questions.map(q => ({ id: q.id, text: q.question, options: (q.options || []).map(o => o.label) }));
       text = questions.map(q => q.text).join('\n');
       if (questions.length === 1) options = questions[0].options;
     } else if (APPROVALS.has(method)) {
+      if (!optionalList(p.availableDecisions,value => typeof value === 'string') ||
+          (method === 'item/permissions/requestApproval' && !record(p.permissions))) {
+        reject('Invalid approval request.'); return;
+      }
       kind = 'approval';
       options = ['accept', 'decline'].filter(x => !p.availableDecisions || p.availableDecisions.includes(x));
       text = [p.reason, p.command, p.grantRoot, p.cwd, printable(p.permissions || p.additionalPermissions)].filter(Boolean).join('\n') || 'Codex 请求本次执行许可';
     } else if (method === 'mcpServer/elicitation/request' && p.mode === 'form') {
+      if (!validForm(p.requestedSchema)) { reject('Invalid elicitation schema.'); return; }
       // 这是连接器向本人收集的输入，不允许负责人代理替用户完成确认或填写。
       humanOnly = true;
       questions = formQuestions(p.requestedSchema);
@@ -505,6 +557,7 @@ class CodexClient extends EventEmitter {
       approvalPolicy: permission === 'workspace-write' ? 'on-request' : 'never' };
     const result = threadId ? await this._rpc('thread/resume', { ...params, threadId, excludeTurns: true })
       : await this._rpc('thread/start', { ...params, dynamicTools: contextTool ? [ASK_TOOL,...CONTEXT_TOOLS] : [ASK_TOOL] });
+    if (!identifier(result?.thread?.id)) throw Error('Codex 响应缺少会话 ID。');
     this.owned.add(result.thread.id);
     if (contextTool) this.contextHandlers.set(result.thread.id,contextTool);
     return { threadId: result.thread.id, model: result.model };
@@ -528,7 +581,7 @@ class CodexClient extends EventEmitter {
         kind:'application',value:sharedContext}} : DELEGATION_CONTEXT;
       const [r, startedId] = await Promise.all([this._rpc('turn/start', { threadId, input: [{ type: 'text', text, text_elements: [] }],
         effort: effort || undefined, model: model || undefined, additionalContext }), started]);
-      if (startedId !== r.turn.id) throw new Error('Codex 确认的轮次与启动事件不符。');
+      if (startedId !== r?.turn?.id) throw new Error('Codex 确认的轮次与启动事件不符。');
       return { turnId: r.turn.id };
     } finally {
       clearTimeout(timer);

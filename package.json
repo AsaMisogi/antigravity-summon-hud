@@ -1,11 +1,16 @@
 {
   "name": "antigravity-summon-hud",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "description": "反重力里的本机 agy召唤符",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/AsaMisogi/antigravity-summon-hud.git" },
+  "homepage": "https://github.com/AsaMisogi/antigravity-summon-hud",
+  "author": { "name": "朝禊ASOGI", "url": "https://space.bilibili.com/315312" },
   "engines": { "node": ">=22.13" },
   "scripts": {
-    "test": "node --test test/*.cjs",
+    "test": "node --test test/antigravity-titles.cjs test/codex.cjs test/desk.cjs test/host-bridge.cjs test/ipc-wait.cjs test/sidecar.cjs test/ui-browser.cjs test/ui-logic.cjs test/updater.cjs test/wait-cli.cjs",
+    "test:live": "node --test test/codex-live.cjs",
     "install:local": "node scripts/install.cjs",
     "uninstall:local": "node scripts/install.cjs --uninstall"
   }
