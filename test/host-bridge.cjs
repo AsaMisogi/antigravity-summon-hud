@@ -326,12 +326,12 @@ test('离线暂存安装能加载发布产物；缺少 Sidecar 或残留外部�
   const asset=await createSidecarHandlers()({method:'GET',url:'/bridge.js',headers:{host:'localhost'}});
   assert.equal(asset.status,200);assert.match(asset.body,/mode:'sidecar'/);
   const index=file('ui/index.html'), html=fs.readFileSync(index,'utf8');
-  fs.writeFileSync(index,html.replace('/i18n.js','/after.js').replace('/components.js','/i18n.js').replace('/after.js','/components.js'));
+  fs.writeFileSync(index,html.replace(/\/components\.js|\/app\.js/g,src=>src==='/components.js'?'/app.js':'/components.js'));
   assert.throws(()=>verifyStage(stage),/面板资源不完整/);
-  fs.writeFileSync(index,html.replace('</head>','<script src="/遗漏.js"></script></head>'));
-  assert.throws(()=>verifyStage(stage),/面板资源不完整/);
+  fs.writeFileSync(index,html.replace('</head>','<script src="https://example.invalid/external.js"></script></head>'));
+  assert.throws(()=>verifyStage(stage),/只能引用本地脚本/);
   fs.writeFileSync(index,html);
-  for (const name of ['ui/components.js','ui/i18n.js','ui/assets/wechat-reward.jpg','sidecars/panel/sidecar-bridge.js']) {
+  for (const name of ['ui/components.js','ui/app.js','ui/assets/wechat-reward.jpg','sidecars/panel/sidecar-bridge.js']) {
     const bytes=fs.readFileSync(file(name));
     fs.unlinkSync(file(name));
     assert.throws(()=>verifyStage(stage),new RegExp(path.basename(name)));
@@ -349,10 +349,10 @@ test('离线暂存安装能加载发布产物；缺少 Sidecar 或残留外部�
     assert.throws(()=>verifyStage(stage),/不得声明界面资源或入口/);
   }
   delete panel._meta;
-  const dictionary=file('ui/i18n.js'), js=fs.readFileSync(dictionary);
-  fs.writeFileSync(dictionary,'const =');
+  const components=file('ui/components.js'), js=fs.readFileSync(components);
+  fs.writeFileSync(components,'const =');
   assert.throws(()=>verifyStage(stage),SyntaxError);
-  fs.writeFileSync(dictionary,js);
+  fs.writeFileSync(components,js);
   const reward=file('ui/assets/wechat-reward.jpg');
   fs.writeFileSync(reward,Buffer.from([0xff,0xd8,0,0]));
   assert.throws(()=>verifyStage(stage),/完整的 JPEG/);

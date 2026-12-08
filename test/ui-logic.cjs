@@ -4,9 +4,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { eventKey, groupTimeline, stepStats, taskDuration, eventDuration, eventClock, pageTimeline, clipPinned,
   isActiveTask, isLiveTask, TIMELINE_PAGE, updateLabels, updateNotice, defaultSelection,
-  taskOverview, quietMinutes, waitsForDeps, parseMarkdown, stripMarkdown, markdownLinkTarget } = require('../ui/components.js');
-
-const i18n = require('../ui/i18n.js');
+  taskOverview, quietMinutes, waitsForDeps, parseMarkdown, stripMarkdown, markdownLinkTarget, i18n } = require('../ui/components.js');
 i18n.setLocale('zh-CN');
 
 const event = (id, kind, extra = {}) => ({ id, kind, text: '正文', ...extra });

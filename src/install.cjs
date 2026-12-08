@@ -16,7 +16,7 @@ const destFor = (config = path.join(os.homedir(),'.gemini','config')) => path.re
 const hostFiles = ['server','binding','hook','ui-actions','wait'].map(n => 'host/' + n + '.cjs');
 const srcRequired = ['antigravity-conversations','antigravity-titles','client','codex','context','daemon','desk','install','install-meta',
   'ipc','maintenance','paths','projects','store','ui-prefs','updater'].map(n => 'src/' + n + '.cjs');
-const uiFiles = ['index.html','style.css','i18n.js','components.js','app.js','assets/wechat-reward.jpg'].map(n => 'ui/' + n);
+const uiFiles = ['index.html','style.css','components.js','app.js','assets/wechat-reward.jpg'].map(n => 'ui/' + n);
 const sidecarFiles = ['main.mjs','sidecar-bridge.js','sidecar.json'];
 const distFiles = ['sdk.cjs','sdk.cjs.licenses.txt'].map(n => 'host/dist/' + n);
 const pluginFiles = ['plugin.json','hooks.json','mcp_config.json','assets/summon.svg','skills/summon-codex/SKILL.md'];
@@ -45,6 +45,14 @@ function copyFile(source, stage, from, to = from) {
   fs.mkdirSync(path.dirname(target),{recursive:true});
   fs.copyFileSync(src,target);
 }
+function listUiFiles(dir,relative = 'ui') {
+  return fs.readdirSync(dir).flatMap(name => {
+    const file = path.join(dir,name), target = relative + '/' + name;
+    // Windows 的目录联接可能被枚举为目录；先 lstat，再决定是否进入。
+    const entry = fs.lstatSync(file);
+    return entry.isDirectory() ? listUiFiles(file,target) : entry.isFile() ? [target] : [];
+  });
+}
 function assemble(source, stage, dest, identity) {
   source = path.resolve(source);
   const {version} = readJson(path.join(source,'package.json'));
@@ -53,7 +61,11 @@ function assemble(source, stage, dest, identity) {
     throw Error('发布包的版本号不一致。');
   const srcFiles = fs.readdirSync(path.join(source,'src'),{withFileTypes:true})
     .filter(e => e.name.endsWith('.cjs')).map(e => 'src/' + e.name);
-  for (const file of [...new Set([...srcFiles,...srcRequired]),...hostFiles,...distFiles,...uiFiles,'package.json','LICENSE'])
+  // 只扫描普通 UI 文件；核心清单仍由 copyFile 检查是否缺失。
+  const ui = path.join(source,'ui');
+  if (!ownDir(ui)?.isDirectory()) throw Error('安装目录缺失或不是普通目录：' + ui);
+  for (const file of [...new Set([...srcFiles,...srcRequired]),...hostFiles,...distFiles,
+    ...new Set([...uiFiles,...listUiFiles(ui)]),'package.json','LICENSE'])
     copyFile(source,stage,file);
   for (const file of pluginFiles) copyFile(source,stage,'host/plugin/' + file,file);
   for (const file of sidecarFiles) copyFile(source,stage,'host/sidecar/' + file,'sidecars/panel/' + file);
@@ -83,7 +95,7 @@ function verifyStage(stage) {
     ...pluginFiles,...sidecarFiles.map(n => 'sidecars/panel/' + n),'LICENSE'])
     if (!read(file).trim()) throw Error('安装文件为空：' + file);
   for (const file of [...srcRequired,...hostFiles,'host/dist/sdk.cjs',
-    'sidecars/panel/sidecar-bridge.js','ui/i18n.js','ui/components.js','ui/app.js']) {
+    'sidecars/panel/sidecar-bridge.js']) {
     const source = read(file);
     new Script(file.endsWith('.cjs') ? wrap(source) : source,{filename:file});
   }
@@ -103,10 +115,26 @@ function verifyStage(stage) {
       views[0]?.path !== '/' || views[0].entrypoint !== 'SIDECAR_UI_ENTRYPOINT_AUX_PANE' || views[0].title !== 'agy召唤符')
     throw Error('Sidecar 必须只注册一个 agy召唤符 AUX_PANE 右栏 /。');
   const html = read('ui/index.html');
-  const scripts = [...html.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi)].map(m=>m[1]);
-  // 组件与应用启动前必须先加载语言词典。
-  if (scripts.join(',') !== '/bridge.js,/i18n.js,/components.js,/app.js' || !/<link\b[^>]*href=["']\/style\.css["']/i.test(html) ||
+  const scripts = Array.from(html.matchAll(/<script(?=[\s>])(?:[^"'<>]|"[^"]*"|'[^']*')*?\s+src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi),
+    ([, double, single, bare]) => double ?? single ?? bare);
+  // 核心脚本保持启动顺序；新增脚本可以插在其中。
+  let next = 0;
+  const core = ['/bridge.js','/components.js','/app.js'];
+  for (const src of scripts) if (src === core[next]) next++;
+  if (next !== core.length || !/<link\b[^>]*href=["']\/style\.css["']/i.test(html) ||
       !/<\/head>/i.test(html)) throw Error('Sidecar 面板资源不完整。');
+  const origin = 'http://localhost';
+  for (const src of scripts) {
+    const url = new URL(src,origin);
+    if (!src.startsWith('/') || src.startsWith('//') || url.origin !== origin)
+      throw Error('Sidecar 面板只能引用本地脚本：' + src);
+    const name = decodeURIComponent(url.pathname);
+    if (!name.endsWith('.js') || name === '/bridge.js' || name === '/preload.js') continue;
+    if (name.includes('\\') || name.split('/').includes('..')) throw Error('Sidecar 脚本路径无效：' + src);
+    const file = 'ui' + name, source = read(file);
+    if (!source.trim()) throw Error('安装文件为空：' + file);
+    new Script(source,{filename:file});
+  }
   if (typeof require(path.join(stage,'host/wait.cjs')).runWait !== 'function')
     throw Error('安装缺少后台等待入口。');
   const {toolDefs} = require(path.join(stage,'host/server.cjs'));

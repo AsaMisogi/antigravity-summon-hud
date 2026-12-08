@@ -37,7 +37,7 @@ test('静态资源缺件返回 404，赞赏码返回 JPEG 原始字节，入口�
   const bridgePath=path.join(dir,'sidecar-bridge.js');
   const routes=[['/','index.html','<head></head><body>panel</body>','text/html'],['/style.css','style.css','body{}','text/css'],
     ['/bridge.js','sidecar-bridge.js','/* bridge */','application/javascript'],
-    ['/i18n.js','i18n.js','/* dictionary */','application/javascript'],['/app.js','app.js','/* app */','application/javascript']];
+    ['/components.js','components.js','/* components + i18n */','application/javascript'],['/app.js','app.js','/* app */','application/javascript']];
   for(const [url,file,content] of routes)fs.writeFileSync(path.join(dir,file),content);
   const {createSidecarHandlers}=await sidecar;
   const handle=createSidecarHandlers({uiDir:dir,bridgePath,call:()=>assert.fail('静态请求不得访问 IPC')});
@@ -53,7 +53,7 @@ test('静态资源缺件返回 404，赞赏码返回 JPEG 原始字节，入口�
     } else assert.equal(res.body,content);
   }
   assert.equal((await handle(request('/workspace'))).status,404);
-  assert.equal((await handle(request('/components.js'))).status,404);
+  assert.equal((await handle(request('/i18n.js'))).status,404);
   assert.equal((await handle(request('/assets/wechat-reward.jpg'))).status,404);
   fs.mkdirSync(path.join(dir,'assets'));
   const jpeg=fs.readFileSync(path.join(__dirname,'../ui/assets/wechat-reward.jpg'));

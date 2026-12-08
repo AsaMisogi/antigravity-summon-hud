@@ -1,7 +1,7 @@
 {
   "name": "summon-hud-antigravity-host",
   "private": true,
-  "version": "2.3.0",
+  "version": "2.3.1",
   "scripts": { "build": "node build.cjs" },
   "dependencies": {
     "@modelcontextprotocol/core": "2.4.0",

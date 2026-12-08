@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "summon-hud",
   "displayName": "agy召唤符",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "在反重力里派发、跟踪和继续本机 Codex 任务。",
   "author": { "name": "朝禊ASOGI", "url": "https://space.bilibili.com/315312" },
   "homepage": "https://github.com/AsaMisogi/antigravity-summon-hud",

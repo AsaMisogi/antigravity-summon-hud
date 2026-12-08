@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <img alt="Version 2.3.0" src="docs/badges/version.svg">
+  <img alt="Version 2.3.1" src="docs/badges/version.svg">
   <a href="LICENSE"><img alt="License MIT" src="docs/badges/license.svg"></a>
   <img alt="Node.js &gt;=22.13" src="docs/badges/node.svg">
   <img alt="Antigravity Plugin" src="docs/badges/platform.svg">
@@ -23,7 +23,7 @@ Dispatch analysis, coding, refactoring, and verification tasks straight from you
 
 ---
 
-## What's New in v2.3.0
+## What's New in v2.3.x
 
 - **Native Multilingual UI (Chinese / English / Japanese)**: Automatically detects and follows your OS system language by default, with instant zero-reload language switching under **Settings → Interface → Display Language**. Original task prompts, commands, and Codex outputs are preserved untouched.
 - **Compact Single-Row Active Chat Strip**: Redesigned the top active-chat block from a tall 3-row card (~139 px) into a sleek ~42 px single-row strip, freeing nearly 100 px of vertical height and keeping the history tree comfortably scrollable even in narrow, short panes.
@@ -123,7 +123,7 @@ flowchart LR
 
    > **Note**: Prebuilt host dependencies (`host/dist/`) are bundled in the repo — **no `npm install` needed**. You can also download a GitHub Release / source ZIP, extract it, and run `npm run install:local` from the extracted root.
    >
-   > **Upgrading from v2.2.0 or earlier to v2.3.0**: Because v2.3.0 introduces a new standalone localization script (`/i18n.js`), older in-panel updaters will reject the new asset list during verification. Wait for active tasks to finish, quit Antigravity, pull the latest source, and run `npm run install:local` (all task history, settings, and shared context notes are preserved). Once on v2.3.0, future releases can again be installed with one click from the panel.
+   > **Upgrading from earlier versions**: Users on **v2.1.2 / v2.2.0 or later** can upgrade directly to v2.3.1 with one click via the in-panel updater (**Settings → Collab & About → Version & Updates**), preserving all task history, settings, and shared notes. Users on **v2.1.1 or earlier** should wait for active tasks to finish, quit Antigravity, and run `npm run install:local` from the latest source.
 
 2. Reopen Antigravity and open **+ → Plugins → agy召唤符** from the right side of any conversation (or simply say *"Open Summon HUD"* and click the returned sidecar link).
 

@@ -324,7 +324,7 @@ test(
   { skip: !chromium && '设置 PLAYWRIGHT_PATH 或提供 Playwright 后运行' },
   async (ctx) => {
     const server = http.createServer((req, res) => {
-      const files = { '/': 'index.html', '/i18n.js': 'i18n.js', '/components.js': 'components.js', '/app.js': 'app.js',
+      const files = { '/': 'index.html', '/components.js': 'components.js', '/app.js': 'app.js',
         '/style.css': 'style.css', '/assets/wechat-reward.jpg': 'assets/wechat-reward.jpg' };
       if (req.url === '/bridge.js') {
         res.setHeader('content-type', 'text/javascript');

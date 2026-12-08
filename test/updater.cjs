@@ -9,6 +9,8 @@ const net = require('node:net');
 const http = require('node:http');
 const {once} = require('node:events');
 const {createInterface} = require('node:readline');
+const {pathToFileURL} = require('node:url');
+const {runInNewContext} = require('node:vm');
 const {execFile,execFileSync,spawn} = require('node:child_process');
 const {promisify} = require('node:util');
 const {setTimeout:delay} = require('node:timers/promises');
@@ -19,7 +21,7 @@ process.env.SUMMON_HUD_HOME = ipcHome;
 process.env.SUMMON_HUD_UPDATE_STARTUP_MS = 'off';
 test.after(() => fs.rmSync(temp,{recursive:true,force:true}));
 const {createUpdater} = require('../src/updater.cjs');
-const {install,commitInstall} = require('../src/install.cjs');
+const {install,commitInstall,verifyStage} = require('../src/install.cjs');
 const {call,stopDaemon} = require('../src/client.cjs');
 const {endpoint,ticket} = require('../src/ipc.cjs');
 const {serveSocket} = require('../src/daemon.cjs');
@@ -50,11 +52,12 @@ function copyRelease(work) {
   fs.mkdirSync(path.join(work,'host'),{recursive:true});
   for (const name of files) fs.cpSync(path.join(source,name),path.join(work,name),{recursive:true});
 }
-function fixture(t,{home:customHome}={}) {
+function fixture(t,{home:customHome,legacyCommit}={}) {
   const dir = fs.mkdtempSync(path.join(temp,'fixture-'));
   const home = customHome || path.join(dir,'data');
   const work = path.join(dir,'source'), remote = path.join(dir,'remote.git'), config = path.join(dir,'config');
-  copyRelease(work);
+  if (legacyCommit) fs.mkdirSync(work);
+  else copyRelease(work);
   git('init','--initial-branch=main',work);
   git('-C',work,'config','user.email','fixture@example.invalid');
   git('-C',work,'config','user.name','Summon fixture');
@@ -65,14 +68,20 @@ function fixture(t,{home:customHome}={}) {
     git('-C',work,'commit','-m',title);
     return revFor(work);
   };
-  const base = commit('initial release');
+  // 直升测试从实际发布提交安装，不用当前代码模拟旧验包规则。
+  if (legacyCommit) {
+    git('-C',work,'fetch','--no-tags',source,legacyCommit);
+    git('-C',work,'checkout','--detach','FETCH_HEAD');
+  }
+  const base = legacyCommit ? revFor(work) : commit('initial release');
   git('init','--bare',remote);
   const push = (...options) => git('-C',work,'push',...options,remote,'HEAD:refs/heads/main');
   push();
   const identity = {commit:base,ref:'refs/heads/main',remote};
   const root = path.join(config,'plugins','summon-hud');
   const env = {SUMMON_HUD_UPDATE_REMOTE:remote,SUMMON_HUD_UPDATE_STARTUP_MS:'off'};
-  const startup = () => install({source:work,config,identity,stop:missing});
+  const startup = () => (legacyCommit ? require(path.join(work,'src/install.cjs')).install : install)
+    ({source:work,config,identity,stop:missing});
   function advance(version,title,beforeCommit) {
     for (const f of ['package.json','host/package.json','host/plugin/plugin.json']) {
       const value = JSON.parse(fs.readFileSync(path.join(work,f)));
@@ -129,6 +138,80 @@ test('无 Git 的 ZIP 解包目录经安装脚本生成干净的安装记录',as
   assert.deepEqual(readInstalled(damaged.path),{version,commit:null,dirty:true});
 });
 
+test('旧版在线更新器可直升当前版本，重载的组件脚本初始化三语词典',{timeout:25000},async t=>{
+  for (const [oldVersion,legacyCommit] of [
+    ['2.1.2','f33e81b1d01ea9675d68039c75e3234bfeaa74d0'],
+    ['2.2.0','217af71bd49801b4988e332b820923721164d5b3']
+  ]) await t.test(oldVersion,async()=>{
+    const f=fixture(t,{legacyCommit});
+    await f.startup();
+    assert.equal(readInstalled(f.root).version,oldVersion);
+    const {createUpdater}=require(path.join(f.root,'src/updater.cjs'));
+    let stops=0;
+    const u=createUpdater({root:f.root,home:f.home,env:f.env,idle:()=>{},stop:()=>{stops++;}});
+    const target=f.advance(version,'当前热修版本',()=>copyRelease(f.work));
+    const found=await u.checkForUpdates({force:true});
+    assert.equal(found.status,'update_available',found.message);
+    assert.equal(found.candidate.commit,target);
+    assert.equal(found.candidate.relation,'fast_forward');
+    const result=await u.applyUpdate(target);
+    assert.equal(result.status,'updated_pending_reload',result.message);
+    assert.deepEqual(readInstalled(f.root),{version,commit:target,dirty:false});
+    assert.equal(stops,1);
+    const {createSidecarHandlers}=await import(pathToFileURL(path.join(f.root,'sidecars/panel/main.mjs')).href);
+    const handle=createSidecarHandlers();
+    const get=url=>handle({method:'GET',url,headers:{host:'localhost'}});
+    const panel=await get('/');
+    assert.equal(panel.status,200);
+    assert.deepEqual(Array.from(panel.body.matchAll(/<script defer src="([^"]+)"/g),m=>m[1]),
+      ['/bridge.js','/components.js','/app.js']);
+    const components=await get('/components.js');
+    assert.equal(components.status,200);
+    assert.equal((await get('/i18n.js')).status,404);
+    const window={};
+    runInNewContext(components.body,{window},{filename:'components.js'});
+    assert.equal(typeof window.summonUI.renderMarkdown,'function');
+    const {summonI18n}=window;
+    assert.deepEqual([...summonI18n.SUPPORTED_LOCALES],['zh-CN','en','ja']);
+    for (const [locale,title] of [['zh-CN','agy召唤符 · Codex 调度台'],
+      ['en','Antigravity Summon HUD · Codex Desk'],['ja','agy召喚符 · Codex ワークベンチ']]) {
+      summonI18n.setLocale(locale);
+      assert.equal(summonI18n.t('app.title'),title);
+    }
+  });
+});
+
+test('新安装器递归复制未来 UI 资源，并校验页面引用的新脚本',async t=>{
+  const dir=fs.mkdtempSync(path.join(temp,'extra-ui-'));
+  const checkout=path.join(dir,'candidate');
+  copyRelease(checkout);
+  const ui=path.join(checkout,'ui'), index=path.join(ui,'index.html');
+  fs.mkdirSync(path.join(ui,'assets','future'));
+  const data=Buffer.from([0,1,2,255]);
+  write(ui,'assets/future/theme.bin',data);
+  write(ui,'future.js','window.future = true;');
+  write(ui,'assets/future/nested.js','window.nested = true;');
+  const outside=path.join(dir,'outside');
+  fs.mkdirSync(outside);
+  write(outside,'ignored.js','throw Error("不应复制")');
+  fs.symlinkSync(outside,path.join(ui,'linked'),'junction');
+  fs.writeFileSync(index,fs.readFileSync(index,'utf8')
+    .replace('<script defer src="/components.js">','<script defer src = "/future.js?v=1"></script><script src="/preload.js"></script>\n    $&')
+    .replace('</head>','<script defer src=/assets/future/nested.js></script></head>'));
+  const {path:stage}=await install({source:checkout,config:path.join(dir,'config'),stop:missing});
+  assert.deepEqual(fs.readFileSync(path.join(stage,'ui/assets/future/theme.bin')),data);
+  assert.equal(fs.readFileSync(path.join(stage,'ui/future.js'),'utf8'),'window.future = true;');
+  assert.equal(fs.existsSync(path.join(stage,'ui/linked')),false);
+  const nested=path.join(stage,'ui/assets/future/nested.js');
+  assert.equal(fs.readFileSync(nested,'utf8'),'window.nested = true;');
+  fs.writeFileSync(nested,'const =');
+  assert.throws(()=>verifyStage(stage),SyntaxError);
+  fs.writeFileSync(nested,' \n');
+  assert.throws(()=>verifyStage(stage),/安装文件为空：ui\/assets\/future\/nested\.js/);
+  fs.unlinkSync(nested);
+  assert.throws(()=>verifyStage(stage),{code:'ENOENT',path:nested});
+});
+
 test('下次安装先恢复中断的目录切换或原位替换，且不动正常卸载的备份',async t=>{
   for (const mode of ['rename','in-place','uninstalled']) {
     const config=fs.mkdtempSync(path.join(temp,'recover-'+mode+'-'));
@@ -163,7 +246,7 @@ test('下次安装先恢复中断的目录切换或原位替换，且不动正�
       } else fs.renameSync(dest,backup); // 正常卸载：只有 previous，没有 stage。
     }
     // 候选验包必然失败，便于观察新版本未提交时恢复出的原安装。
-    write(checkout,path.join('ui','i18n.js'),'const =');
+    write(checkout,path.join('ui','components.js'),'const =');
     let stops=0;
     await assert.rejects(install({source:checkout,config,stop:()=>{stops++;}}),/候选验包失败/);
     assert.equal(stops,mode==='in-place'?1:0,mode);

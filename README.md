@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <img alt="Version 2.3.0" src="docs/badges/version.svg">
+  <img alt="Version 2.3.1" src="docs/badges/version.svg">
   <a href="LICENSE"><img alt="License MIT" src="docs/badges/license.svg"></a>
   <img alt="Node.js &gt;=22.13" src="docs/badges/node.svg">
   <img alt="Antigravity Plugin" src="docs/badges/platform.svg">
@@ -23,7 +23,7 @@
 
 ---
 
-## v2.3.0 新特性亮点
+## v2.3.x 新特性亮点
 
 - **中 / 英 / 日三语原生支持**：默认自动跟随本机系统语言（简体中文 / English / 日本語），也可在 **设置 → 界面与目录 → 显示语言** 中随时即时切换，无需重启或刷新面板；任务标题、命令与 Codex 回复保持原文。
 - **超紧凑「当前对话」微条**：将目录顶部的当前对话区从三行大卡片精简为约 42px 单行胶囊条，释放近 100px 垂直空间，在窄且矮的右栏中依然为历史目录留出充足滚动视口。
@@ -123,7 +123,7 @@ flowchart LR
 
    > **提示**：仓库已内置打包好的宿主依赖（`host/dist/`），安装前**无需运行 `npm install`**。若直接下载 GitHub Release / 源码 ZIP 解压，在解压根目录运行 `npm run install:local` 即可，同样支持后续在面板中在线增量更新。
    >
-   > **从 v2.2.0 或更早版本升级至 v2.3.0**：由于 v2.3.0 新增了独立的多语言脚本资源（`/i18n.js`），旧版内置更新器的静态校验会拒绝新增脚本；请等待运行中任务结束并退出 Antigravity 后，拉取最新源码运行 `npm run install:local` 完成升级（所有任务历史、设置与协作资料均自动保留）。升级到 v2.3.0 后，后续版本可继续通过面板一键增量更新。
+   > **从旧版本升级**：**v2.1.2 / v2.2.0 及以上用户**可直接在面板顶栏点击 **「有更新」** 或进入 **设置 → 协作与关于 → 版本与更新** 一键增量升级至 v2.3.1（所有任务历史、设置与协作资料均自动保留）。**v2.1.1 或更早版本**请等待运行中任务结束并退出 Antigravity，再用新版源码运行 `npm run install:local`。
 
 2. 重新打开 Antigravity，在对话右侧选择 **+ → 插件 → agy召唤符**。也可以在对话里直接说「打开 agy召唤符」，点击回复中的 **agy召唤符** 链接即可唤出右栏。
 
