@@ -1,10 +1,10 @@
 'use strict';
-// 本地安装和 Git 更新共享装配、验包、停机与同卷提交。数据目录不进运行包；
-// 旧目录完整移为备份，安装目录从不逐文件混装两个版本。
+// 本地安装和 Git 更新共享装配、验包、停机与同卷提交；数据目录不进运行包。
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {spawnSync} = require('node:child_process');
+const {randomUUID} = require('node:crypto');
 const {wrap} = require('node:module');
 const {Script} = require('node:vm');
 const {marker,format,readJson,readInstalled,publicRemote} = require('./install-meta.cjs');
@@ -114,8 +114,81 @@ function verifyStage(stage) {
     throw Error('MCP 必须提供 open_summon_panel，且不得声明界面资源或入口。');
 }
 
-// 调用方持有维护锁时才可进入：先验包，再停服务。两次同卷换名之间
-// 不会出现半套文件；若第二次失败，立即把完整旧目录移回原位。
+const byPath = (a,b) => a < b ? -1 : a > b ? 1 : 0;
+const metadataOrder = file => file === '.install-meta.json' ? 2 : file === 'package.json' ? 1 : 0;
+function installEntries(root) {
+  return new Map(fs.readdirSync(root,{recursive:true,withFileTypes:true}).map(entry => {
+    const relative = path.relative(root,path.join(entry.parentPath,entry.name));
+    // Windows 名字大小写不同也可能是同一个文件，不能在写入后把它当作旧文件删掉。
+    const key = process.platform === 'win32' ? relative.toLowerCase() : relative;
+    return [key,{relative,directory:entry.isDirectory()}];
+  }));
+}
+
+function commitInPlace(stage,dest,backup) {
+  const old = installEntries(backup), next = installEntries(stage);
+  const obsolete = [...old].filter(([key,e]) => next.get(key)?.directory !== e.directory)
+    .sort(([a],[b]) => byPath(b,a)); // 子项先于其父目录删除。
+  const blocksNewPath = key => {
+    for (let p = key; p !== '.'; p = path.dirname(p))
+      if (next.has(p) && old.has(p) && next.get(p).directory !== old.get(p).directory) return true;
+    return false;
+  };
+  const undo = [], temporary = new Set();
+  function replaceFile(from,to) {
+    const tmp = path.join(path.dirname(to),'.summon-tmp-'+randomUUID());
+    temporary.add(tmp);
+    fs.copyFileSync(from,tmp,fs.constants.COPYFILE_EXCL);
+    fs.renameSync(tmp,to);
+    temporary.delete(tmp);
+  }
+  const restoreFile = relative => replaceFile(path.join(backup,relative),path.join(dest,relative));
+  function remove({relative,directory}) {
+    const target = path.join(dest,relative);
+    if (directory) {
+      fs.rmdirSync(target);
+      undo.push(() => fs.mkdirSync(target));
+    } else {
+      fs.unlinkSync(target);
+      undo.push(() => restoreFile(relative));
+    }
+  }
+  try {
+    // 只有文件和目录互换位置时，必须先移开挡路的旧项。
+    const blockers = new Set(obsolete.filter(([key]) => blocksNewPath(key)).map(([key]) => key));
+    for (const [key,entry] of obsolete) if (blockers.has(key)) remove(entry);
+    const entries = [...next].sort(([,a],[,b]) => byPath(a.relative,b.relative));
+    for (const [key,{relative,directory}] of entries) {
+      if (!directory || old.get(key)?.directory) continue;
+      const target = path.join(dest,relative);
+      fs.mkdirSync(target);
+      undo.push(() => fs.rmdirSync(target));
+    }
+    const files = entries.filter(([,e]) => !e.directory)
+      .sort(([,a],[,b]) => metadataOrder(a.relative) - metadataOrder(b.relative));
+    for (const [key,{relative}] of files) {
+      const target = path.join(dest,relative), previous = old.get(key);
+      replaceFile(path.join(stage,relative),target);
+      undo.push(previous && !previous.directory ? () => restoreFile(previous.relative) : () => fs.unlinkSync(target));
+    }
+    for (const [key,entry] of obsolete) if (!blockers.has(key)) remove(entry);
+  } catch (err) {
+    const failures = [];
+    const attempt = action => { try { action(); } catch (failure) { failures.push(failure); } };
+    const cleanTemps = () => {
+      for (const tmp of temporary) attempt(() => { fs.rmSync(tmp,{force:true}); temporary.delete(tmp); });
+    };
+    cleanTemps();
+    // 只撤销成功过的操作，不碰导致失败、但还没有改变的文件。
+    for (const restore of undo.reverse()) attempt(restore);
+    cleanTemps();
+    if (failures.length)
+      throw new AggregateError([err,...failures],'原位换版失败，未能完整回滚；请从此目录恢复旧版：'+backup,{cause:err});
+    throw err;
+  }
+}
+
+// 调用方持有维护锁时才可进入：先验包，再停服务，优先整目录换名。
 async function commitInstall({source=sourceRoot,dest,identity={},uninstall=false,stop=stopDaemon}) {
   const exists = assertOwned(dest);
   if (uninstall && !exists) return {removed:false};
@@ -126,6 +199,7 @@ async function commitInstall({source=sourceRoot,dest,identity={},uninstall=false
   const work = fs.mkdtempSync(path.join(dir,'install-'));
   const stage = path.join(work,'stage');
   const backup = exists ? path.join(work,'previous') : null;
+  let keepBackup = false;
   try {
     if (!uninstall) {
       fs.mkdirSync(stage);
@@ -141,26 +215,32 @@ async function commitInstall({source=sourceRoot,dest,identity={},uninstall=false
     }
     if (exists) {
       await stop();
-      try { fs.renameSync(dest,backup); }
+      try { fs.renameSync(dest,backup); keepBackup = true; }
       catch (err) {
-        if (err.code === 'EBUSY' || err.code === 'EPERM')
-          throw new Error('插件安装目录正被旧版进程或已打开的窗口占用，无法替换。请先退出 Antigravity（或关闭占用该目录的窗口）后重试。',{cause:err});
-        throw err;
+        if (err.code !== 'EBUSY' && err.code !== 'EPERM') throw err;
+        if (uninstall)
+          throw new Error('插件安装目录正被占用，无法卸载。请先退出 Antigravity（或关闭占用该目录的窗口）后重试卸载。',{cause:err});
+        // 宿主的 Windows 目录监听可能阻止换名，但不一定阻止替换目录里的文件。
+        // 先完成整份备份；复制失败只清理临时工作区，不碰 dest。
+        fs.cpSync(dest,backup,{recursive:true,preserveTimestamps:true});
+        keepBackup = true;
+        commitInPlace(stage,dest,backup);
+        return {installed:true,path:dest,backup,inPlace:true};
       }
     }
     try {
       if (!uninstall) fs.renameSync(stage,dest);
     } catch (err) {
       if (backup) {
-        try { fs.renameSync(backup,dest); }
+        try { fs.renameSync(backup,dest); keepBackup = false; }
         catch (restore) { throw new AggregateError([err,restore],'换版失败；请从此目录恢复旧版：'+backup,{cause:err}); }
       }
       throw err;
     }
     return {installed:!uninstall,path:dest,backup};
   } finally {
-    if (fs.existsSync(stage)) fs.rmSync(stage,{recursive:true,force:true});
-    if (!backup || !fs.existsSync(backup)) fs.rmdirSync(work);
+    if (keepBackup) fs.rmSync(stage,{recursive:true,force:true});
+    else fs.rmSync(work,{recursive:true,force:true});
   }
 }
 

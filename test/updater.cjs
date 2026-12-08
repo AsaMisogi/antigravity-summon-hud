@@ -19,7 +19,7 @@ process.env.SUMMON_HUD_HOME = ipcHome;
 process.env.SUMMON_HUD_UPDATE_STARTUP_MS = 'off';
 test.after(() => fs.rmSync(temp,{recursive:true,force:true}));
 const {createUpdater} = require('../src/updater.cjs');
-const {install} = require('../src/install.cjs');
+const {install,commitInstall} = require('../src/install.cjs');
 const {call,stopDaemon} = require('../src/client.cjs');
 const {endpoint,ticket} = require('../src/ipc.cjs');
 const {serveSocket} = require('../src/daemon.cjs');
@@ -30,6 +30,14 @@ const git = (...args) => execFileSync('git',args,{encoding:'utf8',windowsHide:tr
 const missing = () => Error('不应触发任务 IPC');
 const revFor = (dir,ref='HEAD') => git('-C',dir,'rev-parse',ref);
 const write = (dir,file,value) => fs.writeFileSync(path.join(dir,file),value);
+const lockError = (code,message='resource busy or locked') => Object.assign(Error(message),{code});
+const tempWrite = file => path.basename(file).startsWith('.summon-tmp-');
+function tree(root) {
+  return Object.fromEntries(fs.readdirSync(root,{recursive:true,withFileTypes:true}).map(e=>{
+    const file=path.join(e.parentPath,e.name);
+    return [path.relative(root,file),e.isDirectory() ? null : fs.readFileSync(file)];
+  }));
+}
 function fixture(t,{home:customHome}={}) {
   const dir = fs.mkdtempSync(path.join(temp,'fixture-'));
   const home = customHome || path.join(dir,'data');
@@ -291,23 +299,179 @@ test('Windows：从安装根目录和子目录启动的 MCP 与 Sidecar 保持�
     assert.equal(await readPanel(),original);
   });
 
-test('旧安装目录无法改名时，EBUSY 与 EPERM 给出中文处理指引并保留原始错误',{timeout:25000},async t=>{
+test('Git 更新遇顶层 EBUSY 时原位替换，写完运行文件后才提交版本，完整保留备份',{timeout:25000},async t=>{
   const f=fixture(t); await f.startup();
-  const rename=fs.renameSync;
+  write(f.root,'host/bridge.mjs','old bridge');
+  write(f.root,'host/launcher.html','old launcher');
+  fs.mkdirSync(path.join(f.root,'legacy/deep'),{recursive:true});
+  write(f.root,'legacy/deep/resource','old resource');
+  fs.mkdirSync(path.join(f.root,'src/replaced.cjs'));
+  write(f.root,'src/replaced.cjs/old','directory becomes file');
+  const original=tree(f.root);
+  const target=f.advance('2.2.0','in-place release',()=>write(f.work,'src/replaced.cjs','// new runtime file\n'));
+  let stopped=false;
+  const u=update(f,{idle:()=>{},stop:async()=>{await delay(1);stopped=true;}});
+  assert.equal((await u.checkForUpdates()).candidate.commit,target);
+
+  const rename=fs.renameSync, written=[];
+  let backup, expected;
+  t.mock.method(fs,'renameSync',(from,to)=>{
+    if (from===f.root) {
+      assert.equal(stopped,true);
+      assert.equal(path.basename(to),'previous');
+      backup=to;
+      throw lockError('EBUSY');
+    }
+    assert.notEqual(to,f.root);
+    if (tempWrite(from)) {
+      assert.equal(path.dirname(from),path.dirname(to));
+      if (!expected) {
+        assert.deepEqual(tree(backup),original);
+        expected=tree(path.join(path.dirname(backup),'stage'));
+      }
+      written.push(path.relative(f.root,to));
+    }
+    return rename(from,to);
+  });
+  const result=await u.applyUpdate(target);
+  assert.equal(result.status,'updated_pending_reload',result.message);
+  assert.equal(result.current.commit,target);
+  const metadata=['package.json','.install-meta.json'];
+  const runtime=Object.keys(expected).filter(file=>expected[file]!==null&&!metadata.includes(file)).sort();
+  assert.deepEqual(written,[...runtime,...metadata]);
+  assert.deepEqual(tree(f.root),expected); // 包括所有新文件、删除的旧文件和空目录，以及无临时文件。
+  assert.deepEqual(tree(backup),original);
+  assert.equal(readInstalled(backup).commit,f.base);
+  assert.equal(readInstalled(f.root).commit,target);
+  assert.deepEqual(fs.readdirSync(path.dirname(backup)),['previous']);
+});
+
+test('共享安装器遇顶层 EPERM 时返回原位安装结果和可用备份',{timeout:25000},async t=>{
+  const f=fixture(t); await f.startup();
+  const original=tree(f.root), rename=fs.renameSync;
+  t.mock.method(fs,'renameSync',(from,to)=>{
+    if (from===f.root && path.basename(to)==='previous') throw lockError('EPERM');
+    return rename(from,to);
+  });
+  const result=await commitInstall({source:f.work,dest:f.root,stop:()=>{}});
+  assert.deepEqual(result,{installed:true,path:f.root,backup:result.backup,inPlace:true});
+  assert.equal(path.basename(result.backup),'previous');
+  assert.deepEqual(tree(result.backup),original);
+  assert.equal(readInstalled(f.root).commit,null);
+});
+
+test('旧版备份复制失败时不写入安装目录，不留下不完整的备份',{timeout:25000},async t=>{
+  const f=fixture(t); await f.startup();
+  const original=tree(f.root), injected=Error('测试：复制备份失败');
+  t.mock.method(fs,'renameSync',(from,to)=>{
+    assert.equal(from,f.root);
+    assert.equal(path.basename(to),'previous');
+    throw lockError('EBUSY');
+  });
+  t.mock.method(fs,'cpSync',(from,to)=>{
+    assert.equal(from,f.root);
+    fs.mkdirSync(to);
+    fs.copyFileSync(path.join(from,'LICENSE'),path.join(to,'LICENSE'));
+    throw injected;
+  });
+  await assert.rejects(commitInstall({source:f.work,dest:f.root,stop:()=>{}}),err=>err===injected);
+  assert.deepEqual(tree(f.root),original);
+  assert.deepEqual(fs.readdirSync(path.join(f.config,'.summon-hud-updates')),[]);
+});
+
+test('原位替换写入或清理失败时恢复旧文件、目录、版本，移除新增文件和临时文件',{timeout:25000},async t=>{
+  const f=fixture(t); await f.startup();
+  write(f.root,'host/bridge.mjs','old bridge');
+  write(f.root,'host/launcher.html','old launcher');
+  fs.rmSync(path.join(f.root,'sidecars'),{recursive:true});
+  write(f.root,'sidecars','file becomes directory');
+  const original=tree(f.root);
+  const added='src/000-new.cjs', replacement='replacement license for test\n';
+  const target=f.advance('2.2.0','rollback fixture',()=>{
+    write(f.work,added,'// new runtime file\n');
+    write(f.work,'LICENSE',replacement);
+  });
+  const rename=fs.renameSync, copy=fs.copyFileSync, unlink=fs.unlinkSync;
+  let backup, injected, failAt;
+  t.mock.method(fs,'renameSync',(from,to)=>{
+    if (from===f.root && path.basename(to)==='previous') {backup=to;throw lockError('EBUSY');}
+    return rename(from,to);
+  });
+  t.mock.method(fs,'copyFileSync',(from,to,mode)=>{
+    copy(from,to,mode);
+    if (failAt==='write' && tempWrite(to) && from===path.join(path.dirname(backup),'stage','ui','app.js')) {
+      assert.equal(fs.existsSync(path.join(f.root,added)),true);
+      assert.equal(fs.readFileSync(path.join(f.root,'LICENSE'),'utf8'),replacement);
+      assert.equal(readInstalled(f.root).commit,f.base);
+      throw injected;
+    }
+  });
+  t.mock.method(fs,'unlinkSync',file=>{
+    if (failAt==='cleanup' && file===path.join(f.root,'host','bridge.mjs')) {
+      assert.equal(fs.existsSync(path.join(f.root,'host','launcher.html')),false);
+      assert.equal(readInstalled(f.root).commit,target);
+      throw injected;
+    }
+    return unlink(file);
+  });
+  for (failAt of ['write','cleanup']) {
+    injected=Error('注入原位换版失败：'+failAt);
+    await assert.rejects(commitInstall({source:f.work,dest:f.root,identity:{commit:target},stop:()=>{}}),err=>err===injected);
+    assert.deepEqual(tree(f.root),original);
+    assert.deepEqual(tree(backup),original);
+    assert.equal(readInstalled(f.root).commit,f.base);
+  }
+});
+
+test('回滚写入失败时继续恢复其他文件，清理临时文件，并报告完整备份路径',{timeout:25000},async t=>{
+  const f=fixture(t); await f.startup();
+  const original=tree(f.root), rename=fs.renameSync;
+  const file=path.join('src','install-meta.cjs'), replacement=Buffer.concat([original[file],Buffer.from('\n// new content\n')]);
+  write(f.work,file,replacement);
+  write(f.work,'LICENSE','replacement license for test\n');
+  const writeFailure=lockError('EBUSY'), restoreFailure=lockError('EPERM');
+  let backup, rollingBack=false;
+  t.mock.method(fs,'renameSync',(from,to)=>{
+    if (from===f.root && path.basename(to)==='previous') {backup=to;throw lockError('EBUSY');}
+    if (tempWrite(from) && to===path.join(f.root,'ui','app.js') && !rollingBack) {
+      rollingBack=true;
+      throw writeFailure;
+    }
+    if (tempWrite(from) && to===path.join(f.root,file) && rollingBack) throw restoreFailure;
+    return rename(from,to);
+  });
+  await assert.rejects(commitInstall({source:f.work,dest:f.root,stop:()=>{}}),err=>{
+    assert.ok(err instanceof AggregateError);
+    assert.equal(err.cause,writeFailure);
+    assert.deepEqual(err.errors,[writeFailure,restoreFailure]);
+    assert.ok(err.message.includes(backup));
+    return true;
+  });
+  assert.deepEqual(tree(backup),original);
+  assert.deepEqual(tree(f.root),{...original,[file]:replacement});
+});
+
+test('卸载遇 EBUSY 或 EPERM 时提示退出 Antigravity，不修改安装目录；其他换名错误不走原位路径',{timeout:25000},async t=>{
+  const f=fixture(t); await f.startup();
+  const original=tree(f.root);
   let cause;
   t.mock.method(fs,'renameSync',(from,to)=>{
     if(from===f.root&&path.basename(to)==='previous') throw cause;
-    return rename(from,to);
+    assert.fail('顶层换名失败后不应尝试其他换名操作');
   });
   for (const code of ['EBUSY','EPERM']) {
-    cause=Object.assign(Error('resource busy or locked'),{code});
-    await assert.rejects(install({source:f.work,config:f.config,stop:()=>{}}),err=>{
-      assert.match(err.message,/安装目录.*占用.*退出 Antigravity.*关闭占用该目录的窗口.*重试/);
+    cause=lockError(code);
+    await assert.rejects(commitInstall({dest:f.root,uninstall:true,stop:()=>{}}),err=>{
+      assert.match(err.message,/安装目录.*占用.*无法卸载.*退出 Antigravity.*重试卸载/);
       assert.equal(err.cause,cause);
       return true;
     });
-    assert.equal(readInstalled(f.root).commit,f.base);
+    assert.deepEqual(tree(f.root),original);
   }
+  cause=lockError('EXDEV');
+  await assert.rejects(commitInstall({source:f.work,dest:f.root,stop:()=>{}}),err=>err===cause);
+  assert.deepEqual(tree(f.root),original);
+  assert.deepEqual(fs.readdirSync(path.join(f.config,'.summon-hud-updates')),[]);
 });
 
 test('真实 IPC 有 running/waiting/queued 时拒绝更新并保留原安装',{timeout:25000},async t=>{
@@ -349,7 +513,7 @@ test('残缺候选验包失败不停止 daemon；提交失败逆序恢复整套�
   await u.checkForUpdates({force:true});
   const rename=fs.renameSync;
   const mock=t.mock.method(fs,'renameSync',(old,next)=>{
-    if(path.basename(old)==='stage' && next===f.root) throw Error('测试：第二次改名失败');
+    if(path.basename(old)==='stage' && next===f.root) throw lockError('EBUSY','测试：第二次改名失败');
     return rename(old,next);
   });
   try {assert.match((await u.applyUpdate(good)).message,/第二次改名失败/);}
