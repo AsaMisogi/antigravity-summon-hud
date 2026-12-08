@@ -123,6 +123,58 @@ test('无 Git 的 ZIP 解包目录经安装脚本生成干净的安装记录',as
   const {commit,ref,remote,dirty}=JSON.parse(fs.readFileSync(path.join(installed.path,'.install-meta.json')));
   assert.deepEqual({commit,ref,remote,dirty},{commit:null,ref:null,remote:null,dirty:false});
   assert.deepEqual(readInstalled(installed.path),{version,commit:null,dirty:false});
+  // .git 存在，但 checkout 不可读取；两条 Git 命令失败也不能当干净 ZIP。
+  fs.mkdirSync(path.join(unpacked,'.git'));
+  const damaged=await require(path.join(unpacked,'scripts/install.cjs')).install({config:path.join(dir,'damaged'),stop:missing});
+  assert.deepEqual(readInstalled(damaged.path),{version,commit:null,dirty:true});
+});
+
+test('下次安装先恢复中断的目录切换或原位替换，且不动正常卸载的备份',async t=>{
+  for (const mode of ['rename','in-place','uninstalled']) {
+    const config=fs.mkdtempSync(path.join(temp,'recover-'+mode+'-'));
+    const checkout=path.join(config,'candidate');
+    copyRelease(checkout);
+    const {path:dest}=await install({source:checkout,config,stop:missing});
+    const original=tree(dest);
+    const updates=path.join(config,'.summon-hud-updates');
+    let work,backup;
+    if (mode==='rename') {
+      // 切换和当场回滚都遇错，验证实际安装器留下足够的信息供下次恢复。
+      const rename=fs.renameSync;
+      const injection=t.mock.method(fs,'renameSync',(from,to)=>{
+        if (to===dest) throw lockError('EBUSY');
+        if (from===dest) { backup=to;work=path.dirname(to); }
+        return rename(from,to);
+      });
+      try {
+        await assert.rejects(install({source:checkout,config,stop:()=>{}}),/从此目录恢复旧版/);
+      } finally { injection.mock.restore(); }
+      assert.equal(fs.existsSync(dest),false);
+      assert.deepEqual(tree(backup),original);
+    } else {
+      work=fs.mkdtempSync(path.join(updates,'install-'));
+      backup=path.join(work,'previous');
+      if (mode==='in-place') {
+        fs.cpSync(dest,backup,{recursive:true});
+        fs.writeFileSync(path.join(work,'in-place'),'');
+        write(dest,'LICENSE','已被中断安装替换');
+        fs.unlinkSync(path.join(dest,'ui','style.css'));
+        write(dest,'.summon-tmp-stranded','中断时的临时文件');
+      } else fs.renameSync(dest,backup); // 正常卸载：只有 previous，没有 stage。
+    }
+    // 候选验包必然失败，便于观察新版本未提交时恢复出的原安装。
+    write(checkout,path.join('ui','i18n.js'),'const =');
+    let stops=0;
+    await assert.rejects(install({source:checkout,config,stop:()=>{stops++;}}),/候选验包失败/);
+    assert.equal(stops,mode==='in-place'?1:0,mode);
+    if (mode==='uninstalled') {
+      assert.equal(fs.existsSync(dest),false);
+      assert.deepEqual(tree(backup),original);
+    } else {
+      assert.deepEqual(tree(dest),original,mode);
+      assert.equal(fs.existsSync(work),false,mode);
+    }
+  }
 });
 
 test('启动检查静默、跨进程去重、成功缓存 10 分钟；手动检查跳过缓存',{timeout:25000},async t=>{

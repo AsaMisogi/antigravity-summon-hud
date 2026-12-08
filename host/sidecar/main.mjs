@@ -41,6 +41,7 @@ const assets = new Map([
   ['/', ['index.html', 'text/html']],
   ['/style.css', ['style.css', 'text/css']],
   ['/bridge.js', [null, 'application/javascript']],
+  ['/i18n.js', ['i18n.js', 'application/javascript']],
   ['/components.js', ['components.js', 'application/javascript']],
   ['/app.js', ['app.js', 'application/javascript']],
   ['/assets/wechat-reward.jpg', ['assets/wechat-reward.jpg', 'image/jpeg']]

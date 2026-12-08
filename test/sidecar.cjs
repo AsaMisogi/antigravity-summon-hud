@@ -36,7 +36,8 @@ test('静态资源缺件返回 404，赞赏码返回 JPEG 原始字节，入口�
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const bridgePath=path.join(dir,'sidecar-bridge.js');
   const routes=[['/','index.html','<head></head><body>panel</body>','text/html'],['/style.css','style.css','body{}','text/css'],
-    ['/bridge.js','sidecar-bridge.js','/* bridge */','application/javascript'],['/app.js','app.js','/* app */','application/javascript']];
+    ['/bridge.js','sidecar-bridge.js','/* bridge */','application/javascript'],
+    ['/i18n.js','i18n.js','/* dictionary */','application/javascript'],['/app.js','app.js','/* app */','application/javascript']];
   for(const [url,file,content] of routes)fs.writeFileSync(path.join(dir,file),content);
   const {createSidecarHandlers}=await sidecar;
   const handle=createSidecarHandlers({uiDir:dir,bridgePath,call:()=>assert.fail('静态请求不得访问 IPC')});
@@ -46,7 +47,8 @@ test('静态资源缺件返回 404，赞赏码返回 JPEG 原始字节，入口�
     assert.ok(res.contentType.startsWith(type));
     if(url==='/') {
       const meta=JSON.parse(res.body.match(/window\.__SUMMON_PANEL_META__=(.*?);<\/script>/)[1]);
-      assert.deepEqual(meta,{version,commit:null,rewardSrc:'/assets/wechat-reward.jpg'});
+      assert.deepEqual(meta,{version,commit:null,rewardSrc:'/assets/wechat-reward.jpg',
+        systemLocale:Intl.DateTimeFormat().resolvedOptions().locale});
       assert.match(res.body,/<script src="\/preload\.js"><\/script>/);
     } else assert.equal(res.body,content);
   }
@@ -67,6 +69,24 @@ test('静态资源缺件返回 404，赞赏码返回 JPEG 原始字节，入口�
   assert.equal((await handle(post('/app.js',{}))).status,405);
 });
 
+test('系统语言优先取 Intl；不可用时按 LC_ALL、LANG 回退成标准语言标签',t=>{
+  const {panelMeta}=require('../src/install-meta.cjs');
+  for (const key of ['LC_ALL','LANG']) {
+    const old=process.env[key];
+    t.after(()=>{if(old===undefined)delete process.env[key];else process.env[key]=old;});
+  }
+  const locale=()=>panelMeta(path.join(__dirname,'..'),null).systemLocale;
+  process.env.LC_ALL='ja_JP.UTF-8';
+  process.env.LANG='zh_CN.UTF-8';
+  assert.equal(locale(),Intl.DateTimeFormat().resolvedOptions().locale);
+  t.mock.method(Intl,'DateTimeFormat',()=>{throw Error('测试 ICU 不可用');});
+  assert.equal(locale(),'ja-JP');
+  delete process.env.LC_ALL;
+  assert.equal(locale(),'zh-CN');
+  process.env.LANG='C.UTF-8';
+  assert.equal(locale(),null);
+});
+
 test('API 校验正文和方法，只放行面板动作且探活不拉起调度器',async()=>{
   const {createSidecarHandlers}=await sidecar;
   const calls=[];
@@ -81,6 +101,9 @@ test('API 校验正文和方法，只放行面板动作且探活不拉起调度�
   const data={taskId:'a',parentId:'p',panelOpened:true,since:0,conversation,currentKey:'ready:'+conversation.id};
   assert.equal((await handle(post('/api/snapshot',data,{origin:'http://'+host}))).status,200);
   assert.deepEqual(calls.pop(),['snapshot',data]);
+  const batch={parentId:'p',taskIds:['a','b']};
+  assert.equal((await handle(post('/api/action',{action:'cancelBatch',payload:batch}))).status,200);
+  assert.deepEqual(calls.pop(),['cancelBatch',batch]);
   for(const action of actions.filter(name=>!['updateStatus','checkUpdate','applyUpdate'].includes(name))){
     assert.equal((await handle(post('/api/action',{action}))).status,200,action);
     assert.deepEqual(calls.pop(),[action,{}]);

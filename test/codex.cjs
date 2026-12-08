@@ -135,6 +135,22 @@ test('工具事件保持线程和项目标识，保留耗时，不输出隐式�
   assert.equal(events.length,1);
 });
 
+test('进展、思考摘要、压缩上下文都有稳定子类型，并保留旧标题', () => {
+  const {server,events} = wire(), p = {threadId:'a',turnId:'t'};
+  for (const item of [
+    {id:'c',type:'agentMessage',phase:'commentary',text:'进度'},
+    {id:'r',type:'reasoning',summary:['摘要']},
+    {id:'x',type:'contextCompaction'},
+    {id:'m',type:'agentMessage',phase:'final_answer',text:'结果'},
+  ]) server('item/completed',{...p,item});
+  assert.deepEqual(events.map(e=>[e.kind,e.subtype,e.title]),[
+    ['progress','commentary','进展'],['progress','reasoning','思考摘要'],
+    ['progress','compaction','压缩上下文'],['message',undefined,'Codex'],
+  ]);
+  server('item/reasoning/summaryTextDelta',{...p,itemId:'r',delta:'流式摘要'});
+  assert.equal(events.at(-1).subtype,'reasoning');
+});
+
 test('续聊等待退订结束；仅首次注册反问工具，权限与强度分别送入正确请求', async () => {
   const { client, server } = wire();
   client.connect = async () => {};
@@ -183,14 +199,16 @@ test('turn/start 明确拒绝会退订该线程，不影响其他线程', async 
   await client.releasing.get('a');
 });
 
-test('turn/start 超时不会退订，迟到的完成事件仍能释放线程', async ctx => {
+test('turn/start 应答超时不会退订，迟到的启动通知仍交付真实轮次', async ctx => {
   const {client,output,events,server} = wire();
   ctx.mock.timers.enable({apis:['setTimeout']});
   const turn = client.turn('a','运行任务');
-  // 已收到启动通知，但 RPC 应答丢失：本地超时不等于服务端没接单。
-  server('turn/started',{threadId:'a',turn:{id:'t'}});
+  // RPC 应答丢失：本地超时不等于服务端没接单。
   ctx.mock.timers.tick(90000);
-  await assert.rejects(turn,/请求超时/);
+  await Promise.resolve();
+  assert.equal(client.starting.has('a'),true);
+  server('turn/started',{threadId:'a',turn:{id:'t'}});
+  assert.deepEqual(await turn,{turnId:'t'});
   assert.equal(client.starting.has('a'),false);
   assert.equal(client.owned.has('a'),true);
   assert.equal(output.length,1);

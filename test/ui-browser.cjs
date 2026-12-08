@@ -139,7 +139,13 @@ async function checkHostThemes(t, browser, fixture) {
     if (action === 'uiPrefs') return Object.assign(state.uiPrefs, payload);
     throw Error('未预期的色板测试操作：' + action);
   } });
-  const page = await browser.newPage({ colorScheme: 'light', reducedMotion: 'reduce' });
+  const page = await browser.newPage({ colorScheme: 'light', reducedMotion: 'reduce', locale: 'zh-CN' });
+  await page.addInitScript(() => {
+    // 色板断言用固定语言，不随测试机或 Sidecar 的系统语言改变。
+    Object.defineProperty(window, '__SUMMON_PANEL_META__', {
+      get: () => window.testPanelMeta, set: (meta) => { window.testPanelMeta = { ...meta, systemLocale: 'zh-CN' }; },
+    });
+  });
   t.after(async () => { finishCheck?.(); await page.close(); });
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
@@ -255,10 +261,13 @@ test('真实 Sidecar 页面：新对话首单进入正确项目，右栏仍可�
   }});
   const browser=await chromium.launch({headless:true,executablePath:process.env.UI_CHROMIUM_PATH});
   t.after(()=>browser.close());
-  const page=await browser.newPage({viewport:{width:365,height:650},colorScheme:'light'});
+  const page=await browser.newPage({viewport:{width:365,height:650},colorScheme:'light',locale:'zh-CN'});
   const errors=[];
   page.on('pageerror',err=>errors.push(err.message));
   await page.addInitScript(uris=>{
+    Object.defineProperty(window, '__SUMMON_PANEL_META__', {
+      get: () => window.testPanelMeta, set: (meta) => { window.testPanelMeta = { ...meta, systemLocale: 'zh-CN' }; },
+    });
     const p=new URLSearchParams(location.search);
     window.sidecar={conversationId:p.get('conv'),getWorkspaceUris:()=>{
       const roots=uris.slice(Number(p.get('root')||0));
@@ -268,14 +277,14 @@ test('真实 Sidecar 页面：新对话首单进入正确项目，右栏仍可�
   const current=page.locator('#current-conversation');
   for (const [i,id] of ids.entries()) {
     await page.goto(`${base}/?conv=${id}&root=${i}${i===0?'&wait':''}`);
-    const send=current.getByRole('button',{name:'派发第一单'});
+    const send=current.getByRole('button',{name:'+ 派第一单'});
     if(i===0){
-      await current.getByText('正在读取当前对话的工作目录。').waitFor();
+      await current.getByText('正在读取当前对话的工作目录…').waitFor();
       assert(await send.isHidden(),'工作区未到达不能派单到备用目录');
       await page.evaluate(()=>window.sendWorkspace());
     }
     await send.waitFor();
-    assert.match(await current.innerText(),new RegExp(`新对话 ${i+1} · 尚未有任务`));
+    assert.match(await current.getAttribute('title'),new RegExp(`^新对话 ${i+1}.* · 尚无任务$`));
     assert.equal(await page.locator('#tree').getByText('新对话 '+(i+1),{exact:true}).count(),0);
     assert(!store.parents().some(p=>p.id===id));
     if(i===0) await page.screenshot({path:path.join(captureDir(),'sidecar-current-first-task.png'),animations:'disabled'});
@@ -294,10 +303,10 @@ test('真实 Sidecar 页面：新对话首单进入正确项目，右栏仍可�
     assert.equal(requests.findLast(([a])=>a==='dispatch')[1].conversation.id,id);
   }
   await page.goto(`${base}/?conv=${child}`);
-  await current.getByText('请回到父会话派任务。').waitFor();
+  await current.getByText('当前为子代理会话，请回到父会话派任务。').waitFor();
   assert(await page.locator('#dispatch-current').isHidden());
   await page.goto(`${base}/`);
-  await current.getByText('先在这条对话里发送一条消息，再来派任务。').waitFor();
+  await current.getByText('请先在当前对话发送消息，再派发任务。').waitFor();
   assert(await page.locator('#dispatch-current').isHidden());
   assert.equal(await page.locator('#task-actions').getByText('同会话派发').count(),0);
   await page.setViewportSize({width:1040,height:650});
@@ -315,7 +324,7 @@ test(
   { skip: !chromium && '设置 PLAYWRIGHT_PATH 或提供 Playwright 后运行' },
   async (ctx) => {
     const server = http.createServer((req, res) => {
-      const files = { '/': 'index.html', '/components.js': 'components.js', '/app.js': 'app.js',
+      const files = { '/': 'index.html', '/i18n.js': 'i18n.js', '/components.js': 'components.js', '/app.js': 'app.js',
         '/style.css': 'style.css', '/assets/wechat-reward.jpg': 'assets/wechat-reward.jpg' };
       if (req.url === '/bridge.js') {
         res.setHeader('content-type', 'text/javascript');
@@ -342,7 +351,7 @@ test(
     ctx.after(() => browser.close());
     const page = await browser.newPage({
         viewport: { width: 1100, height: 750 },
-        colorScheme: 'dark',
+        colorScheme: 'dark', locale: 'zh-CN',
       }),
       err = [];
     page.setDefaultTimeout(5500);
@@ -642,7 +651,7 @@ test(
         }
       }
       await notice.click();
-      assert.match(await about.innerText(), /agy召唤符[\s\S]*v2\.1\.2[\s\S]*62ee39c8[\s\S]*以此符召唤来自codex的灵体们，为你而战/);
+      assert.match(await about.innerText(), /agy召唤符[\s\S]*v2\.1\.2[\s\S]*62ee39c8[\s\S]*以此符召唤来自 Codex 的灵体们，为你而战/);
       const author = about.getByRole('link', { name: '朝禊ASOGI' });
       const repo = about.getByRole('link', { name: 'GitHub 仓库' });
       assert.equal(await author.getAttribute('href'), 'https://space.bilibili.com/315312');
@@ -967,7 +976,7 @@ test(
       assert.match(await body.locator('.md-image-ref').textContent(), /图片：不加载的图/);
       await body.getByRole('button', { name: /复制路径/ }).click();
       assert.equal(await page.evaluate(() => window.copied), 'C:\\A B\\entry.js');
-      assert.equal(await pre.getAttribute('aria-label'), 'JavaScript代码');
+      assert.equal(await pre.getAttribute('aria-label'), 'JavaScript 代码');
       assert.equal(await pre.getAttribute('tabindex'), '0');
       assert.equal(await grid.getAttribute('aria-label'), '数据表格');
       assert.equal(await grid.getAttribute('tabindex'), '0');
@@ -1116,7 +1125,7 @@ test(
         Object.assign(window.fixture.tasks[1], { dependsOn: ['a'], contextIds: ['ctx-1'], publishKey: 'api-output' });
         window.tick();
       });
-      assert.match(await page.locator('#task-context-tags').textContent(), /依赖 1 项.*引用 1 份资料.*发布到 api-output/);
+      assert.match(await page.locator('#task-context-tags').textContent(), /依赖：分析应用启动时的依赖关系.*引用 1 份资料.*发布到 api-output/);
       await page.getByRole('button', { name: '协作资料 1' }).click();
       await item.locator('summary').click();
       await item.getByRole('button', { name: '删除' }).click();
@@ -1128,7 +1137,7 @@ test(
       await menu.getByRole('menuitem', { name: '复制任务 ID' }).click();
       assert.equal(await page.evaluate(() => window.copied), 'b');
       // 余下原有测试使用首条任务及自己的请求记录。
-      await page.getByRole('button', { name: /分析应用启动时的依赖关系/ }).click();
+      await page.locator('.task-row[data-key=a]').click();
       await page.evaluate(() => { window.calls = window.calls.filter(([name]) => name !== 'dispatch'); });
     });
     await ctx.test('会话与任务按需展开，窄窗右下角菜单不溢出并随滚动关闭', async () => {
@@ -1238,7 +1247,7 @@ test(
       const diag = page.getByRole('tabpanel', { name: '连接与诊断' });
       for (const heading of ['面板桥接', '本机调度器', 'Codex 服务', '反重力标题同步'])
         await diag.getByRole('heading', { name: heading }).waitFor();
-      assert.match(await diag.innerText(), /Sidecar[\s\S]+3521[\s\S]+Windows 商店版[\s\S]+应用沙箱/);
+      assert.match(await diag.innerText(), /Sidecar[\s\S]+3,521[\s\S]+Windows 商店版[\s\S]+应用沙箱/);
       await page.evaluate(() => { document.querySelector('#toast').hidden = true; });
       await page.screenshot({ path: path.join(artifacts, 'settings-diagnostics.png'), animations: 'disabled' });
       await diag.getByRole('button', { name: '健康检测', exact: true }).click();
@@ -1313,7 +1322,7 @@ test(
         window.tick();
       }, q);
       assert.equal(await page.locator('.approval .prose strong').textContent(), '工作区外');
-      assert.equal(await page.locator('.approval .prose pre').getAttribute('aria-label'), 'PowerShell代码');
+      assert.equal(await page.locator('.approval .prose pre').getAttribute('aria-label'), 'PowerShell 代码');
       await page.getByRole('button', { name: '拒绝', exact: true }).click();
       assert.deepEqual(await page.evaluate(() => window.calls.at(-1)), [
         'reply',
@@ -1683,3 +1692,196 @@ test(
     assert.deepEqual(err, []);
   },
 );
+
+
+test('v2.3 工作台：紧凑总览、即时换语言、协作与竞态', { ...browserOptions, timeout: 30_000 }, async (t) => {
+  const now = Date.now(), parent = {
+    id: '12345678-1234-1234-1234-123456789abc', title: 'Conversation with a deliberately long title for the narrow panel',
+    titleSource: 'antigravity', projectKey: 'none', projectName: '无项目', taskCount: 5,
+  };
+  const task = (id, status, extra = {}) => ({
+    id, status, parentId: parent.id, title: id, prompt: 'Original prompt for ' + id,
+    updatedAt: now, createdAt: now, events: [], ...extra,
+  });
+  const run = task('Running', 'running', {
+    lastEventAt: now - 245_000, turnStartedAt: now - 270_000, summary: 'Processing inputs',
+    dependsOn: ['Old result'], fromTaskIds: ['Old result'],
+    events: [
+      { id: 'progress', kind: 'progress', subtype: 'commentary', title: '进展', text: 'Processing inputs', time: now },
+      { id: 'cmd', kind: 'tool', title: 'echo test', text: '', time: now, phase: 'started' },
+      { id: 'thought', kind: 'progress', subtype: 'reasoning', title: '思考摘要', text: '', time: now },
+      { id: 'compact', kind: 'progress', subtype: 'compaction', title: '压缩上下文', text: '', time: now },
+    ],
+  });
+  const completed = task('Old result', 'completed', { model: 'test-model', effort: 'high', permission: 'read-only' });
+  const state = {
+    parents: [parent], currentParent: parent, currentKey: 'p', currentConversationStatus: 'ready',
+    revision: 1, connection: { codex: { status: 'connected' } },
+    uiPrefs: { settingsTab: 'interface', locale: 'auto' }, contextCounts: { [parent.id]: 1 },
+    models: [{ id: 'test-model', name: 'Fixture model', efforts: ['high'] }],
+    settings: { model: '', effort: '', permission: 'workspace-write' },
+    tasks: [
+      run, task('Blocked', 'queued', { dependsOn: [run.id] }), task('Queued', 'queued'),
+      task('Question', 'waiting', { pending: { kind: 'input', requestId: 'q', text: 'Continue?' } }), completed,
+    ],
+  };
+  const calls = [];
+  let releaseFirst, failPrefs, finishDispatch, beginPrefs, beginDispatch;
+  const prefsStarted = new Promise((resolve) => { beginPrefs = resolve; });
+  const dispatchStarted = new Promise((resolve) => { beginDispatch = resolve; });
+  const first = new Promise((resolve) => { releaseFirst = resolve; });
+  const base = await serveSidecar(t, { updater: { getUpdateStatus: () => ({ status: 'up_to_date' }) },
+    call: async (action, payload) => {
+      calls.push([action, payload]);
+      if (action === 'snapshot') {
+        await first;
+        const detailTaskId = payload.taskId || run.id;
+        return { ...state, detailTaskId, tasks: state.tasks.map(({ events, ...item }) =>
+          item.id === detailTaskId ? { ...item, events } : item) };
+      }
+      if (action === 'uiPrefs') {
+        if (payload.locale === 'en' && !failPrefs) await new Promise((_, reject) => { failPrefs = reject; beginPrefs(); });
+        Object.assign(state.uiPrefs, payload);
+        return state.uiPrefs;
+      }
+      if (action === 'listContext') return [
+        { id: 'ctx', kind: 'task_summary', title: 'Related note', content: 'Details.', sourceTaskId: completed.id },
+      ];
+      if (action === 'dispatch') {
+        await new Promise((resolve) => { finishDispatch = resolve; beginDispatch(); });
+        return { taskId: completed.id };
+      }
+      if (action === 'cancelBatch') {
+        for (const item of state.tasks) if (payload.taskIds.includes(item.id) && item.id !== 'Queued') item.status = 'cancelled';
+        const results = payload.taskIds.map((taskId) => ({ taskId, ok: taskId !== 'Queued' }));
+        return { results, cancelledCount: results.filter((r) => r.ok).length, failedCount: 1 };
+      }
+      throw Error('Unexpected fixture action: ' + action);
+    } });
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.UI_CHROMIUM_PATH });
+  t.after(() => { releaseFirst(); failPrefs?.(Error('Fixture ended')); finishDispatch?.(); return browser.close(); });
+  const page = await browser.newPage({ viewport: { width: 365, height: 345 }, locale: 'en-US', colorScheme: 'dark' });
+  page.setDefaultTimeout(5500);
+  await page.addInitScript((id) => {
+    Object.defineProperty(window, '__SUMMON_PANEL_META__', {
+      get: () => window.testPanelMeta, set: (meta) => { window.testPanelMeta = { ...meta, systemLocale: 'ja-JP' }; },
+    });
+    window.sidecar = { conversationId: id };
+  }, parent.id);
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  await page.goto(base);
+  await page.locator('#tree-empty .skeleton').waitFor();
+  assert.equal(await page.locator('html').getAttribute('lang'), 'ja');
+  releaseFirst();
+  const current = page.locator('#current-conversation');
+  await current.locator('#dispatch-current').waitFor();
+  assert.match(await current.getAttribute('title'), /deliberately long title.*5 件/);
+  assert((await current.boundingBox()).height >= 40 && (await current.boundingBox()).height <= 46);
+  assert((await current.locator('#dispatch-current').boundingBox()).height >= 28);
+  assert.deepEqual(await page.locator('.overview-chip').evaluateAll((chips) => chips.map((n) => n.dataset.key)),
+    ['running', 'queued', 'blocked', 'waiting', 'quiet']);
+  assert(await page.locator('#tree').evaluate((n) => {
+    if (n.clientHeight < 75 || n.scrollHeight <= n.clientHeight) return false;
+    n.scrollTop = 20;
+    return n.scrollTop > 0;
+  }));
+  await page.locator('#tree').evaluate((n) => { n.scrollTop = 0; });
+  await page.screenshot({ path: path.join(captureDir(), 'v230-narrow-ja.png'), animations: 'disabled' });
+
+  await page.setViewportSize({ width: 920, height: 650 });
+  const commentary = page.locator('.subtype-commentary');
+  await commentary.getByText('進捗', { exact: true }).waitFor();
+  assert.equal(await commentary.locator('.glyph').evaluate((n) => getComputedStyle(n).color), 'rgb(56, 217, 169)');
+  assert.match(await page.locator('#detail-quiet').innerText(), /4分/);
+  const shimmer = page.locator('.step-group[data-live] .animate-shimmer-text');
+  assert.equal(await shimmer.evaluate((n) => getComputedStyle(n, '::after').animationName), 'hud-live-shimmer');
+  await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' });
+  await page.locator('html[data-color-scheme="light"]').waitFor();
+  assert.equal(await shimmer.evaluate((n) => getComputedStyle(n, '::after').animationName), 'none');
+  assert.equal(await commentary.locator('.glyph').evaluate((n) => getComputedStyle(n).color), 'rgb(11, 135, 99)');
+  const steps = page.locator('.step-summary'), tool = page.locator('.kind-tool .event-title');
+  await steps.click();
+  await tool.click();
+  assert.equal(await page.locator('.output-text').getAttribute('data-empty'), '出力なし');
+  await steps.click();
+  run.events[1].text = 'New output while collapsed';
+  run.events[1].phase = 'completed';
+  state.revision++;
+  await steps.getByText(/圧縮 1/).waitFor();
+  assert.equal(await page.locator('.output-text').textContent(), '', '收起时不调和工具子节点');
+  await steps.click();
+  assert.equal(await page.locator('.output-text').textContent(), run.events[1].text);
+  assert.equal(await page.locator('.subtype-compaction').count(), 1);
+  assert.equal(await page.locator('.subtype-reasoning').count(), 1);
+
+  // 会话键不变，外部派单推动默认选中项；最后一次快照必须带新 taskId。
+  const fresh = task('External task', 'completed', { events: [{ id: 'new', kind: 'message', text: 'External detail' }] });
+  state.tasks.unshift(fresh);
+  state.revision++;
+  await page.locator('#timeline').getByText('External detail', { exact: true }).waitFor();
+  assert(calls.some(([action, payload]) => action === 'snapshot' && payload.taskId === fresh.id));
+  await page.locator('.overview-waiting:is(button)').click();
+  await page.getByRole('heading', { name: 'Question', exact: true }).waitFor();
+  await page.locator('.task-row').filter({ hasText: run.id }).click();
+
+  await page.locator('#settings').click();
+  const select = async (trigger, caption) => {
+    await trigger.click();
+    await page.getByRole('option', { name: caption, exact: true }).click();
+  };
+  await select(page.locator('#display-language'), 'English');
+  assert.equal(await page.locator('html').getAttribute('lang'), 'en');
+  assert.match(await page.title(), /Codex Desk/);
+  await prefsStarted;
+  await select(page.getByRole('combobox', { name: 'Density' }), 'Compact');
+  failPrefs(Error('Temporary preference store error'));
+  await page.waitForResponse((response) => {
+    if (!response.url().endsWith('/api/action')) return false;
+    const { action, payload } = response.request().postDataJSON();
+    return action === 'uiPrefs' && payload.density === 'compact' && response.ok();
+  });
+  assert.equal(state.uiPrefs.locale, 'en');
+  assert.equal(state.uiPrefs.density, 'compact');
+  await page.locator('#settings-back').click();
+  assert.equal(await page.locator('#search').getAttribute('placeholder'), 'Search projects, chats, or tasks');
+  assert.equal(await commentary.locator('.event-title strong').textContent(), 'Progress');
+  await page.screenshot({ path: path.join(captureDir(), 'v230-wide-en.png'), animations: 'disabled' });
+
+  const dep = page.locator('.task-context-tags .context-jump');
+  assert.deepEqual(await dep.allTextContents(), ['Dep: Old result', 'From: Old result']);
+  await dep.first().click();
+  await page.getByRole('heading', { name: completed.title, exact: true }).waitFor();
+  await page.locator('#redispatch-task').click();
+  const modal = page.locator('#dialog');
+  assert.equal(await modal.locator('input').first().inputValue(), completed.title);
+  assert.equal(await modal.locator('textarea').inputValue(), completed.prompt);
+  assert.equal(await modal.getByRole('combobox', { name: 'Model', exact: true }).innerText(), 'Fixture model');
+  assert.equal(await modal.getByRole('combobox', { name: 'Reasoning Effort' }).innerText(), 'High');
+  assert.equal(await modal.getByRole('combobox', { name: 'Permission Level' }).innerText(), 'Read-Only');
+  assert.equal(calls.filter(([a]) => a === 'dispatch').length, 0);
+  await modal.locator('button[type=submit]').click();
+  await dispatchStarted;
+  await modal.locator('#close').click();
+  await page.locator('#context-board-btn').click();
+  await modal.getByText('Related note', { exact: true }).click();
+  const dispatched = page.waitForResponse((r) => r.url().endsWith('/api/action') && r.request().postDataJSON().action === 'dispatch');
+  finishDispatch();
+  await dispatched;
+  await page.getByText('Task dispatched', { exact: true }).waitFor();
+  assert(await modal.isVisible(), '旧派单结果不能关闭已打开的资料板');
+  await modal.getByRole('button', { name: 'Source Task' }).click();
+  assert(await modal.isHidden());
+  await page.getByRole('heading', { name: completed.title, exact: true }).waitFor();
+
+  await page.locator('.overview-stop').click();
+  assert.equal(calls.filter(([a]) => a === 'cancelBatch').length, 0);
+  await page.locator('#confirm-dialog').locator('button[type=submit]').click();
+  await page.getByText('3 stop requests sent; 1 failed', { exact: true }).waitFor();
+  const [batch] = calls.filter(([a]) => a === 'cancelBatch');
+  assert.deepEqual(batch[1], { parentId: parent.id, taskIds: [run.id, 'Blocked', 'Queued', 'Question'] });
+  assert(await page.locator('.overview-stop').isHidden());
+  state.tasks.find((item) => item.id === 'Queued').status = 'cancelled';
+  await page.locator('#overview').waitFor({ state: 'hidden' });
+  assert.deepEqual(errors, []);
+});

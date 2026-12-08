@@ -27,9 +27,20 @@ function publicRemote(remote) {
     return url.href;
   } catch { return null; }
 }
+// ICU 优先；POSIX 环境变量可能含编码或修饰符，先转成标准语言标签。
+function systemLocale() {
+  try {
+    const locale = Intl.DateTimeFormat().resolvedOptions().locale;
+    if (locale) return locale;
+  } catch { /* ICU 读不到时再检查环境。 */ }
+  const fallback = (process.env.LC_ALL || process.env.LANG || '').split(/[.@]/,1)[0].replaceAll('_','-');
+  if (!fallback || /^(C|POSIX)$/i.test(fallback)) return null;
+  try { return new Intl.Locale(fallback).baseName; }
+  catch { return null; }
+}
 function panelMeta(root, rewardSrc) {
   const {version,commit} = readInstalled(root);
-  return {version,commit:commit?.slice(0,8) ?? null,rewardSrc};
+  return {version,commit:commit?.slice(0,8) ?? null,rewardSrc,systemLocale:systemLocale()};
 }
 function panelScript(meta) {
   return 'window.__SUMMON_PANEL_META__=' + JSON.stringify(meta).replaceAll('<','\\u003c') + ';';

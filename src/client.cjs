@@ -4,17 +4,18 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { endpoint, ticket, clientTimeoutMs } = require('./ipc.cjs');
+const { setTimeout: delay } = require('node:timers/promises');
+const { endpoint, previousEndpoint, ticket, clientTimeoutMs } = require('./ipc.cjs');
 const { dataDir } = require('./paths.cjs');
 const { isMaintaining, maintenanceError } = require('./maintenance.cjs');
-const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** 每个请求一条连接。仅在确认尚未连接时启动服务；提交过的操作绝不盲目重发。 */
-function connect(timeoutMs = 1500) {
+function connect(signal, address = endpoint) {
   return new Promise((resolve, reject) => {
-    const s = net.connect(endpoint);
+    // 让 socket 持有取消信号，握手和等待回包都能立即关闭服务端连接。
+    const s = net.connect({path:address, signal});
     const onError = e => { clearTimeout(timer); reject(e); };
-    const timer = setTimeout(() => s.destroy(Object.assign(Error('连接调度服务超时。'), {code:'ETIMEDOUT'})), timeoutMs);
+    const timer = setTimeout(() => s.destroy(Object.assign(Error('连接调度服务超时。'), {code:'ETIMEDOUT'})), 1500);
     s.once('error', onError);
     s.once('connect', () => {
       clearTimeout(timer);
@@ -23,13 +24,16 @@ function connect(timeoutMs = 1500) {
     });
   });
 }
-async function call(action, payload = {}, opts = {}) {
+async function request(address, action, payload, opts) {
+  const {signal} = opts;
+  signal?.throwIfAborted();
   if (opts.start !== false && isMaintaining()) throw maintenanceError();
   let s;
   try {
-    s = await connect();
+    s = await connect(signal,address);
   } catch (e) {
     if (!['ENOENT', 'ECONNREFUSED'].includes(e.code) || opts.start === false) throw e;
+    signal?.throwIfAborted();
     if (isMaintaining()) throw maintenanceError();
     const home = dataDir();
     fs.mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -49,11 +53,11 @@ async function call(action, payload = {}, opts = {}) {
     }
     const deadline = Date.now() + 6000;
     while (!s && Date.now() < deadline) {
-      await delay(75);
+      await delay(75,undefined,{signal});
       if (isMaintaining()) throw maintenanceError();
       if (spawnError) throw spawnError;
       try {
-        s = await connect();
+        s = await connect(signal,address);
       } catch (err) {
         if (!['ENOENT', 'ECONNREFUSED'].includes(err.code)) throw err;
       }
@@ -78,6 +82,7 @@ async function call(action, payload = {}, opts = {}) {
     s.on('data', (chunk) => {
       buffer += chunk;
       try {
+        signal?.throwIfAborted();
         const n = buffer.indexOf('\n');
         if (n < 0) return;
         if (!sent) {
@@ -99,10 +104,12 @@ async function call(action, payload = {}, opts = {}) {
     });
   });
 }
+const call = (action,payload = {},opts = {}) => request(endpoint,action,payload,opts);
 
 const noEndpoint = err => ['ENOENT','ECONNREFUSED'].includes(err.code);
-async function maintenanceCall(action) {
-  try { return await call(action, {}, {start:false,responseTimeoutMs:6000}); }
+const maintenanceEndpoints = new Set([endpoint,previousEndpoint]);
+async function maintenanceCall(address,action) {
+  try { return await request(address,action,{}, {start:false,responseTimeoutMs:6000}); }
   catch (err) {
     // v2.0 只回中文错误，没有结构化 BUSY；首次迁移也不能打断它的任务。
     if (noEndpoint(err)) return null;
@@ -111,17 +118,22 @@ async function maintenanceCall(action) {
   }
 }
 async function assertDaemonIdle() {
-  const health = await maintenanceCall('health');
-  if (health?.active || health?.queued) throw Object.assign(Error('仍有任务执行或排队，请等任务结束后再更新。'), {code:'BUSY'});
+  for (const address of maintenanceEndpoints) {
+    const health = await maintenanceCall(address,'health');
+    if (health?.active || health?.queued) throw Object.assign(Error('仍有任务执行或排队，请等任务结束后再更新。'), {code:'BUSY'});
+  }
 }
-async function stopDaemon() {
-  if ((await maintenanceCall('stopIfIdle')) === null) return;
+async function stopAt(address) {
+  if ((await maintenanceCall(address,'stopIfIdle')) === null) return;
   const deadline = Date.now() + 6500;
   while (Date.now() < deadline) {
-    try { (await connect()).destroy(); }
+    try { (await connect(undefined,address)).destroy(); }
     catch (err) { if (noEndpoint(err)) return; throw err; }
     await delay(75);
   }
   throw Error('旧调度服务的 IPC 管道尚未关闭，已取消换版。');
+}
+async function stopDaemon() {
+  for (const address of maintenanceEndpoints) await stopAt(address);
 }
 module.exports = { call, assertDaemonIdle, stopDaemon };

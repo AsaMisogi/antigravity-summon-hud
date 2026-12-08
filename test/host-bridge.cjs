@@ -1,6 +1,7 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+const net=require('node:net'),{EventEmitter,once}=require('node:events');
 const {randomUUID}=require('node:crypto');
 const {spawn,spawnSync}=require('node:child_process'),{createInterface}=require('node:readline');
 const {handle,readInput}=require('../host/hook.cjs');
@@ -136,9 +137,9 @@ test('协作工具要求验签并固定父会话；等待保留单任务和多�
   assert.deepEqual(calls.pop(),['listContext',{ids:['note'],key:'contract',full:true,parentId:id},undefined]);
   const single=await signed('codex_wait',{taskId:'a',mode:'change',since:2,timeoutMs:0});
   assert.equal(single.wakeReason,'changed');assert.equal(single.timedOut,false);assert.equal(single.revision,3);
-  assert.deepEqual(calls.pop(),['wait',{taskId:'a',mode:'change',since:2,timeoutMs:0,parentId:id},{timeoutMs:0}]);
+  assert.deepEqual(calls.pop(),['wait',{taskId:'a',mode:'change',since:2,timeoutMs:0,parentId:id},{timeoutMs:0,signal:undefined}]);
   assert.deepEqual(await signed('codex_wait',{taskIds:['a','b'],mode:'actionable',timeoutMs:60000}),timeout);
-  assert.deepEqual(calls.pop(),['wait',{taskIds:['a','b'],mode:'actionable',timeoutMs:60000,parentId:id},{timeoutMs:60000}]);
+  assert.deepEqual(calls.pop(),['wait',{taskIds:['a','b'],mode:'actionable',timeoutMs:60000,parentId:id},{timeoutMs:60000,signal:undefined}]);
   await assert.rejects(signed('codex_wait',{taskId:'a',timeoutMs:60001}),/60000/);
   await assert.rejects(signed('codex_wait',{}),/至少一个/);
   assert.deepEqual(calls,[]);
@@ -202,7 +203,12 @@ async function session(t,capabilities) {
   assert.equal(init.serverInfo.name,'summon-hud');
   assert.equal(init.serverInfo.version,version);
   child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
-  return Object.assign(request,{home,init});
+  return Object.assign(request,{home,init,cancelLast(){
+    // 已取消的 MCP 调用不再期望回包。
+    pending.get(id).resolve();
+    pending.delete(id);
+    child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/cancelled',params:{requestId:id,reason:'测试取消'}})+'\n');
+  }});
 }
 test('MCP 对支持 UI 的客户端也只公布面板链接，不支持资源枚举或读取',{timeout:12000},async t=>{
   const send=await session(t,{extensions:{'io.modelcontextprotocol/ui':{},'com.google.antigravity/ui':{entrypoints:['aux_pane','global']}}});
@@ -226,6 +232,55 @@ test('非界面客户端可用宿主绑定打开链接，不登记空父会话',
     {content:[{type:'text',text:panelText}],structuredContent:{parentId:id}});
   assert.deepEqual(fs.readdirSync(send.home),before);
   assert.equal((await send('tools/call',{name:PANEL,arguments:{hostBinding:'invalid'}})).isError,true);
+});
+
+test('真实 MCP 取消通知跨 IPC 关闭连接并释放 Desk 长等监听',{timeout:12000},async t=>{
+  const send=await session(t,{}), active=new Set(), sockets=new Set();
+  const {serveSocket}=require('../src/daemon.cjs');
+  const {Desk}=require('../src/desk.cjs');
+  const ipc=spawnSync(process.execPath,['-p','JSON.stringify(require("./src/ipc.cjs"))'],{
+    cwd:path.join(__dirname,'..'),env:{...process.env,SUMMON_HUD_HOME:send.home},encoding:'utf8',windowsHide:true});
+  assert.equal(ipc.status,0,ipc.stderr);
+  const {endpoint,ticket}=JSON.parse(ipc.stdout), key='fixture-key';
+  fs.writeFileSync(ticket,key);
+  const task={id:'running',parentId:id,status:'running',revision:1};
+  const desk=Object.assign(new EventEmitter(),{task:()=>task,lifetime:new AbortController(),
+    call(action,payload,{signal}) {
+      if (action==='registerParent') return;
+      assert.equal(action,'wait');
+      const wait=Desk.prototype.wait.call(this,payload,signal);
+      this.emit('waiting');
+      return wait.finally(()=>this.emit('released'));
+    }});
+  let waitSocket;
+  const server=net.createServer(socket=>{
+    sockets.add(socket);
+    socket.once('close',()=>sockets.delete(socket));
+    serveSocket(socket,{desk:{call(action,...args){
+      if (action==='wait') waitSocket=socket;
+      return desk.call(action,...args);
+    }},key,active,touch(){},isEnding:()=>false});
+  });
+  server.listen(endpoint);
+  await once(server,'listening');
+  try {
+    const args={taskId:task.id,mode:'actionable',timeoutMs:60000};
+    const hostBinding=issue(pre(direct('codex_wait'),args),'codex_wait',args,send.home);
+    const waiting=once(desk,'waiting',{signal:t.signal});
+    const call=send('tools/call',{name:'codex_wait',arguments:{...args,hostBinding}});
+    await Promise.race([waiting,call]);
+    assert.equal(desk.listenerCount('change'),1);
+    assert.equal(active.has(waitSocket),true);
+    const released=once(desk,'released',{signal:t.signal});
+    send.cancelLast();
+    await released;
+    assert.equal(desk.listenerCount('change'),0);
+    assert.equal(active.has(waitSocket),false);
+    assert.equal(task.status,'running');
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise(resolve=>server.close(resolve));
+  }
 });
 
 // 登记失败发生在业务调用之前。同一凭证能补登记一次，但成功后不能重派。
@@ -271,10 +326,12 @@ test('离线暂存安装能加载发布产物；缺少 Sidecar 或残留外部�
   const asset=await createSidecarHandlers()({method:'GET',url:'/bridge.js',headers:{host:'localhost'}});
   assert.equal(asset.status,200);assert.match(asset.body,/mode:'sidecar'/);
   const index=file('ui/index.html'), html=fs.readFileSync(index,'utf8');
+  fs.writeFileSync(index,html.replace('/i18n.js','/after.js').replace('/components.js','/i18n.js').replace('/after.js','/components.js'));
+  assert.throws(()=>verifyStage(stage),/面板资源不完整/);
   fs.writeFileSync(index,html.replace('</head>','<script src="/遗漏.js"></script></head>'));
   assert.throws(()=>verifyStage(stage),/面板资源不完整/);
   fs.writeFileSync(index,html);
-  for (const name of ['ui/components.js','ui/assets/wechat-reward.jpg','sidecars/panel/sidecar-bridge.js']) {
+  for (const name of ['ui/components.js','ui/i18n.js','ui/assets/wechat-reward.jpg','sidecars/panel/sidecar-bridge.js']) {
     const bytes=fs.readFileSync(file(name));
     fs.unlinkSync(file(name));
     assert.throws(()=>verifyStage(stage),new RegExp(path.basename(name)));
@@ -292,10 +349,10 @@ test('离线暂存安装能加载发布产物；缺少 Sidecar 或残留外部�
     assert.throws(()=>verifyStage(stage),/不得声明界面资源或入口/);
   }
   delete panel._meta;
-  const components=file('ui/components.js'), js=fs.readFileSync(components);
-  fs.writeFileSync(components,'const =');
+  const dictionary=file('ui/i18n.js'), js=fs.readFileSync(dictionary);
+  fs.writeFileSync(dictionary,'const =');
   assert.throws(()=>verifyStage(stage),SyntaxError);
-  fs.writeFileSync(components,js);
+  fs.writeFileSync(dictionary,js);
   const reward=file('ui/assets/wechat-reward.jpg');
   fs.writeFileSync(reward,Buffer.from([0xff,0xd8,0,0]));
   assert.throws(()=>verifyStage(stage),/完整的 JPEG/);

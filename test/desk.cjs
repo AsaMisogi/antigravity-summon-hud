@@ -8,6 +8,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { Desk } = require('../src/desk.cjs');
 const { Store } = require('../src/store.cjs');
+const { CodexClient } = require('../src/codex.cjs');
 
 const pump = () => new Promise((resolve) => setImmediate(resolve));
 function deferred() {
@@ -58,12 +59,12 @@ class Wire extends EventEmitter {
   close() {}
 }
 
-function harness(ctx, options = {}) {
+function harness(ctx, {makeWire = () => new Wire(),...options} = {}) {
   // 每例独占系统临时目录；绝不触碰真实账户数据或已有会话。
   const dir = mkdtempSync(path.join(os.tmpdir(), 'agy-desk-test-'));
   let desk, wire;
   function open() {
-    wire = new Wire();
+    wire = makeWire();
     desk = new Desk(new Store(dir), wire, {projectsDir:path.join(dir, 'projects'),titleRetryMs:[],
       titleFetcher:async () => ({titles:new Map(),ok:false,endpointReady:false}), ...options});
   }
@@ -283,6 +284,39 @@ test('失败后立即续聊也不会撤销已排队下游的依赖取消', async
   await pump();
   assert.equal((await h.get(tail.id)).status,'cancelled');
   assert.equal(h.wire.turns.at(-1).prompt,'重试上游');
+});
+
+test('前置成功后，续聊和续聊失败都不会让下游回退，引用沿用成功回复', async ctx => {
+  const h = harness(ctx);
+  await h.setup(2,'p');
+  const root = await h.dispatch('p','前置');
+  const gate = await h.dispatch('p','第二个前置');
+  const note = await h.call('publishContext',{parentId:'p',title:'说明',content:'从资料板引用'});
+  const tail = await h.call('dispatch',{parentId:'p',prompt:'等待两个前置',dependsOn:[root,gate],
+    contextIds:[note.id],publishKey:'tail'});
+  assert.equal(tail.waitingOnDeps,true);
+  await pump();
+  h.wire.event(h.wire.turns[0],{type:'item',itemId:'first',kind:'message',text:'第一轮成功结果'});
+  h.wire.event(h.wire.turns[0],{type:'done',status:'completed'});
+  await h.call('reply',{taskId:root,text:'额外续聊'});
+  await pump();
+  const ready = await h.call('dispatch',{parentId:'p',prompt:'依赖已满足',dependsOn:[root],fromTaskIds:[root]});
+  assert.equal(ready.status,'queued');
+  assert.equal(ready.waitingOnDeps,false);
+  h.wire.event(h.wire.turns[2],{type:'done',status:'failed',error:'续聊失败'});
+  await pump();
+  assert.equal(h.desk.store.tasks().find(t=>t.id===root).completedOnce,true);
+  assert.equal((await h.get(tail.id)).status,'queued');
+  assert.match(h.wire.turns[3].options.sharedContext,/第一轮成功结果/);
+  assert.doesNotMatch(h.wire.turns[3].options.sharedContext,/续聊失败/);
+  h.wire.event(h.wire.turns[1],{type:'done',status:'completed'});
+  await pump();
+  assert.match(h.wire.turns[4].options.sharedContext,/第一轮成功结果/);
+  const snapshot = await h.call('snapshot',{parentId:'p'});
+  const summary = snapshot.tasks.find(t=>t.id===tail.id);
+  assert.deepEqual({dependsOn:summary.dependsOn,contextIds:summary.contextIds,publishKey:summary.publishKey,
+    waitingOnDeps:summary.waitingOnDeps},{dependsOn:[root,gate],contextIds:[note.id],publishKey:'tail',waitingOnDeps:false});
+  assert.deepEqual(snapshot.tasks.find(t=>t.id===ready.id).fromTaskIds,[root]);
 });
 
 test('同父资料按键更新，最新最终回复自动发布；显式引用与原文分开', async ctx => {
@@ -869,6 +903,45 @@ test('定时刷盘失败只丢弃未提交批次，后续增量仍能落盘', as
   assert.equal(store.event(id,'stream').text,'恢复落盘');
 });
 
+test('同步事件写入异常不离开事件发射器；终态补写后才让出并发名额', async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  const id = await h.dispatch('p','会遇到写入故障');
+  const next = await h.dispatch('p','下一单');
+  await pump();
+  const turn = h.wire.turns[0], store = h.desk.store;
+  const log = ctx.mock.method(console,'error',()=>{});
+  const fault = ctx.mock.method(store,'task',()=>{throw Error('模拟 SQLite 故障');});
+  ctx.mock.timers.enable({apis:['setTimeout']});
+  assert.doesNotThrow(()=>h.wire.event(turn,{type:'item',itemId:'log',kind:'progress',text:'失败的写入'}));
+  assert.doesNotThrow(()=>h.wire.event(turn,{type:'done',status:'completed'}));
+  assert.equal((await h.get(id)).status,'running');
+  assert.equal((await h.get(next)).status,'queued');
+  assert.equal(h.desk.busy.size,1);
+  assert.deepEqual(log.mock.calls.map(c=>c.arguments[0]),['Codex 事件未落盘：','Codex 结束事件未落盘：']);
+  fault.mock.restore();
+  ctx.mock.timers.tick(2000);
+  await pump();
+  assert.equal((await h.get(id)).status,'completed');
+  assert.equal((await h.get(next)).status,'running');
+});
+
+test('排队转运行写盘失败后自动重试，不提前启动也不重复派单', async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  const id = await h.dispatch('p','暂时不能落盘');
+  ctx.mock.timers.enable({apis:['setTimeout']});
+  const log = ctx.mock.method(console,'error',()=>{});
+  const fault = ctx.mock.method(h.desk.store,'task',()=>{throw Error('模拟 SQLite 忙');});
+  await pump();
+  assert.equal((await h.get(id)).status,'queued');
+  assert.equal(h.wire.turns.length,0);
+  assert.equal(log.mock.calls.length,1);
+  fault.mock.restore();
+  ctx.mock.timers.tick(2000);
+  await pump();
+  assert.equal((await h.get(id)).status,'running');
+  assert.equal(h.wire.turns.length,1);
+});
+
 // 用可控的两个启动关口分别覆盖「已有线程无轮次」和「已有轮次未收到确认」。
 test('停止立即可见、重复停止幂等；未发起轮次时主动退订', async ctx => {
   const h=harness(ctx); await h.setup(1,'p');
@@ -897,6 +970,84 @@ test('轮次启动后补发停止失败，恢复可停止状态并继续接收�
   assert.equal((await h.get(id)).status,'completed');
 });
 
+test('真实 Codex 协议：启动应答丢失后，取消仍向真实轮次发出 interrupt 并等它结束', async ctx => {
+  const frames = [];
+  const h = harness(ctx,{makeWire:()=>{
+    const client = new CodexClient();
+    client.connect = async()=>{};
+    client.limits = async()=>({});
+    client._write = frame => {
+      frames.push(frame);
+      if (frame.method !== 'turn/start') queueMicrotask(()=>client._receive({id:frame.id,
+        result:frame.method === 'thread/start' ? {thread:{id:'thread-'+frame.id}} : {}}));
+    };
+    return client;
+  }});
+  await h.setup(1,'p');
+  ctx.mock.timers.enable({apis:['setTimeout']});
+  const id = await h.dispatch('p','启动应答会丢失');
+  const queued = await h.dispatch('p','不抢名额');
+  await pump();
+  const {threadId} = frames.find(f=>f.method==='turn/start').params;
+  assert.equal((await h.get(id)).turnId,null);
+  assert.equal((await h.call('cancel',{taskId:id})).stopRequested,true);
+  ctx.mock.timers.tick(90000);
+  await pump();
+  assert.equal((await h.get(queued)).status,'queued');
+  const turn = {threadId,turn:{id:'actual-turn',status:'inProgress'}};
+  h.wire._receive({method:'turn/started',params:turn});
+  await pump();
+  assert.deepEqual(frames.filter(f=>f.method==='turn/interrupt').map(f=>f.params),[{threadId,turnId:'actual-turn'}]);
+  assert.equal((await h.get(id)).status,'running');
+  assert.equal((await h.get(queued)).status,'queued');
+  h.wire._receive({method:'turn/completed',params:{...turn,turn:{...turn.turn,status:'interrupted'}}});
+  await pump();
+  assert.equal((await h.get(id)).status,'cancelled');
+  assert.equal((await h.get(queued)).status,'running');
+});
+
+test('批量停止只触达当前父会话，返回逐项结果；排队项不等 interrupt 回包', async ctx => {
+  const h = harness(ctx); await h.setup(1,'p','other');
+  const running = await h.dispatch('p','正在运行');
+  const queued = await h.dispatch('p','正在排队');
+  const other = await h.dispatch('other','另一会话');
+  await pump();
+  const interrupt = deferred();
+  h.wire.interrupt = ()=>interrupt.promise;
+  const batch = h.call('cancelBatch',{parentId:'p',taskIds:[running,queued,other,queued]});
+  assert.equal((await h.get(queued)).status,'cancelled');
+  assert.equal((await h.get(other)).status,'queued');
+  interrupt.reject(Error('中断被拒绝'));
+  const result = await batch;
+  assert.deepEqual(result,{results:[{taskId:running,ok:false,error:'中断被拒绝'},{taskId:queued,ok:true},
+    {taskId:other,ok:false,error:'当前父会话中没有这个任务。'}],cancelledCount:1,failedCount:2});
+  h.wire.interrupt = async()=>{};
+  h.wire.event(h.wire.turns[0],{type:'question',kind:'approval',requestId:'approval',text:'是否批准？'});
+  const autoQueued = await h.dispatch('p','等待前项结束');
+  assert.deepEqual(await h.call('cancelBatch',{parentId:'p'}),{
+    results:[{taskId:running,ok:true},{taskId:autoQueued,ok:true}],cancelledCount:2,failedCount:0});
+  assert.equal((await h.get(running)).stopRequested,true);
+  assert.equal((await h.get(other)).status,'queued');
+});
+
+test('最新事件时间取更新而非首次开始；快照保留流式进展子类型', async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  const id = await h.dispatch('p','检查静默时间');
+  await pump();
+  ctx.mock.timers.enable({apis:['setTimeout']});
+  const at = Date.now()+1000, turn = h.wire.turns[0];
+  for (const time of [at,at+50]) h.wire.event(turn,{type:'delta',itemId:'thought',kind:'progress',
+    subtype:'reasoning',text:'摘要',at:time});
+  ctx.mock.timers.tick(150);
+  const state = await h.call('snapshot',{taskId:id});
+  assert.equal(state.tasks[0].events.at(-1).time,at);
+  assert.equal(state.tasks[0].events.at(-1).subtype,'reasoning');
+  assert.equal(state.tasks[0].lastEventAt,at+50);
+  h.wire.event(turn,{type:'item',itemId:'thought',kind:'progress',subtype:'reasoning',phase:'completed',at:at+100});
+  assert.equal((await h.get(id)).lastEventAt,at+100);
+  assert.equal((await h.call('cancel',{taskId:id})).lastEventAt,at+100);
+});
+
 test('按最长项目根、普通目录和无项目分组；最近有任务动静的会话排在前面', async ctx => {
   const h=harness(ctx),fs=require('node:fs'),{pathToFileURL}=require('node:url');
   const projects=path.join(h.dir,'projects'),root=path.join(h.dir,'配置项目'),sub=path.join(root,'子目录');
@@ -923,7 +1074,7 @@ test('按最长项目根、普通目录和无项目分组；最近有任务动�
   assert.equal(state.tasks[0].summary,'下一步 做什么？');
   assert.deepEqual(state.parents.filter(p=>p.projectKey.startsWith('cwd:')).map(p=>p.projectName).sort(),['甲/demo','乙/demo'].sort());
   const none=state.parents.find(p=>p.id==='none');
-  assert.deepEqual([none.projectKey,none.projectName,none.projectId,none.projectRoot],['__no_project__','无项目',null,'']);
+  assert.deepEqual([none.projectKey,none.projectName,none.projectId,none.projectRoot],['none','无项目',null,'']);
   await pump();
   const before=await h.call('snapshot');
   assert.deepEqual(await h.call('snapshot',{since:before.revision}),{unchanged:true,revision:before.revision});
@@ -941,6 +1092,25 @@ test('面板偏好持久化、去重，非法补丁不能部分写入', async ct
   await assert.rejects(h.call('uiPrefs',{viewTab:'active',dateTo:'2025-02-29'}),/无效/);
   await h.restart();
   assert.deepEqual((await h.call('snapshot')).uiPrefs,result);
+});
+
+test('语言默认跟系统且只接收四个值；旧版忽略库中未知偏好并保留已知键', async ctx => {
+  const h = harness(ctx);
+  assert.equal((await h.call('snapshot')).uiPrefs.locale,'auto');
+  for (const locale of ['zh-CN','en','ja','auto'])
+    assert.equal((await h.call('uiPrefs',{locale})).locale,locale);
+  await assert.rejects(h.call('uiPrefs',{locale:'en-US'}),/无效：locale/);
+  await assert.rejects(h.call('uiPrefs',{futureFlag:true}),/无效：futureFlag/);
+  await h.call('uiPrefs',{locale:'ja',collapsedProjects:['none']});
+  const oldPrefs = h.desk.store.preference('uiPrefs');
+  assert.equal(Object.hasOwn(oldPrefs,'locale'),false);
+  assert.deepEqual(oldPrefs.collapsedProjects,['__no_project__']);
+  h.desk.store.save('uiPrefs',{...oldPrefs,futureFlag:true});
+  await h.restart();
+  const {uiPrefs} = await h.call('snapshot');
+  assert.equal(uiPrefs.locale,'ja');
+  assert.equal(Object.hasOwn(uiPrefs,'futureFlag'),false);
+  assert.deepEqual(uiPrefs.collapsedProjects,['none']);
 });
 
 test('强制读取独立于能力发现；过期读取不能覆盖推送，断线保留数值', async ctx => {

@@ -56,7 +56,8 @@ class Projects {
     const cwd = parent.cwd || (roots.length === 1 ? roots[0] : '');
     if (cwd && path.isAbsolute(cwd) && !within(normalized(privateRoot),normalized(cwd)) && fs.statSync(cwd,{throwIfNoEntry:false})?.isDirectory())
       return {projectKey:'cwd:'+normalized(cwd),projectId:null,projectName:path.basename(cwd)||cwd,projectRoot:cwd};
-    return {projectKey:'__no_project__',projectId:null,projectName:'无项目',projectRoot:''};
+    // 空项目是固定业务键，显示名称由面板语言决定。
+    return {projectKey:'none',projectId:null,projectName:'无项目',projectRoot:''};
   }
 }
 module.exports = {Projects, workspacePaths};

@@ -2,7 +2,9 @@
  * 渲染器不持有 Codex 权限和凭证；业务操作统一经过宿主注入的 summonBridge。 */
 (() => {
   'use strict';
-  const ui = window.summonUI;
+  const ui = window.summonUI, i18n = window.summonI18n;
+  const { t: tr, formatNumber: num, formatTime: at, formatDuration: dur, dateValue: date,
+    translateEventTitle, translateSystemError } = i18n;
   const { patchMarkdown, renderMarkdown, stripMarkdown } = ui;
   const $ = (id) => document.getElementById(id);
   const el = (tag, cls, str) => {
@@ -20,42 +22,19 @@
     return b;
   };
   // 服务端状态只在展示层翻译；向宿主提交操作时始终使用协议值。
-  const statuses = {
-    queued: '排队中',
-    running: '进行中',
-    waiting: '待回复',
-    completed: '已完成',
-    failed: '失败',
-    interrupted: '已中断',
-    cancelled: '已取消',
-  };
-  const kinds = {
-    user: '任务指令',
-    message: 'Codex 回复',
-    tool: '工具调用',
-    plan: '执行计划',
-    progress: '进度更新',
-    question: '需要回复',
-    error: '出错',
-  };
-  const permissions = {
-    'danger-full-access': '完整权限',
-    'workspace-write': '工作区可写',
-    'read-only': '只读',
-  };
-  const efforts = {
-    minimal: '最低',
-    low: '低',
-    medium: '中',
-    high: '高',
-    xhigh: '很高',
-    max: '最高',
-    ultra: '极高',
-  };
+  const kinds = new Set(['user', 'message', 'tool', 'plan', 'progress', 'question', 'error']);
+  const permissions = ['danger-full-access', 'workspace-write', 'read-only'];
+  const efforts = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+  const statusLabel = (status) => tr('status.' + status, null, status);
   const state = { parents: [], tasks: [], models: [], settings: {}, limits: {}, capabilities: {} };
-  const b = window.summonBridge;
+  const b = window.summonBridge, panelMeta = window.__SUMMON_PANEL_META__;
+  let taskIndex = new Map();
+  const selectedParent = () => state.currentParent?.id === parentId ? state.currentParent : state.parents.find((p) => p.id === parentId);
+  // v2.2 使用 __no_project__；新版本以 none 表示无项目。
+  const projectKey = (p) => !p.projectKey || p.projectKey === '__no_project__' ? 'none' : p.projectKey;
   let connected = false,
     received = false,
+    bridgeUnavailable = false,
     parentId = null,
     taskId = null,
     view = '',
@@ -65,26 +44,6 @@
     manualPick = false,
     importFocus = null,
     toastTimer;
-  const mono = Intl.NumberFormat('zh-CN'),
-    clock = Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
-  function date(t) {
-    if (t == null || t === '') return null;
-    const d = new Date(typeof t === 'number' && t > 0 && t < 1e11 ? t * 1000 : t);
-    return Number.isNaN(d.valueOf()) ? null : d;
-  }
-  function at(t) {
-    const d = date(t);
-    return d ? clock.format(d) : '';
-  }
-  function dur(ms) {
-    if (ms == null || !Number.isFinite(+ms) || +ms < 0) return '';
-    const s = Math.floor(ms / 1000);
-    return s < 60
-      ? s + ' 秒'
-      : s < 3600
-        ? Math.floor(s / 60) + ' 分 ' + String(s % 60).padStart(2, '0') + ' 秒'
-        : Math.floor(s / 3600) + ' 小时 ' + Math.floor((s % 3600) / 60) + ' 分 ' + String(s % 60).padStart(2, '0') + ' 秒';
-  }
   function val(x) {
     return typeof x === 'string'
       ? x
@@ -102,11 +61,11 @@
     toastTimer = setTimeout(() => ($('toast').hidden = true), 5200);
   }
   function fail(error) {
-    return error?.message || String(error || '请求失败');
+    return translateSystemError(error);
   }
   async function act(name, data) {
-    if (!b) throw Error('宿主桥未加载，请从反重力重新打开调度台。');
-    if (!connected) throw Error('面板已断开连接，请在重新连接后重试。');
+    if (!b) throw Error(tr('error.bridgeMissing'));
+    if (!connected) throw Error(tr('error.disconnected'));
     return await b.action(name, data);
   }
   async function copy(value) {
@@ -135,12 +94,12 @@
       const opened = window.open(url, '_blank', 'noopener,noreferrer');
       if (opened) return;
     }
-    toast(await copy(url) ? '链接已复制，可在浏览器中粘贴打开' : '无法复制，请右键链接复制地址');
+    toast(await copy(url) ? tr('md.linkCopied') : tr('md.linkCopyFailed'));
   }
   const markdownOptions = {
     onLinkClick: openLink,
-    onCopyCode: async (raw) => toast(await copy(raw) ? '代码已复制' : '未能复制代码'),
-    onCopyPath: async (path) => toast(await copy(path) ? '路径已复制' : '未能复制路径'),
+    onCopyCode: async (raw) => toast(await copy(raw) ? tr('md.codeCopied') : tr('md.codeCopyFailed')),
+    onCopyPath: async (path) => toast(await copy(path) ? tr('md.pathCopied') : tr('md.pathCopyFailed')),
   };
   function toggleDirectory(open) {
     $('layout').classList.toggle('directory-open', open);
@@ -157,7 +116,7 @@
     render();
     $('content').scrollTo({ top: 0, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
     $('content').focus({ preventScroll: true });
-    if (tid) requestDetail(tid);
+    requestDetail(tid);
   }
   function requestDetail(id) {
     try {
@@ -170,16 +129,17 @@
   function update(s) {
     if (!s || typeof s !== 'object' || s.unchanged) return;
     const first = !received;
-    const previousContext = state.currentKey;
+    const previousContext = state.currentKey, previousTask = taskId;
     received = true;
     Object.assign(state, s);
+    if (s.tasks) taskIndex = new Map(state.tasks.map((task) => [task.id, task]));
     if (s.uiPrefs && JSON.stringify(s.uiPrefs) !== lastRemote) {
       lastRemote = JSON.stringify(s.uiPrefs);
       Object.assign(prefs, s.uiPrefs, patch);
     }
     // 服务端确认 stopRequested 后交回显示权；后续停止失败回滚时，按钮才能重新启用。
     for (const id of stopping) {
-      const t = state.tasks.find((t) => t.id === id);
+      const t = taskIndex.get(id);
       if (!t || !active(t) || t.stopRequested) stopping.delete(id);
     }
     const current = state.currentParent, inConversation = state.currentConversationStatus != null;
@@ -190,16 +150,16 @@
     }
     if (taskId && !state.tasks.some((t) => t.id === taskId)) taskId = null;
     if (!taskId) toggleDirectory(true);
+    // 同一会话内外部派单也会改变默认选中项，不必等会话键变化。
+    if (taskId !== previousTask || ((first || previousContext !== state.currentKey) && taskId !== state.detailTaskId))
+      requestDetail(taskId);
     render(true);
-    if ((first || previousContext !== state.currentKey) && taskId && taskId !== state.detailTaskId) requestDetail(taskId);
   }
   function connection(on) {
     const becameReady = on && !connected;
     connected = !!on;
-    renderConnection();
-    renderCurrentConversation();
-    renderSettings();
-    if (!received) render();
+    bridgeUnavailable = !on;
+    render();
     if (connected && Object.keys(patch).length) savePrefsSoon();
     if (becameReady) {
       void refreshUpdateStatus();
@@ -210,49 +170,60 @@
     }
   }
   const codexStates = {
-    idle: ['已连接', 'online', 'Codex 待命'],
-    connected: ['已连接', 'online', 'Codex 已连接'],
-    connecting: ['连接中', 'connecting', '正在连接 Codex'],
-    disconnected: ['Codex 离线', 'offline', 'Codex 离线'],
-    error: ['Codex 异常', 'offline', 'Codex 异常'],
+    idle: ['connected', 'online', 'codexIdleTip'],
+    connected: ['connected', 'online', 'codexConnectedTip'],
+    connecting: ['connecting', 'connecting', 'codexConnectingTip'],
+    disconnected: ['codexOffline', 'offline', 'codexOffline'],
+    error: ['codexError', 'offline', 'codexError'],
   };
+  const codexDescription = (status, fallback) => tr(codexStates[status] ? 'topbar.' + codexStates[status][2] : fallback);
   function renderConnection() {
     const [caption, style, description] = connected ?
-      codexStates[state.connection?.codex?.status] || ['已连接', 'online', '面板桥接已连接'] :
-      ['重连中', 'offline', '面板桥接已断开，正在重连'];
+      codexStates[state.connection?.codex?.status] || ['connected', 'online', 'bridgeConnectedTip'] :
+      ['reconnecting', 'offline', 'bridgeDisconnectedTip'];
     const button = $('connection');
     button.className = 'connection ' + style;
-    button.title = description;
-    put(button, caption);
+    button.title = tr('topbar.' + description);
+    put(button, tr('topbar.' + caption));
   }
   function render(fromSnapshot = false) {
-    const p = state.currentParent?.id === parentId ? state.currentParent : state.parents.find((p) => p.id === parentId),
-      t = state.tasks?.find((t) => t.id === taskId);
+    const scroller = $('content'), oldScroll = scroller.scrollTop, oldFollow = followLive;
+    const localeChanged = syncLocale();
+    const p = selectedParent(), t = taskIndex.get(taskId);
     renderCurrentConversation();
     renderTree();
     renderLimits();
     renderMain(p, t, fromSnapshot);
     renderComposer(t);
     renderConnection();
-    renderSettings();
+    if (localeChanged) paintUpdate();
+    else renderSettings();
+    if (localeChanged) {
+      scroller.scrollTop = oldScroll;
+      followLive = oldFollow;
+      syncBottom();
+      if (restoreLocaleFocus) $('display-language')?.focus({ preventScroll: true });
+    }
     tick();
   }
   function renderCurrentConversation() {
     const status = state.currentConversationStatus, p = state.currentParent;
-    $('current-conversation').hidden = status == null;
+    const bar = $('current-conversation');
+    bar.hidden = status == null;
     if (status == null) return;
-    const hint = p ? [p.titleSource !== 'fallback' ? p.title : p.projectName !== '无项目' ? p.projectName : '',
-      p.taskCount ? `${p.taskCount} 个任务` : '尚未有任务'].filter(Boolean).join(' · ') : {
-      no_conversation: '先在这条对话里发送一条消息，再来派任务。',
-      unverified: '正在等反重力确认当前对话。确认后就能派任务。',
-      workspace_pending: '正在读取当前对话的工作目录。',
-      subagent: '请回到父会话派任务。',
-    }[status];
-    put($('current-conversation-description'),hint);
+    const ready = status === 'ready' && !!p;
+    bar.toggleAttribute('data-ready', ready);
+    const name = ready ? [p.titleSource === 'fallback' ? '' : p.title,
+      projectKey(p) !== 'none' ? p.projectName : ''].filter(Boolean) : [];
+    const hint = ready ? [...new Set(name)].join(' · ') || p.title || p.id : tr('current.status.' + status);
+    put($('current-conversation-description'), hint);
+    bar.title = ready ? [hint, p.taskCount ? tr('current.taskCount', { count: num(p.taskCount) }) :
+      tr('current.noTasks')].join(' · ') : hint;
     const action = $('dispatch-current');
-    action.hidden = !p;
+    action.hidden = !ready;
     action.disabled = !connected;
-    put(action,p?.taskCount ? '在当前对话派任务' : '派发第一单');
+    action.title = tr('current.dispatchTip');
+    put(action, '+ ' + tr(p?.taskCount ? 'current.dispatch' : 'current.dispatchFirst'));
   }
   $('dispatch-current').onclick = () => dispatch(state.currentParent,true);
 
@@ -270,6 +241,7 @@
     density: 'comfortable',
     fontScale: 'md',
     settingsTab: 'codex',
+    locale: 'auto',
   };
   let patch = {},
     prefTimer,
@@ -281,23 +253,28 @@
     render();
   }
   // 保存时串行提交，未确认字段保留本地值，避免旧快照把开关弹回去。
-  let savingPrefs = false;
+  let savingPrefs = false, prefsFailure;
   function savePrefsSoon() {
     clearTimeout(prefTimer);
-    if (!connected || savingPrefs) return;
+    if (!connected || savingPrefs || !Object.keys(patch).length) return;
     prefTimer = setTimeout(async () => {
       const outgoing = patch;
       savingPrefs = true;
+      let saved = false;
       try {
         await act('uiPrefs', outgoing);
-        patch = Object.fromEntries(Object.entries(patch).filter(([key, value]) => outgoing[key] !== value));
+        saved = true;
+        if (prefsFailure && $('toast').textContent === prefsFailure) $('toast').hidden = true;
+        prefsFailure = null;
+        patch = Object.fromEntries(Object.entries(patch).filter(([key, value]) => !Object.is(outgoing[key], value)));
       } catch (e) {
-        toast('界面偏好尚未保存：' + fail(e));
-        return;
+        prefsFailure = tr('iface.prefsSaveFailed', { error: fail(e) });
+        toast(prefsFailure);
       } finally {
         savingPrefs = false;
       }
-      if (Object.keys(patch).length) savePrefsSoon();
+      // A 失败也要继续保存期间产生的 B；没有新编辑时不循环重试。
+      if (saved || patch !== outgoing) savePrefsSoon();
     }, 220);
   }
   const stamp = (t) => date(t)?.getTime() || 0;
@@ -307,14 +284,7 @@
       String(d.getMonth() + 1).padStart(2, '0'),
       String(d.getDate()).padStart(2, '0'),
     ].join('-');
-  function relative(t) {
-    if (!t) return '—';
-    const d = new Date(t),
-      minutes = Math.floor((Date.now() - t) / 60000);
-    if (minutes < 1) return '刚刚';
-    if (minutes < 60) return minutes + '分钟前';
-    return dayKey(d) === dayKey(new Date()) ? '今天 ' + at(t) : dayKey(d).slice(5);
-  }
+  const relative = (time) => i18n.formatRelativeTime(time) || tr('common.unknown');
   const active = ui.isActiveTask;
   const taskTitle = (t) => stripMarkdown(t.title || t.prompt) || t.id;
   // 后端快照把摘要压成一行；有原事件的详情尽量在压平和截断之前解析。
@@ -328,10 +298,9 @@
   const taskState = (t) =>
     active(t) && (t.stopRequested || stopping.has(t.id))
       ? 'stopping'
-      : t.status === 'waiting' && t.pending?.kind === 'approval'
+      : ui.isPendingTask(t) && (t.status === 'approval' || t.pending?.kind === 'approval')
         ? 'approval'
-        : t.status;
-  Object.assign(statuses, { stopping: '正在停止', approval: '待审批' });
+        : ui.waitsForDeps(t, taskIndex) ? 'waitingDeps' : t.status;
   // 列表采用稳定键，只移动排序确实变化的节点；收起时保留内容以完成网格过渡。
   function reconcile(container, items, keyOf, make, update) {
     const old = new Map([...container.children].map((n) => [n.dataset.key, n]));
@@ -396,9 +365,9 @@
         state.parents = state.parents.map((parent) => ({ ...parent, ...returned.get(parent.id) }));
         render();
       }
-      return status?.titleSyncOk === false ? status.lastError || '未能同步会话标题' :
+      return status?.titleSyncOk === false ? (status.lastError ? fail(status.lastError) : tr('diag.titleSyncFailed')) :
         p && !res?.parents?.some((parent) => parent.id === p.id && parent.titleSource === 'antigravity') ?
-          '尚未取得已命名标题，保留当前名称' : '标题同步检查已完成';
+          tr('diag.titleSyncUnchanged') : tr('diag.titleSyncDone');
     });
   }
   function branch(kind, id) {
@@ -413,11 +382,13 @@
     line.append(head);
     if (kind === 'parent') {
       menu.bind(head, () => [
-        { label: '派发新任务', action: () => dispatch(n.data) },
-        { label: '复制会话定位词', action: locate(n.data) },
-        { label: '同步会话标题', action: () => syncTitles(n.data) },
-        { label: '管理协作资料', badge: contextCount(n.data), action: () => contextBoard(n.data) },
-        { label: n.classList.contains('expanded') ? '折叠子任务' : '展开子任务', action: () => toggleBranch(kind, id) },
+        { label: tr('menu.dispatchNew'), action: () => dispatch(n.data) },
+        { label: tr('menu.copyLocate'), action: locate(n.data) },
+        { label: tr('menu.syncTitles'), action: () => syncTitles(n.data) },
+        { label: tr('menu.manageContext'), badge: contextCount(n.data), action: () => contextBoard(n.data) },
+        ...(stoppable(n.data.id).length ? [{ label: tr('menu.stopSessionTasks'), danger: true,
+          action: () => askCancelBatch(n.data) }] : []),
+        { label: n.classList.contains('expanded') ? tr('menu.foldTasks') : tr('menu.expandTasks'), action: () => toggleBranch(kind, id) },
       ]);
     }
     const pager = el('div', 'tree-pager');
@@ -437,15 +408,15 @@
         data.id,
       );
     n.data = data;
-    const source = { antigravity: '反重力已同步', user_input: '首条输入', fallback: '会话 ID' };
+    const source = { antigravity: tr('directory.titleSource.antigravity'), user_input: tr('directory.titleSource.user_input'), fallback: tr('directory.titleSource.fallback') };
     head.title = kind === 'parent' ?
-      data.title + '\n' + (source[data.titleSource] || '会话名称') + ' · 定位词：' + (data.locateText || data.id) :
+      tr('directory.locateTip', { title: data.title, source: source[data.titleSource] || tr('directory.titleSource.default'), locate: data.locateText || data.id }) :
       data.path || data.title;
     head.setAttribute('aria-expanded', open);
     put(head.querySelector('.name'), data.title);
-    put(head.querySelector('.count'), data.count);
+    put(head.querySelector('.count'), num(data.count));
     const meta = head.querySelector('.activity');
-    put(meta, kind === 'parent' ? relative(data.time) : data.wait ? data.wait + ' 待办' : '');
+    put(meta, kind === 'parent' ? relative(data.time) : data.wait ? tr('directory.waitingBadge', { count: num(data.wait) }) : '');
     meta.classList.toggle('live', kind === 'project' && data.live);
     n.classList.toggle('expanded', open);
     fold(n.children[1], open);
@@ -454,23 +425,67 @@
     $('search').value = '';
     changePrefs({ viewTab: 'all', dateFilter: 'all', dateFrom: '', dateTo: '' });
   }
-  const sorting = createSelect('排序', {
-    lastActivity: '最近活跃', createdAt: '创建时间', status: '待处理优先', oldestActivity: '最早活动',
-  }, prefs.sortBy, (sortBy) => changePrefs({ sortBy }), 'sortBy', '排序');
-  const dates = createSelect('日期筛选', {
-    all: '全部日期', today: '今天', '7d': '近 7 天', '30d': '近 30 天', custom: '自定义',
-  }, prefs.dateFilter, (dateFilter) => changePrefs({ dateFilter }), 'dateFilter', '日期');
-  document.querySelector('.filter-selects').append(sorting.el, dates.el);
+  const localOptions = (prefix, values) => Object.fromEntries(values.map((value) => [value, tr(prefix + value)]));
+  const directoryFilters = document.querySelector('.filter-selects');
+  let sorting, dates, filtersLocale;
+  function paintFilters() {
+    const locale = i18n.getLocale();
+    if (filtersLocale !== locale) {
+      filtersLocale = locale;
+      sorting = createSelect(tr('directory.sortLabel'),
+        localOptions('directory.sort.', ['lastActivity', 'createdAt', 'status', 'oldestActivity']),
+        prefs.sortBy, (sortBy) => changePrefs({ sortBy }), 'sortBy', tr('directory.sortLabel'));
+      dates = createSelect(tr('directory.dateFilterAria'),
+        localOptions('directory.date.', ['all', 'today', '7d', '30d', 'custom']),
+        prefs.dateFilter, (dateFilter) => changePrefs({ dateFilter }), 'dateFilter', tr('directory.dateLabel'));
+      directoryFilters.replaceChildren(sorting.el, dates.el);
+    }
+    sorting.setValue(prefs.sortBy);
+    dates.setValue(prefs.dateFilter);
+  }
+  const overview = $('overview'), overviewCounts = el('div', 'overview-counts');
+  const waitingAction = btn('', 'overview-waiting', () => {
+    const pending = state.tasks.filter(ui.isPendingTask);
+    if (!pending.length) return;
+    const next = pending[(pending.findIndex((task) => task.id === taskId) + 1) % pending.length];
+    choose(next.parentId, next.id);
+  });
+  const batchAction = btn('', 'overview-stop danger', () => {
+    const parent = overview.parent;
+    if (parent) askCancelBatch(parent);
+  });
+  const overviewActions = el('div', 'overview-actions');
+  overviewActions.append(waitingAction, batchAction);
+  overview.append(overviewCounts, overviewActions);
+  function renderOverview(now) {
+    const counts = ui.taskOverview(state.tasks, now, taskIndex);
+    overview.hidden = !Object.values(counts).some(Boolean);
+    if (overview.hidden) return;
+    const visible = Object.entries(counts).filter(([, count]) => count);
+    reconcile(overviewCounts, visible, ([key]) => key,
+      ([key]) => el('span', 'overview-chip overview-' + key),
+      (n, [key, count]) => put(n, tr('overview.' + key, { count: num(count) })));
+    overview.parent = state.currentParent || (state.currentConversationStatus == null ? selectedParent() : null);
+    waitingAction.hidden = !counts.waiting;
+    waitingAction.title = tr('overview.jumpWaitingTip');
+    put(waitingAction, tr('overview.jumpWaiting'));
+    batchAction.hidden = !overview.parent || stoppable(overview.parent.id).length < 2;
+    batchAction.disabled = !connected;
+    batchAction.title = tr('overview.stopSessionTip');
+    put(batchAction, tr('overview.stopSession'));
+    overviewActions.hidden = waitingAction.hidden && batchAction.hidden;
+  }
 
   function pageControls(container, hidden, expanded, moreLabel, increase, reset) {
     if (!container.firstChild) {
       container.append(btn('', 'page-more', () => container.increase()),
-        btn('收起', 'page-less', () => container.reset()));
+        btn(tr('common.collapse'), 'page-less', () => container.reset()));
     }
     container.increase = increase;
     container.reset = reset;
     const [more, less] = container.children;
     put(more, moreLabel);
+    put(less, tr('common.collapse'));
     more.hidden = !hidden;
     less.hidden = !expanded;
     container.hidden = !hidden && !expanded;
@@ -506,9 +521,10 @@
         : prefs.sortBy === 'oldestActivity'
           ? a.time - b.time
           : b.time - a.time) ||
-      a.title.localeCompare(b.title);
+      i18n.compareText(a.title, b.title);
     for (const p of state.parents) {
-      const { projectKey: id, projectName: title, projectRoot: root } = p;
+      const id = projectKey(p), title = id === 'none' ? tr('common.noProject') : p.projectName || p.projectRoot || id,
+        root = p.projectRoot;
       if (!allProjects.has(id))
         allProjects.set(id, {
           id,
@@ -530,7 +546,7 @@
           all.length ? 0 : stamp(p.createdAt),
         );
       const day = time ? dayKey(new Date(time)) : '',
-        wait = all.filter((t) => t.status === 'waiting').length;
+        wait = all.filter((t) => ui.isPendingTask(t)).length;
       g.count += all.length;
       g.wait += wait;
       g.live ||= all.some((t) => t.status === 'running');
@@ -551,7 +567,7 @@
           (t) =>
             (full || match(t.id, t.title, t.summary, t.prompt)) &&
             (prefs.viewTab === 'all' ||
-              (prefs.viewTab === 'active' ? active(t) : t.status === 'waiting')),
+              (prefs.viewTab === 'active' ? active(t) : ui.isPendingTask(t))),
         );
       if (!kids.length && (!full || prefs.viewTab !== 'all')) continue;
       g.parents.push({
@@ -569,14 +585,13 @@
       parents = state.parents.map((p) => p.id);
     const closed = ids.length > 0 && ids.every((id) => foldIds('collapsedProjects').includes(id));
     $('fold-all').disabled = !ids.length;
-    put($('fold-all'), closed ? '全部展开' : '全部折叠');
+    put($('fold-all'), closed ? tr('directory.expandAll') : tr('directory.foldAll'));
     $('fold-all').onclick = () =>
       changeFold({ collapsedProjects: closed ? [] : ids, collapsedParents: closed ? [] : parents });
     $('clear-q').hidden = !q;
-    put($('parent-count'), state.parents.length + ' 个会话');
-    put($('todo'), state.tasks.filter((t) => t.status === 'waiting').length);
-    sorting.setValue(prefs.sortBy);
-    dates.setValue(prefs.dateFilter);
+    put($('parent-count'), tr('directory.parentCount', { count: num(state.parents.length) }));
+    put($('todo'), num(state.tasks.filter(ui.isPendingTask).length));
+    paintFilters();
     for (const id of ['dateFrom', 'dateTo'])
       if ($(id).value !== prefs[id]) $(id).value = prefs[id];
     fold($('range'), prefs.dateFilter === 'custom');
@@ -600,7 +615,7 @@
         const page = ui.clipPinned(g.parents.sort(compare), max, pin, true);
         const base = ui.clipPinned(g.parents, prefs.projectPageSize, pin, true);
         pageControls(n.pager, page.hidden, !!max && extra > 0 && base.hidden > 0,
-          '显示更多（还有 ' + page.hidden + ' 个会话）',
+          tr('directory.showMoreParents', { count: num(page.hidden) }),
           () => { projectMore.set(g.id, page.visible.length + 10 - prefs.projectPageSize); renderTree(); },
           () => { projectMore.delete(g.id); renderTree(); });
         reconcile(
@@ -617,7 +632,7 @@
             const page = ui.clipPinned(tasks, unpaged ? 0 : 6 + extraTasks, pinTask);
             pageControls(pn.pager, page.hidden, !unpaged && extraTasks > 0 &&
               ui.clipPinned(tasks, 6, pinTask).hidden > 0,
-              '显示更多任务（还有 ' + page.hidden + ' 个）',
+              tr('directory.showMoreTasks', { count: num(page.hidden) }),
               () => { taskMore.set(p.id, page.visible.length + 10 - 6); renderTree(); },
               () => { taskMore.delete(p.id); renderTree(); });
             reconcile(
@@ -626,13 +641,14 @@
               (t) => t.id,
               (t) => {
                 const b = btn('', 'task-row', () => choose(b.task.parentId, b.task.id));
-                b.append(el('strong'), el('span'), el('small'), el('time'));
+                b.append(el('strong'), el('span'), el('small', 'task-row-summary'), el('time'), el('span', 'task-quiet'));
                 menu.bind(b, () => {
                   const task = b.task;
                   return [
-                    { label: '查看任务详情', action: () => choose(task.parentId, task.id) },
-                    { label: '复制任务 ID', action: async () => toast(await copy(task.id) ? '任务 ID 已复制' : '未能复制任务 ID') },
-                    ...(active(task) ? [{ label: '停止任务', danger: true, action: () => askCancel(task) }] : []),
+                    { label: tr('menu.viewTask'), action: () => choose(task.parentId, task.id) },
+                    { label: tr('menu.copyTaskId'), action: async () => toast(await copy(task.id) ? tr('menu.taskIdCopied') : tr('menu.taskIdCopyFailed')) },
+                    active(task) ? { label: tr('menu.stopTask'), danger: true, action: () => askCancel(task) } :
+                      { label: tr('menu.redispatchTask'), action: () => redispatch(task) },
                   ];
                 });
                 return b;
@@ -643,6 +659,7 @@
                 put(name, taskTitle(t));
                 put(summary, taskSummary(t) || stripMarkdown(t.prompt).slice(0, 140));
                 summary.hidden = !summary.textContent;
+                summary.classList.toggle('animate-shimmer-text', t.status === 'running' && !t.stopRequested);
                 const st = taskState(t);
                 tag.className = 'status-tag state-' + st;
                 paintTaskTag(tag, t);
@@ -675,16 +692,18 @@
       empty.id = 'tree-empty';
       $('tree').after(empty);
     }
-    const k = state.parents.length ? 'filtered' : inConversation ? 'no-history' : received ? 'new' : 'load';
-    if (empty.dataset.mode !== k) {
-      empty.dataset.mode = k;
+    const k = !received ? (bridgeUnavailable ? 'offline' : 'load') :
+      state.parents.length ? 'filtered' : inConversation ? 'no-history' : 'new';
+    const emptyKey = k + ':' + i18n.getLocale();
+    if (empty.dataset.mode !== emptyKey) {
+      empty.dataset.mode = emptyKey;
       if (k === 'filtered')
         empty.replaceChildren(
-          el('h2', '', '没有匹配的会话'),
-          btn('清除筛选', 'outline', clearFilters),
+          el('h2', '', tr('directory.emptyFiltered')),
+          btn(tr('directory.clearFilters'), 'outline', clearFilters),
         );
-      else if (k === 'no-history') empty.replaceChildren(el('p', 'hint', '已派任务或有协作资料的会话会出现在这里。'));
-      else empty.replaceChildren(welcome());
+      else if (k === 'no-history') empty.replaceChildren(el('p', 'hint', tr('directory.emptyNoHistory')));
+      else empty.replaceChildren(k === 'load' ? skeleton('welcome.loadingTitle') : welcome());
     }
   }
   // 未上报窗口不绘制。两处额度共用同一计算，进度节点原位缩放，不会在轮询时从零播放。
@@ -698,8 +717,8 @@
   function renderLimits() {
     const l = state.limits || {},
       windows = [
-        ['fiveHour', '5h'],
-        ['weekly', '周'],
+        ['fiveHour', 'quota.fiveHourShort'],
+        ['weekly', 'quota.weeklyShort'],
       ].filter(([key]) => l[key]);
     for (const [area, detail] of [
       [$('limits'), false],
@@ -713,7 +732,7 @@
           const n = el('span', 'meter'),
             bar = el('span', 'meter-track'), label = el('span', 'meter-name');
           bar.append(el('i'));
-          if (!detail) label.append(el('span'), el('span', 'meter-remain', ' 剩'));
+          if (!detail) label.append(el('span'), el('span', 'meter-remain', tr('quota.remainTag')));
           n.append(
             label,
             el('strong'),
@@ -729,27 +748,24 @@
             level = v == null ? 'unknown' : v > 30 ? 'good' : v > 15 ? 'low' : 'critical';
           n.dataset.level = level;
           const [label, num, bar, health, reset] = n.children;
-          if (detail) put(label, key === 'weekly' ? '7 天周额度' : '5 小时额度');
-          else put(label.firstChild, name);
-          put(num, (detail ? '剩余 ' : '') + (v == null ? '—' : v + '%'));
+          if (detail) put(label, key === 'weekly' ? tr('quota.weeklyFull') : tr('quota.fiveHourFull'));
+          else {
+            put(label.firstChild, tr(name));
+            put(label.lastChild, tr('quota.remainTag'));
+          }
+          put(num, (detail ? tr('quota.remainPrefix') : '') + (v == null ? tr('common.unknown') : i18n.formatPercent(v / 100)));
           bar.hidden = v == null;
           bar.firstChild.style.transform = 'scaleX(' + Math.max(0, Math.min(1, v / 100)) + ')';
           put(
             health,
-            detail ? { good: '充足', low: '偏低', critical: '紧张', unknown: '未提供' }[level] : '',
+            detail ? { good: tr('quota.level.good'), low: tr('quota.level.low'), critical: tr('quota.level.critical'), unknown: tr('quota.level.unknown') }[level] : '',
           );
           const d = date(w.resetsAt),
             m = d ? Math.max(0, Math.ceil((d - Date.now()) / 60000)) : 0;
           put(
             reset,
             detail && d
-              ? (m >= 1440
-                  ? Math.floor(m / 1440) + '天 ' + Math.floor((m % 1440) / 60) + '小时'
-                  : m >= 60
-                    ? Math.floor(m / 60) + '小时 ' + (m % 60) + '分钟'
-                    : m + '分钟') +
-                  '后重置 · ' +
-                  d.toLocaleString('zh-CN')
+              ? tr('quota.resetAfter', { remaining: i18n.formatResetRemaining(m), at: dateTime(d) })
               : '',
           );
         },
@@ -757,10 +773,10 @@
       area.dataset.empty = windows.length
         ? ''
         : l.status === 'error'
-          ? '额度暂不可用'
+          ? tr('quota.unavailable')
           : l.status === 'ready'
-            ? '暂无额度信息'
-            : '额度获取中';
+            ? tr('quota.empty')
+            : tr('quota.loading');
     }
     // 套餐名、说明和权益分别更新，快照文本不会被解析为 HTML。
     const weeklyOnly = !l.fiveHour && !!l.weekly;
@@ -775,21 +791,29 @@
       $('plan-note'),
       weeklyOnly
         ? plan
-          ? '仅返回 7 天周窗口，无 5 小时独立限额。'
-          : '本次服务端仅返回周额度，未返回 5 小时窗口。'
+          ? tr('quota.weeklyOnlyFree')
+          : tr('quota.weeklyOnlyGeneral')
         : '',
     );
     $('quota-note').hidden = !weeklyOnly;
     put(
       $('credits'),
-      l.resetCreditsCount > 0 ? '含 ' + l.resetCreditsCount + ' 次免费额度重置权益' : '',
+      l.resetCreditsCount > 0 ? tr('quota.resetCredits', { count: num(l.resetCreditsCount) }) : '',
     );
     $('quota-foot').hidden = !weeklyOnly && !(l.resetCreditsCount > 0);
     put(
       $('quota-at'),
-      (l.status === 'error' ? '刷新失败 · ' : '') +
-        (l.updatedAt ? '更新于 ' + at(l.updatedAt) : ''),
+      (l.status === 'error' ? tr('quota.refreshFailed') : '') +
+        (l.updatedAt ? tr('quota.updatedAt', { time: at(l.updatedAt) }) : ''),
     );
+  }
+  // 骨架只占首帧或明细等待区，真实内容到达后立即替换。
+  function skeleton(label, lines = 3) {
+    const node = el('div', 'skeleton');
+    node.setAttribute('role', 'status');
+    node.setAttribute('aria-label', tr(label));
+    for (let i = 0; i < lines; i++) node.append(el('i'));
+    return node;
   }
   function diagram() {
     return $('first-use-art').content.firstElementChild.cloneNode(true);
@@ -801,28 +825,28 @@
       el(
         'h1',
         '',
-        received ? '从反重力派出第一个任务' : connected ? '正在读取会话' : '正在连接调度台',
+        received ? tr('welcome.readyTitle') : connected ? tr('welcome.loadingTitle') : tr('welcome.connectingTitle'),
       ),
       el(
         'p',
         '',
         received
-          ? '在反重力的对话里说明要交给 Codex 的工作。派发后，这里会显示任务进度、工具调用和回复。'
+          ? tr('welcome.readyBody')
           : connected
-            ? '面板会显示当前会话及已保存的历史。'
-            : '如果长时间未连接，在反重力的工具列表中检查 agy召唤符 是否已启用。',
+            ? tr('welcome.loadingBody')
+            : tr('welcome.connectingBody'),
       ),
     );
     if (received)
       n.append(
         btn(
-          '复制示例指令',
+          tr('welcome.copySample'),
           'outline',
           async () => {
             const sample =
-              '使用 agy召唤符 把这个任务派给 Codex：只读分析当前项目，并用三句话说明它的用途。';
-            if (await copy(sample)) toast('已复制，可粘贴到反重力对话');
-            else showText('示例指令', sample);
+              tr('welcome.samplePrompt');
+            if (await copy(sample)) toast(tr('welcome.sampleCopied'));
+            else showText(tr('welcome.sampleDialogTitle'), sample);
           },
           'copy',
         ),
@@ -832,18 +856,19 @@
   function section(title, count) {
     const n = el('div', 'section-title');
     n.append(el('h2', '', title));
-    if (count != null) n.append(el('span', 'counter', count));
+    if (count != null) n.append(el('span', 'counter', num(count)));
     return n;
   }
   function locate(p) {
     return async () => {
       const term = p?.locateText || p?.id;
-      toast((await copy(term)) ? '定位词已复制，在反重力按 Ctrl+K 粘贴' : '未能复制定位词');
+      toast((await copy(term)) ? tr('toast.locateCopied') : tr('toast.locateCopyFailed'));
     };
   }
   // 工具摘要只是阅读提示，不解析或执行命令。完整原文始终留给展开区和复制按钮。
   function summarizeToolTitle(rawTitle) {
-    const title = String(rawTitle ?? '').trim();
+    const title = String(rawTitle ?? '').trim(), caption = translateEventTitle({ kind: 'tool', title });
+    if (caption !== title) return caption;
     // 可执行文件可能是带引号的绝对路径，也可能是日志打印的、没有引号的 Windows 路径。
     const exe = title.match(
       /^(?:&\s+)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|((?:[a-z]:[\\/][^\r\n]*?[\\/])?(?:pwsh|powershell|cmd|bash|sh)(?:\.exe)?|[^\s]+))(?=[ \t])/i,
@@ -871,7 +896,7 @@
     const first =
       lines.find((s) => s && !/^(?:#|(?:&\s*)?[{}]$)/.test(s)) || lines.find(Boolean) || '';
     const text =
-      ((marker ? basename + ' · ' : '') + first).replace(/\s+/g, ' ').trim() || '工具调用';
+      ((marker ? basename + ' · ' : '') + first).replace(/\s+/g, ' ').trim() || tr('kind.tool');
     return text.length > 90 ? text.slice(0, 89).trimEnd() + '…' : text;
   }
   const toolOpen = new Map(),
@@ -886,14 +911,14 @@
   }
   function copyButton(label, read) {
     const button = btn(
-      '复制',
+      tr('common.copy'),
       'event-copy',
       async () => {
-        toast((await copy(read())) ? label + '已复制' : '未能复制' + label);
+        toast((await copy(read())) ? tr('common.copied', { label }) : tr('common.copyFailed', { label }));
       },
       'copy',
     );
-    button.setAttribute('aria-label', '复制' + label);
+    button.setAttribute('aria-label', tr('common.copyLabel', { label }));
     return button;
   }
   // 每块都拥有独立的滚动区和复制入口。读取当前 DOM 文本，避免复制到旧快照。
@@ -902,6 +927,7 @@
       bar = el('div', 'block-head'),
       pre = el('pre', 'raw ' + cls);
     const copy = copyButton(name, () => pre.textContent);
+    if (cls === 'output-text') pre.dataset.empty = tr('common.noOutput');
     pre.tabIndex = 0;
     pre.setAttribute('aria-label', name);
     bar.append(el('strong', '', name), copy);
@@ -911,8 +937,8 @@
   function buildTool(body, head, key) {
     const panel = el('div', 'fold'),
       wrap = el('div', 'fold-inner');
-    const command = toolBlock('完整命令', 'command-text'),
-      output = toolBlock('输出结果', 'output-text');
+    const command = toolBlock(tr('stage.fullCommand'), 'command-text'),
+      output = toolBlock(tr('stage.outputResult'), 'output-text');
     wrap.append(command.block, output.block);
     panel.append(wrap);
     body.append(panel);
@@ -963,7 +989,7 @@
   }
   // 只把人类答复事件里符合后端协议的「题目 ID → 字符串数组」转为问答列表。
   function answerHistory(event, raw) {
-    if (!['你的答复', '反重力答复'].includes(event.title) || !raw.trimStart().startsWith('{')) return null;
+    if (!i18n.isAnswerEvent(event) || !raw.trimStart().startsWith('{')) return null;
     let answers;
     try { answers = Object.entries(JSON.parse(raw)); } catch { return null; }
     if (!answers.length || !answers.every(([id, values]) => id.trim() &&
@@ -972,7 +998,7 @@
     for (const [id, values] of answers) {
       const answer = el('dd');
       if (values.length) for (const value of values) answer.append(renderMarkdown(value, markdownOptions));
-      else answer.append(el('span', 'hint', '未填写'));
+      else answer.append(el('span', 'hint', tr('stage.notFilled')));
       list.append(el('dt', '', id), answer);
     }
     return list;
@@ -983,10 +1009,10 @@
       markdown = el('div');
     let lastRaw, lastTitle;
     area.id = 'event-region-' + ++eventRegionId;
-    area.setAttribute('aria-label', '任务说明正文');
+    area.setAttribute('aria-label', tr('stage.promptBodyAria'));
     area.append(text);
     text.append(markdown);
-    head.append(copyButton('任务说明', () => lastRaw));
+    head.append(copyButton(tr('stage.promptLabel'), () => lastRaw));
     const caption = el('span'),
       toggle = btn(
         '',
@@ -1010,7 +1036,7 @@
       body.classList.toggle('reading', open);
       toggle.hidden = !long;
       toggle.setAttribute('aria-expanded', open);
-      put(caption, open ? '收起' : '展开');
+      put(caption, open ? tr('common.collapse') : tr('common.expand'));
       if (open) area.tabIndex = 0;
       else area.removeAttribute('tabindex');
     }
@@ -1019,7 +1045,7 @@
       // 任务说明、继续任务和人工答复保留各自事件标题；复制总是包含整段原文。
       put(
         head.querySelector('strong'),
-        e.title && e.title !== '任务说明' ? '任务说明 · ' + e.title : '任务说明',
+        i18n.isPromptEvent(e) ? tr('stage.promptLabel') : tr('eventTitle.promptWith', { title: translateEventTitle(e) }),
       );
       if (raw === lastRaw && e.title === lastTitle) return;
       const answers = answerHistory(e, raw);
@@ -1036,11 +1062,11 @@
   // 一个 taskId 下事件 ID 唯一。输出追加时沿用原 Text 节点，浏览器选区不会因替换 pre 而消失。
   function makeEvent(e) {
     const tool = e.kind === 'tool',
-      row = el('li', 'event kind-' + (Object.hasOwn(kinds, e.kind) ? e.kind : 'progress'));
+      row = el('li', 'event kind-' + (kinds.has(e.kind) ? e.kind : 'progress'));
     const glyph = el('span', 'glyph'),
       body = el('div', 'event-body'),
       head = el(tool ? 'button' : 'div', 'event-title');
-    glyph.append(ico(Object.hasOwn(kinds, e.kind) ? e.kind : 'progress'));
+    glyph.append(ico(kinds.has(e.kind) ? e.kind : 'progress'));
     head.append(el('strong'), el('small'), el('time'));
     if (tool) head.prepend(ico('go'));
     if (e.kind === 'message') {
@@ -1055,7 +1081,7 @@
     else {
       const markdown = el('div');
       let lastRaw;
-      if (e.kind === 'message') head.append(copyButton('回复内容', () => lastRaw));
+      if (e.kind === 'message') head.append(copyButton(tr('stage.replyLabel'), () => lastRaw));
       body.append(markdown);
       row.paintMarkdown = (raw) => {
         patchMarkdown(markdown, raw, markdownOptions);
@@ -1070,18 +1096,24 @@
     if (!n.paintBody)
       put(
         head.querySelector('strong'),
-        e.kind === 'message' ? 'Codex 回复' : e.title || kinds[e.kind],
+        translateEventTitle(e),
       );
+    const subtype = i18n.progressSubtype(e);
+    if (n.subtype !== subtype) {
+      if (n.subtype) n.classList.remove('subtype-' + n.subtype);
+      if (subtype) n.classList.add('subtype-' + subtype);
+      n.subtype = subtype;
+    }
     n.event = e;
     n.clock = head.querySelector('time');
     if (e.kind === 'tool') {
       const { live } = ui.eventClock(e, $('content').task);
-      put(head.querySelector('small'), live ? '执行中' :
-        ui.isRunningEvent(e) ? '已结束' :
-          statuses[e.status] || { done: '已完成', success: '成功', declined: '已拒绝' }[e.status] || e.status || '');
+      put(head.querySelector('small'), live ? tr('status.executing') :
+        ui.isRunningEvent(e) ? tr('status.ended') :
+          e.status ? statusLabel(e.status) : '');
     }
     paintEventTime(n);
-    const raw = String(e.text ?? '');
+    const raw = e.kind === 'error' && e.text ? fail(e.text) : String(e.text ?? '');
     if (n.paintBody) n.paintBody(e, raw);
     else n.paintMarkdown(raw);
   }
@@ -1130,14 +1162,16 @@
   }
   function paintStepSummary(row, now = Date.now()) {
     const t = $('content').task;
-    const { current, completed, tools, thoughts, elapsed } =
-      ui.stepStats(row.steps, t, now);
+    const { current, completed, tools, thoughts, compactions, elapsed } = ui.stepStats(row.steps, t, now);
     row.toggleAttribute('data-live', !!current);
-    const mix = [tools && tools + ' 次命令', thoughts && thoughts + ' 次思考摘要'].filter(Boolean).join(' · ');
-    const caption = current ?
-      '正在执行：' + (current.kind === 'tool' ? summarizeToolTitle(current.title) : current.title || '思考摘要') :
-      '已执行 ' + row.steps.length + ' 项操作（' + mix + '）';
-    const stat = current ? '（已完成 ' + completed + ' 项 · ' + dur(elapsed) + '）' : ' · ' + dur(elapsed);
+    row.caption.classList.toggle('animate-shimmer-text', !!current);
+    const mix = [['Tools', tools], ['Thoughts', thoughts], ['Compactions', compactions]]
+      .filter(([, count]) => count).map(([kind, count]) => tr('stage.step' + kind, { count: num(count) })).join(' · ');
+    const caption = current ? tr('stage.stepRunning', {
+      caption: current.kind === 'tool' ? summarizeToolTitle(current.title) : translateEventTitle(current),
+    }) : tr('stage.stepDone', { count: num(row.steps.length), mix });
+    const stat = current ? tr('stage.stepStatRunning', { completed: num(completed), elapsed: dur(elapsed) }) :
+      tr('stage.stepStatDone', { elapsed: dur(elapsed) });
     // 窄栏优先保留右侧秒表，长命令仅截断左侧标题。
     put(row.caption, caption);
     put(row.stat, stat);
@@ -1149,7 +1183,7 @@
     row.steps = entry.steps;
     paintStepSummary(row);
     showStepGroup(row);
-    if (row.painted) paintStepChildren(row);
+    // 收起后只更新 steps；重新展开时才用最新快照调和子节点。
   }
 
   // 不因正文太短或脚本滚到末尾就开始跟随；必须收到用户主动滚动的意图。
@@ -1160,7 +1194,7 @@
   }
   function renderMain(p, t, fromSnapshot = false) {
     const c = $('content'),
-      key = t ? 'task:' + t.id : 'idle:' + received + ':' + !!p,
+      key = t ? 'task:' + t.id : 'idle:' + received + ':' + bridgeUnavailable + ':' + !!p,
       changed = key !== view;
     c.task = t;
     if (changed) {
@@ -1168,14 +1202,11 @@
       followLive = false;
       if (!t) {
         c.replaceChildren(
-          el(
-            'p',
-            'aside-msg',
-            p ? '从目录选择一个子任务，或在会话下派发任务。' : '任务详情将在这里显示。',
-          ),
+          !received && !bridgeUnavailable ? skeleton('welcome.loadingTitle') :
+            el('p', 'aside-msg', p ? tr('stage.selectTaskHint') : tr('stage.emptyDetailHint')),
         );
         $('task-actions').replaceChildren();
-        put($('crumb-text'), '工作台');
+        put($('crumb-text'), tr('stage.workbench'));
         syncBottom();
         return;
       }
@@ -1185,13 +1216,15 @@
         run = el('details', 'runtime');
       const elapsed = el('span');
       elapsed.id = 'elapsed';
-      const board = btn('协作资料', 'context-tag context-board-btn', () => {
+      const board = btn(tr('stage.contextBoard'), 'context-tag context-board-btn', () => {
         const parent = state.parents.find((p) => p.id === $('content').task?.parentId);
         if (parent) contextBoard(parent);
       });
       board.id = 'context-board-btn';
-      meta.append(el('span', 'status-tag'), elapsed, board);
-      const disclosure = el('summary', '', '运行信息');
+      const quiet = el('span', 'task-quiet');
+      quiet.id = 'detail-quiet';
+      meta.append(el('span', 'status-tag'), elapsed, quiet, board);
+      const disclosure = el('summary', '', tr('stage.runtimeInfo'));
       disclosure.prepend(ico('go'));
       run.append(disclosure, el('div', 'context'));
       const collaboration = el('div', 'task-context-tags');
@@ -1202,66 +1235,70 @@
       pending.id = 'pending-slot';
       const result = el('div', 'result-preview');
       result.id = 'result';
-      result.append(el('h2', '', '任务摘要'), el('p'));
+      result.append(el('h2', '', tr('stage.taskSummary')), el('p'));
       const list = el('ol', 'timeline');
       list.id = 'timeline';
-      const empty = el('p', 'aside-msg');
+      const empty = el('div', 'aside-msg');
       empty.id = 'event-empty';
+      empty.append(el('p'), skeleton('stage.loadingTimeline', 2));
       head.append(result);
-      inner.append(head, pending, section('执行时间线'), list, empty);
+      inner.append(head, pending, section(tr('stage.timeline')), list, empty);
       c.replaceChildren(inner);
-      const stop = btn('停止', 'danger', () => askCancel(state.tasks.find((x) => x.id === taskId)));
+      const stop = btn(tr('stage.stop'), 'danger', () => askCancel(state.tasks.find((x) => x.id === taskId)));
       stop.id = 'stop-task';
+      const repeat = btn(tr('stage.redispatch'), '', () => redispatch(taskIndex.get(taskId)));
+      repeat.id = 'redispatch-task';
+      repeat.title = tr('stage.redispatchTip');
       $('task-actions').replaceChildren(
-        btn('复制定位词', '', locate(p)),
-        stop,
-        btn('+ 同会话派发', '', () => dispatch(p)),
+        btn(tr('stage.copyLocate'), '', () => locate(selectedParent())()),
+        stop, repeat,
+        btn(tr('stage.dispatchSibling'), '', () => dispatch(selectedParent())),
       );
     }
     if (!t) return;
     const near = bottomGap(c) < 65,
       old = c.scrollTop;
-    put($('crumb-text'), p?.title || '会话详情');
+    put($('crumb-text'), p?.title || tr('stage.sessionDetail'));
     const head = $('task-head'),
       tag = head.querySelector('.status-tag'),
       st = taskState(t);
     put(head.firstChild, taskTitle(t));
-    put(tag, statuses[st] || st);
+    put(tag, statusLabel(st));
     tag.className = 'status-tag state-' + st;
     const stop = $('stop-task');
     stop.hidden = !active(t);
     stop.disabled = st === 'stopping';
-    put(stop, stop.disabled ? '正在停止…' : '停止');
+    $('redispatch-task').hidden = active(t);
+    $('redispatch-task').disabled = !connected;
+    put(stop, stop.disabled ? tr('stage.stopping') : tr('stage.stop'));
     const context = head.querySelector('.context'),
       ctx = [
         t.actualModel || t.model,
-        efforts[t.effort] || t.effort,
-        permissions[t.permission] || t.permission,
+        tr('effort.' + t.effort, null, t.effort || ''),
+        tr('permission.' + t.permission, null, t.permission || ''),
         t.context?.used,
         t.context?.limit,
       ];
     if (context.dataset.key !== JSON.stringify(ctx)) {
       context.dataset.key = JSON.stringify(ctx);
       context.replaceChildren(
-        el('span', '', ctx.slice(0, 3).filter(Boolean).join(' · ') || '尚无运行参数'),
+        el('span', '', ctx.slice(0, 3).filter(Boolean).join(' · ') || tr('stage.noRuntimeParams')),
       );
       if (Number.isFinite(ctx[3])) {
         context.append(
           el(
             'span',
             '',
-            '上下文 ' +
-              mono.format(ctx[3]) +
-              ' / ' +
-              (Number.isFinite(ctx[4]) ? mono.format(ctx[4]) : '—') +
-              ' tokens',
+            tr('stage.contextUsage', {
+              used: num(ctx[3]), limit: Number.isFinite(ctx[4]) ? num(ctx[4]) : tr('common.unknown'),
+            }),
           ),
         );
         if (ctx[4] > 0) {
           const bar = el('progress');
           bar.max = ctx[4];
           bar.value = ctx[3];
-          bar.setAttribute('aria-label', '上下文占用');
+          bar.setAttribute('aria-label', tr('stage.contextUsageAria'));
           context.append(bar);
         }
       }
@@ -1275,13 +1312,14 @@
       log = $('timeline');
     $('event-empty').hidden = events.length > 0;
     put(
-      $('event-empty'),
+      $('event-empty').firstChild,
       !t.events
-        ? '正在读取执行记录…'
+        ? tr('stage.loadingTimeline')
         : t.status === 'queued'
-          ? '任务已进入队列。'
-          : '等待执行记录。',
+          ? tr(ui.waitsForDeps(t, taskIndex) ? 'stage.waitingDepsHint' : 'stage.queuedHint')
+          : tr('stage.waitingTimeline'),
     );
+    $('event-empty').lastChild.hidden = !!t.events;
     const page = ui.pageTimeline(ui.groupTimeline(events), eventMax);
     const pageEntry = { key: 'pager', pager: true };
     reconcile(log, [...page.before, ...(page.hidden ? [pageEntry] : []), ...page.after],
@@ -1290,7 +1328,7 @@
         if (entry.steps) return makeStepGroup(entry);
         if (!entry.pager) return makeEvent(entry.event);
         const row = el('li', 'timeline-pager');
-        const older = btn('加载更早记录', 'load', () => {
+        const older = btn(tr('stage.loadOlder'), 'load', () => {
           const anchor = row.nextElementSibling, y = anchor?.getBoundingClientRect().top;
           eventMax += ui.TIMELINE_PAGE;
           renderMain(p, c.task);
@@ -1308,9 +1346,11 @@
   }
   const dialog = $('dialog');
   const drafts = new Map();
+  let dialogToken = 0;
   function openDialog(title, body) {
     ui.closePopup();
     importFocus = document.activeElement;
+    dialog.dataset.token = ++dialogToken;
     $('dialog-title').textContent = title;
     $('dialog-body').replaceChildren(body);
     if (!dialog.open) dialog.showModal();
@@ -1327,7 +1367,7 @@
     n.append(wrapper);
     if (id) {
       const row = el('details', 'disclosure');
-      row.append(el('summary', '', '会话 ID'), el('code', 'workdir', id));
+      row.append(el('summary', '', tr('settings.sessionId')), el('code', 'workdir', id));
       n.append(row);
     }
     openDialog(title, n);
@@ -1346,30 +1386,25 @@
   }
   // 新任务和偏好设置复用同一组字段；空模型/空强度交给 Codex 默认配置决定。
   function config(form, initial, defaults, onEdit) {
-    const permissionHints = {
-      'read-only': '只读取项目，适合分析和审阅。',
-      'workspace-write': '可修改工作区；超出范围的操作可能需要你确认。',
-      'danger-full-access': '可在本机读取、修改文件并执行命令。只对你信任的任务使用。',
-    };
-    const model = createSelect(defaults ? '默认模型' : '模型', [], initial.model, () => {
+    const permissionHint = (value) => tr('permission.help.' + value, null, '');
+    const model = createSelect(defaults ? tr('settings.defaultModel') : tr('settings.model'), [], initial.model, () => {
         const previous = effort.value;
         updateEff(previous, false);
         onEdit?.('model', ...(effort.value !== previous ? ['effort'] : []));
       }),
-      effort = createSelect('推理强度', [], initial.effort, () => onEdit?.('effort')),
+      effort = createSelect(tr('settings.effort'), [], initial.effort, () => onEdit?.('effort')),
       help = el('p', 'permission-note'),
-      permission = createSelect('访问权限', Object.entries(permissions).map(([value, label]) =>
-        ({ value, label, hint: permissionHints[value] })), initial.permission,
-        (value) => { put(help, permissionHints[value]); onEdit?.('permission'); }),
+      permission = createSelect(tr('settings.permission'), permissions.map((value) => ({ value, label: tr('permission.' + value), hint: permissionHint(value) })), initial.permission,
+        (value) => { put(help, permissionHint(value)); onEdit?.('permission'); }),
       row = el('div', 'fields-row');
     let modelSignature, effortSignature;
     function updateEff(wanted, preserveUnknown) {
-      const opts = state.models?.find((m) => m.id === model.value)?.efforts || Object.keys(efforts);
-      const choices = [{ value: '', label: '模型默认' }, ...opts.map((e) => ({
-        value: val(e), label: efforts[val(e)] || label(e), hint: val(e),
+      const opts = state.models?.find((m) => m.id === model.value)?.efforts || efforts;
+      const choices = [{ value: '', label: tr('settings.effortDefault') }, ...opts.map((e) => ({
+        value: val(e), label: tr('effort.' + val(e), null, label(e)), hint: val(e),
       }))];
       if (wanted && !choices.some((e) => e.value === wanted)) {
-        if (preserveUnknown) choices.push({ value: wanted, label: wanted + '（已设置）' });
+        if (preserveUnknown) choices.push({ value: wanted, label: tr('settings.customSet', { value: wanted }) });
         else wanted = '';
       }
       const signature = JSON.stringify(choices);
@@ -1380,11 +1415,11 @@
     }
     const read = () => ({ model: model.value, effort: effort.value, permission: permission.value });
     function paint(values) {
-      const choices = [{ value: '', label: 'Codex 默认模型' }, ...state.models.map((m) => ({
+      const choices = [{ value: '', label: tr('settings.modelDefault') }, ...state.models.map((m) => ({
         value: m.id, label: m.name || m.id, hint: m.id !== m.name ? m.id : '',
       }))];
       if (values.model && !choices.some((o) => o.value === values.model))
-        choices.push({ value: values.model, label: values.model + '（已设置）' });
+        choices.push({ value: values.model, label: tr('settings.customSet', { value: values.model }) });
       const signature = JSON.stringify(choices);
       if (signature !== modelSignature) {
         modelSignature = signature;
@@ -1392,18 +1427,18 @@
       } else model.setValue(values.model);
       updateEff(values.effort, true);
       permission.setValue(values.permission);
-      put(help, permissionHints[permission.value]);
+      put(help, permissionHint(permission.value));
     }
     paint(initial);
-    row.append(field(defaults ? '默认模型' : '模型', model.el), field('推理强度', effort.el));
-    form.append(row, field('访问权限', permission.el), help);
+    row.append(field(defaults ? tr('settings.defaultModel') : tr('settings.model'), model.el), field(tr('settings.effort'), effort.el));
+    form.append(row, field(tr('settings.permission'), permission.el), help);
     return { paint, read };
   }
   function submitForm(form, caption, perform, { modal = null, cancel } = {}) {
     const actions = el('div', 'form-actions'),
       ok = el('button', 'primary', caption);
     ok.type = 'submit';
-    if (modal || cancel) actions.append(btn('返回', 'bare', cancel || (() => modal.close())));
+    if (modal || cancel) actions.append(btn(tr('common.back'), 'bare', cancel || (() => modal.close())));
     actions.append(ok);
     const err = el('p', 'error');
     err.setAttribute('role', 'alert');
@@ -1414,11 +1449,13 @@
       if (busy) return;
       busy = true;
       ok.disabled = true;
-      ok.textContent = '提交中…';
+      ok.textContent = tr('common.submitting');
       err.textContent = '';
+      // 异步结果只能关闭它自己的弹窗，即使同一个 dialog 元素已经被复用。
+      const token = modal?.dataset.token;
       try {
         await perform();
-        if (modal?.open) modal.close();
+        if (modal?.open && modal.dataset.token === token) modal.close();
       } catch (e) {
         err.textContent = fail(e);
       } finally {
@@ -1437,19 +1474,20 @@
     submitForm(form, caption, perform, { modal: confirmation });
     put($('confirm-title'), title);
     $('confirm-body').replaceChildren(form);
+    confirmation.dataset.token = ++dialogToken;
     confirmation.showModal();
   }
   const settingsView = $('settings-view'), settingsContent = $('settings-content'),
     settingsNav = settingsView.querySelector('[role="tablist"]');
   const settingsTabs = [
-    ['codex', 'Codex', codexPanel], ['connection', '连接与诊断', connectionPanel],
-    ['interface', '界面与目录', interfacePanel], ['collaboration', '协作与关于', collaborationPanel],
+    ['codex', codexPanel], ['connection', connectionPanel],
+    ['interface', interfacePanel], ['collaboration', collaborationPanel],
   ];
   let settingsFocus;
   const tabPanels = new Map();
   // 四个 tabpanel 先占好位置，aria-controls 永远有目标；只有内容按需初始化。
-  for (const [i, [id, title, build]] of settingsTabs.entries()) {
-    const tab = btn(title, '', () => selectSettingsTab(id)), panel = el('div', 'settings-panel');
+  for (const [i, [id, build]] of settingsTabs.entries()) {
+    const tab = btn(tr('settings.tab.' + id), '', () => selectSettingsTab(id)), panel = el('div', 'settings-panel');
     tab.id = 'tab-' + id;
     panel.id = 'settings-' + id;
     tab.setAttribute('role', 'tab');
@@ -1468,6 +1506,24 @@
       selectSettingsTab(next);
       $('tab-' + next).focus({ preventScroll: true });
     };
+  }
+  let localeReady = false, restoreLocaleFocus = false;
+  // 只在有效语言改变时重建有专用文案的视图；任务选择、输入草稿和显式折叠状态保持不变。
+  function syncLocale() {
+    if (localeReady && (dialog.open || confirmation.open)) return false;
+    const changed = i18n.setLocale(prefs.locale);
+    if (localeReady && !changed) return false;
+    localeReady = true;
+    restoreLocaleFocus = document.activeElement?.id === 'display-language';
+    ui.closePopup(false);
+    i18n.applyDom();
+    view = composerKey = '';
+    for (const [id, entry] of tabPanels) {
+      put($('tab-' + id), tr('settings.tab.' + id));
+      entry.panel.replaceChildren();
+      entry.paint = null;
+    }
+    return true;
   }
   function selectSettingsTab(id) {
     ui.closePopup(false);
@@ -1516,15 +1572,17 @@
     Object.assign(n, { type: 'number', min, max, step: 1, value, required: true });
     return n;
   }
+  // 设置语言时可重建表单；尚未保存的 Codex 字段不随 DOM 一起丢失。
+  const settingsDraft = new Map();
   function codexPanel(root) {
-    const form = el('form'), editable = el('fieldset', 'settings-fields'), dirty = new Set(),
-      defaults = settingGroup('派发默认值', '新任务默认采用这些设置，派发时可单独调整。'),
+    const form = el('form'), editable = el('fieldset', 'settings-fields'),
+      defaults = settingGroup(tr('settings.defaultsGroup'), tr('settings.defaultsHint')),
       current = () => ({ model: '', effort: '', permission: 'danger-full-access',
         maxConcurrent: 3, defaultWaitCapSec: 600, ...state.settings }),
-      s = current(), fields = config(defaults, s, true, track),
+      s = { ...current(), ...Object.fromEntries(settingsDraft) }, fields = config(defaults, s, true, track),
       concurrency = numberInput(1, 12, s.maxConcurrent),
       wait = numberInput(60, 1800, s.defaultWaitCapSec),
-      limits = settingGroup('调度与等待', '降低并发上限不会中断已运行的任务。'),
+      limits = settingGroup(tr('settings.limitsGroup'), tr('settings.limitsHint')),
       row = el('div', 'fields-row'), presets = el('div', 'wait-presets'),
       details = el('details', 'disclosure capability-list'), inventory = el('ul', 'inventory');
     const read = () => ({ ...fields.read(), maxConcurrent: concurrency.valueAsNumber, defaultWaitCapSec: wait.valueAsNumber });
@@ -1532,16 +1590,16 @@
     function track(...keys) {
       const values = read(), remote = current();
       for (const key of keys) {
-        if (Object.is(values[key], remote[key])) dirty.delete(key);
-        else dirty.add(key);
+        if (Object.is(values[key], remote[key])) settingsDraft.delete(key);
+        else settingsDraft.set(key, values[key]);
       }
     }
-    row.append(field('同时运行任务数', concurrency), field('默认等待检查上限（秒）', wait));
+    row.append(field(tr('settings.concurrency'), concurrency), field(tr('settings.waitCap'), wait));
     const paintPresets = () => {
       for (const n of presets.children) n.setAttribute('aria-pressed', Number(n.dataset.seconds) === wait.valueAsNumber);
     };
     for (const minutes of [5, 10, 15, 30]) {
-      const button = btn(minutes + ' 分', '', () => {
+      const button = btn(tr('settings.waitPreset', { minutes: num(minutes) }), '', () => {
         wait.value = minutes * 60;
         track('defaultWaitCapSec');
         paintPresets();
@@ -1551,49 +1609,49 @@
     }
     wait.oninput = () => { track('defaultWaitCapSec'); paintPresets(); };
     concurrency.oninput = () => track('maxConcurrent');
-    limits.append(row, presets, el('p', 'hint', '超过此时间会先返回检查结果，Codex 仍可继续执行。'));
+    limits.append(row, presets, el('p', 'hint', tr('settings.waitHint')));
     editable.append(defaults, limits);
     form.append(editable);
-    submitForm(form, '保存设置', async () => {
+    submitForm(form, tr('settings.save'), async () => {
       const values = read(), remote = current();
-      const keys = [...dirty].filter((key) => !Object.is(values[key], remote[key]));
-      if (!keys.length) { dirty.clear(); toast('没有需要保存的更改'); return; }
+      const keys = [...settingsDraft.keys()].filter((key) => !Object.is(values[key], remote[key]));
+      if (!keys.length) { settingsDraft.clear(); toast(tr('settings.noChanges')); return; }
       ui.closePopup(false);
       editable.disabled = true;
       try {
         const saved = await act('settings', Object.fromEntries(keys.map((key) => [key, values[key]])));
         for (const key of keys) state.settings[key] = saved[key];
-        dirty.clear();
+        settingsDraft.clear();
         renderSettings();
-        toast('已保存调度设置');
+        toast(tr('settings.saved'));
       } finally { editable.disabled = false; }
     });
-    details.append(el('summary', '', 'Codex 能力清单'), inventory);
+    details.append(el('summary', '', tr('settings.capabilities')), inventory);
     root.append(form, details);
     let previous;
     return () => {
-      const values = read(), remote = current();
-      const value = (key) => dirty.has(key) ? values[key] : remote[key];
+      const remote = current();
+      const value = (key) => settingsDraft.has(key) ? settingsDraft.get(key) : remote[key];
       fields.paint({ model: value('model'), effort: value('effort'), permission: value('permission') });
-      if (!dirty.has('maxConcurrent') && concurrency.valueAsNumber !== remote.maxConcurrent) concurrency.value = remote.maxConcurrent;
-      if (!dirty.has('defaultWaitCapSec') && wait.valueAsNumber !== remote.defaultWaitCapSec) wait.value = remote.defaultWaitCapSec;
+      if (!settingsDraft.has('maxConcurrent') && concurrency.valueAsNumber !== remote.maxConcurrent) concurrency.value = remote.maxConcurrent;
+      if (!settingsDraft.has('defaultWaitCapSec') && wait.valueAsNumber !== remote.defaultWaitCapSec) wait.value = remote.defaultWaitCapSec;
       paintPresets();
       const caps = state.capabilities || {}, key = JSON.stringify(caps);
       if (key === previous) return;
       previous = key;
-      const items = [['skills', '技能'], ['plugins', '插件'], ['tools', 'MCP 工具']].map(([id, title]) => {
+      const items = [['skills', tr('settings.cap.skills')], ['plugins', tr('settings.cap.plugins')], ['tools', tr('settings.cap.tools')]].map(([id, title]) => {
         const group = el('details'), li = el('li'), values = caps[id] || [];
-        group.append(el('summary', '', title + ' · ' + values.length),
-          el('p', '', values.length ? values.map(label).join('、') : '尚未列出'));
+        group.append(el('summary', '', title + ' · ' + num(values.length)),
+          el('p', '', values.length ? i18n.formatList(values.map(label)) : tr('settings.cap.none')));
         li.append(group);
         return li;
       });
-      for (const [id, msg] of Object.entries(caps.errors || {})) items.push(el('li', 'error', id + '：' + msg));
+      for (const [id, msg] of Object.entries(caps.errors || {})) items.push(el('li', 'error', tr('diag.result', { label: id, error: fail(msg) })));
       inventory.replaceChildren(...items);
     };
   }
   function dateTime(ms) {
-    return date(ms)?.toLocaleString('zh-CN') || '—';
+    return i18n.formatDateTime(ms) || tr('common.unknown');
   }
   function connectionPanel(root) {
     const cards = el('div', 'diagnostic-grid'),
@@ -1611,15 +1669,15 @@
       group.append(dl);
       cards.append(group);
       return (values) => {
-        for (const [key, value] of Object.entries(values)) put(fields[key], value ?? '—');
+        for (const [key, value] of Object.entries(values)) put(fields[key], value ?? tr('common.unknown'));
       };
     };
-    const bridge = card('面板桥接', [['state', '状态'], ['mode', '宿主模式']]);
-    const daemon = card('本机调度器', [['state', '状态'], ['pid', '进程 PID'], ['uptime', '运行时长'], ['version', '版本']]);
-    const codex = card('Codex 服务', [['state', '状态'], ['binary', '二进制路径'], ['kind', '类型'],
-      ['retries', '重连次数'], ['error', '最近错误'], ['sandbox', '沙箱提示']]);
-    const titles = card('反重力标题同步', [['endpoint', '端点发现'], ['state', '同步状态'],
-      ['last', '最近同步'], ['error', '错误信息']]);
+    const bridge = card(tr('diag.bridge'), [['state', tr('diag.state')], ['mode', tr('diag.hostMode')]]);
+    const daemon = card(tr('diag.daemon'), [['state', tr('diag.state')], ['pid', tr('diag.pid')], ['uptime', tr('diag.uptime')], ['version', tr('diag.version')]]);
+    const codex = card(tr('diag.codex'), [['state', tr('diag.state')], ['binary', tr('diag.binary')], ['kind', tr('diag.kind')],
+      ['retries', tr('diag.retries')], ['error', tr('diag.lastError')], ['sandbox', tr('diag.sandbox')]]);
+    const titles = card(tr('diag.titles'), [['endpoint', tr('diag.endpoint')], ['state', tr('diag.syncState')],
+      ['last', tr('diag.lastSync')], ['error', tr('diag.errorInfo')]]);
     function consume(patch) {
       if (patch) { Object.assign(state, patch); render(); }
     }
@@ -1637,53 +1695,53 @@
     const codexFeedback = (connection, success, operation) => {
       const service = connection.codex;
       if (service.status === 'connected') return success;
-      return operation + '：' + (service.lastError || codexStates[service.status]?.[2] || '未取得 Codex 状态');
+      return tr('diag.result', { label: operation, error: service.lastError ? fail(service.lastError) : codexDescription(service.status, 'diag.codexStatusUnknown') });
     };
-    const connect = operation('立即重连 Codex', 'reconnectCodex', (connection) => {
+    const connect = operation(tr('diag.reconnectCodex'), 'reconnectCodex', (connection) => {
       consume({ connection });
-      return codexFeedback(connection, 'Codex 已连接', '重连结果');
+      return codexFeedback(connection, tr('topbar.codexConnectedTip'), tr('diag.reconnectResult'));
     });
-    const health = operation('健康检测', 'healthCheck', (snapshot) => {
+    const health = operation(tr('diag.healthCheck'), 'healthCheck', (snapshot) => {
       consume(snapshot);
-      return codexFeedback(snapshot.connection, '健康检测：Codex 已连接', '健康检测结果');
+      return codexFeedback(snapshot.connection, tr('diag.healthOk'), tr('diag.healthResult'));
     });
-    const quota = operation('刷新额度', 'refreshLimits', (limits) => {
+    const quota = operation(tr('diag.refreshQuota'), 'refreshLimits', (limits) => {
       consume({ limits });
-      return limits.status === 'ready' ? '额度已刷新' : '额度未刷新：' + (limits.error || '未取得最新额度');
+      return limits.status === 'ready' ? tr('diag.quotaRefreshed') : tr('diag.quotaRefreshFailed', { error: limits.error ? fail(limits.error) : tr('diag.quotaNotFetched') });
     });
-    const reconnectBridge = btn('重新连接面板', '', async () => {
+    const reconnectBridge = btn(tr('diag.reconnectBridge'), '', async () => {
       reconnectBridge.disabled = true;
       try {
         await b.reconnect();
-        toast(connected ? '面板已重新连接' : '面板仍未连接，将继续自动重试');
+        toast(connected ? tr('diag.bridgeReconnected') : tr('diag.bridgeStillOffline'));
       } catch (e) { toast(fail(e)); }
       finally { reconnectBridge.disabled = false; }
     });
-    actions.append(connect, health, quota, btn('同步全部标题', '', () => syncTitles()), reconnectBridge);
-    restart.append(el('p', 'hint', '普通重连优先保留正在运行的任务。'),
-      btn('强制重启 Codex', 'danger', () => confirmAction('强制重启 Codex？',
-        '这会中断正在运行或等待回复的轮次，不会自动重放。已排队的任务将在握手完成后继续调度。',
-        '确认强制重启', async () => {
+    actions.append(connect, health, quota, btn(tr('diag.syncAllTitles'), '', () => syncTitles()), reconnectBridge);
+    restart.append(el('p', 'hint', tr('diag.normalReconnectHint')),
+      btn(tr('diag.forceRestart'), 'danger', () => confirmAction(tr('diag.forceRestartTitle'),
+        tr('diag.forceRestartDesc'),
+        tr('diag.forceRestartConfirm'), async () => {
           const connection = await act('reconnectCodex', { force: true });
           consume({ connection });
-          toast(codexFeedback(connection, '已重启 Codex', '重启结果'));
+          toast(codexFeedback(connection, tr('diag.restarted'), tr('diag.restartResult')));
         })));
     root.append(cards, actions, restart);
     return () => {
       const c = state.connection || {}, d = c.daemon, service = c.codex, title = c.antigravity;
       const mode = String(b?.mode || '').toLowerCase();
-      bridge({ state: connected ? '已连接' : '重连中', mode: mode.includes('sidecar') ? 'Sidecar' : '未上报' });
-      daemon({ state: d?.ok ? (connected ? '正常' : '上次正常') : '未取得状态', pid: d?.pid,
-        uptime: d?.startedAt ? dur(Math.max(0, Date.now() - d.startedAt)) : '—', version: d?.version });
-      codex({ state: service ? codexStates[service.status]?.[2] : '未取得状态',
-        binary: service?.binaryPath, kind: { store: 'Windows 商店版', standalone: '独立发行版', custom: '自定义路径' }[service?.binaryKind],
-        retries: service?.reconnectCount, error: service?.lastError ?
-          [service.lastError, service.lastErrorAt && dateTime(service.lastErrorAt)].filter(Boolean).join(' · ') : '无',
-        sandbox: service?.sandboxWarning || state.capabilities?.sandboxNotice ||
-          (service?.binaryKind === 'store' ? 'Windows 商店版受应用沙箱限制；若本机访问受阻，可改用独立发行版。' : '—') });
-      titles({ endpoint: title?.endpointReady ? '已发现' : title ? '未发现' : '未检查',
-        state: title?.titleSyncOk == null ? '尚未尝试' : title.titleSyncOk ? '可用' : '失败',
-        last: dateTime(title?.lastSyncedAt), error: title?.lastError || '无' });
+      bridge({ state: connected ? tr('topbar.connected') : tr('topbar.reconnecting'), mode: mode.includes('sidecar') ? 'Sidecar' : tr('diag.notReported') });
+      daemon({ state: d?.ok ? (connected ? tr('diag.normal') : tr('diag.lastNormal')) : tr('diag.unavailable'), pid: d?.pid == null ? null : num(d.pid),
+        uptime: d?.startedAt ? dur(Math.max(0, Date.now() - d.startedAt)) : tr('common.unknown'), version: d?.version });
+      codex({ state: codexDescription(service?.status, 'diag.unavailable'),
+        binary: service?.binaryPath, kind: { store: tr('diag.kind.store'), standalone: tr('diag.kind.standalone'), custom: tr('diag.kind.custom') }[service?.binaryKind],
+        retries: service?.reconnectCount == null ? null : num(service.reconnectCount), error: service?.lastError ?
+          [fail(service.lastError), service.lastErrorAt && dateTime(service.lastErrorAt)].filter(Boolean).join(' · ') : tr('common.none'),
+        sandbox: (service?.sandboxWarning || state.capabilities?.sandboxNotice) ? fail(service?.sandboxWarning || state.capabilities?.sandboxNotice) :
+          (service?.binaryKind === 'store' ? tr('diag.sandboxStoreHint') : tr('common.unknown')) });
+      titles({ endpoint: title?.endpointReady ? tr('diag.endpointFound') : title ? tr('diag.endpointMissing') : tr('diag.endpointUnchecked'),
+        state: title?.titleSyncOk == null ? tr('diag.syncNotTried') : title.titleSyncOk ? tr('diag.syncOk') : tr('diag.syncFailed'),
+        last: dateTime(title?.lastSyncedAt), error: title?.lastError ? fail(title.lastError) : tr('common.none') });
       reconnectBridge.hidden = connected || typeof b?.reconnect !== 'function';
     };
   }
@@ -1694,12 +1752,18 @@
     return row;
   }
   function interfacePanel(root) {
-    const directory = settingGroup('目录与时间线'),
-      appearance = settingGroup('阅读外观', '更改会立即应用到整个面板。');
+    const directory = settingGroup(tr('iface.directoryGroup')),
+      appearance = settingGroup(tr('iface.appearanceGroup'), tr('iface.appearanceHint'));
+    const localeTitle = tr('iface.language'), automatic = i18n.detectSystemLocale();
+    const locale = createSelect(localeTitle, {
+      auto: tr('iface.language.auto', { resolved: tr('iface.language.' + automatic) }),
+      ...localOptions('iface.language.', i18n.SUPPORTED_LOCALES),
+    }, prefs.locale, (locale) => changePrefs({ locale }), 'display-language');
+    appearance.append(field(localeTitle, locale.el));
     const rows = [
-      [directory, 'projectPageSize', '每项目默认显示会话数', { 5: '5 个', 10: '10 个', 20: '20 个', 0: '全部' }, Number],
-      [appearance, 'density', '界面密度', { comfortable: '标准', compact: '紧凑' }, String],
-      [appearance, 'fontScale', '字号缩放', { sm: '小', md: '标准', lg: '大' }, String],
+      [directory, 'projectPageSize', tr('iface.pageSize'), localOptions('iface.pageSize.', [5, 10, 20, 0]), Number],
+      [appearance, 'density', tr('iface.density'), localOptions('iface.density.', ['comfortable', 'compact']), String],
+      [appearance, 'fontScale', tr('iface.fontScale'), localOptions('iface.fontScale.', ['sm', 'md', 'lg']), String],
     ].map(([group, key, title, options, convert]) => {
       const control = createSelect(title, options, prefs[key], (v) => {
         if (key === 'projectPageSize') projectMore.clear();
@@ -1708,9 +1772,10 @@
       group.append(field(title, control.el));
       return [key, control];
     });
-    const foldSteps = ui.createToggleSwitch('默认折叠过程步骤', prefs.collapseSteps,
+    rows.push(['locale', locale]);
+    const foldSteps = ui.createToggleSwitch(tr('iface.collapseSteps'), prefs.collapseSteps,
       (collapseSteps) => changePrefs({ collapseSteps }));
-    directory.append(switchRow('默认折叠过程步骤', '把连续命令和思考摘要合并成一行。', foldSteps.el));
+    directory.append(switchRow(tr('iface.collapseSteps'), tr('iface.collapseStepsHint'), foldSteps.el));
     root.append(directory, appearance);
     return () => {
       rows.forEach(([key, control]) => control.setValue(prefs[key]));
@@ -1718,10 +1783,9 @@
     };
   }
   // 更新状态独立于调度快照：后台只读缓存，手动请求期间不让迟到的缓存覆盖用户操作。
-  const panelMeta = window.__SUMMON_PANEL_META__;
   const updateButton = $('update-notice'), noticeIcon = ico('update');
   updateButton.prepend(noticeIcon);
-  let updateView = { status: 'not_checked' }, updateFeedback = '', updateOperation = '',
+  let updateView = { status: 'not_checked' }, updateFeedback = null, updateOperation = '',
     statusReading = false, statusReadAt = -Infinity, updateEpoch = 0, startupStatusRead;
   function paintUpdate() {
     const notice = ui.updateNotice(updateView.status);
@@ -1754,17 +1818,17 @@
     if (updateOperation) return;
     ++updateEpoch;
     updateOperation = name;
-    updateFeedback = '';
+    updateFeedback = null;
     paintUpdate();
     try {
       const result = await act(name, candidate ? { commit: candidate.commit } : {});
       // 任务忙或安装失败时，后端仍保留原候选；让用户可以原地重试。
       if (result.status === 'busy' ||
         (candidate && result.status === 'error' && result.candidate?.commit === candidate.commit)) {
-        updateFeedback = result.message || ui.updateLabels[result.status];
+        updateFeedback = { status: result.status, message: result.message };
       } else updateView = result;
     } catch (e) {
-      updateFeedback = (candidate ? '未能安装更新：' : '未能检查更新：') + fail(e);
+      updateFeedback = { key: candidate ? 'about.installFailed' : 'about.checkFailed', error: e };
     } finally {
       updateOperation = '';
       paintUpdate();
@@ -1783,18 +1847,18 @@
   function aboutPanel() {
     const about = el('section', 'about-intro'), brand = el('div', 'about-brand'),
       identity = el('div', 'release-identity'), links = el('div', 'about-links');
-    about.setAttribute('aria-label', '关于 agy召唤符');
+    about.setAttribute('aria-label', tr('about.aria'));
     const commit = panelMeta?.commit;
     if (panelMeta?.version) identity.append(el('span', 'release-version', 'v' + panelMeta.version));
     if (commit) identity.append(el('code', 'release-commit', commit.slice(0, 8)));
-    brand.append(el('h2', '', 'agy召唤符'), identity);
-    links.append(aboutLink('朝禊ASOGI', 'https://space.bilibili.com/315312'),
-      aboutLink('GitHub 仓库', 'https://github.com/AsaMisogi/antigravity-summon-hud'));
-    about.append(brand, el('p', 'about-tagline', '以此符召唤来自codex的灵体们，为你而战'), links);
+    brand.append(el('h2', '', tr('app.brand')), identity);
+    links.append(aboutLink(tr('about.author'), 'https://space.bilibili.com/315312'),
+      aboutLink(tr('about.github'), 'https://github.com/AsaMisogi/antigravity-summon-hud'));
+    about.append(brand, el('p', 'about-tagline', tr('app.tagline')), links);
     return about;
   }
   function updatePanel() {
-    const card = settingGroup('版本与更新'), header = el('div', 'update-header'),
+    const card = settingGroup(tr('about.updateGroup')), header = el('div', 'update-header'),
       copy = el('div', 'update-copy'), message = el('p', 'update-state'),
       checked = el('p', 'hint'), stamp = el('time'), feedback = el('p', 'update-feedback'),
       details = el('div', 'update-candidate'), version = el('strong'), commit = el('code', 'release-commit'),
@@ -1805,66 +1869,68 @@
     card.setAttribute('aria-labelledby', card.firstChild.id);
     message.setAttribute('role', 'status');
     feedback.setAttribute('role', 'status');
-    const check = btn('检查更新', '', () => runUpdate('checkUpdate'));
-    const install = btn('立即增量更新', 'primary', () => runUpdate('applyUpdate', updateView.candidate));
+    const check = btn(tr('about.checkUpdate'), '', () => runUpdate('checkUpdate'));
+    const install = btn(tr('about.installUpdate'), 'primary', () => runUpdate('applyUpdate', updateView.candidate));
     revision.append(version, commit);
     details.append(revision, title, install);
-    checked.append('上次检查：', stamp);
+    checked.append(tr('about.lastChecked'), stamp);
     copy.append(card.firstChild, message, checked);
     header.append(copy, check);
     card.append(header, details, feedback);
     return { card, paint() {
       const { status, candidate, checkedAt, message: explanation } = updateView;
       const checking = updateOperation === 'checkUpdate', installing = updateOperation === 'applyUpdate';
-      const label = checking ? '正在检查 Git 仓库…' : installing ? ui.updateLabels.updating :
-        ['error', 'busy'].includes(status) && explanation ? explanation : ui.updateLabels[status];
+      const label = checking ? tr('about.checkingRepo') : installing ? ui.updateLabels.updating :
+        ['error', 'busy'].includes(status) && explanation ? fail(explanation) : (ui.updateLabels[status] || tr('update.error'));
       put(message, label);
       if (checkedAt) stamp.dateTime = checkedAt;
       else stamp.removeAttribute('datetime');
-      put(stamp, checkedAt ? dateTime(checkedAt) : '尚无记录');
+      put(stamp, checkedAt ? dateTime(checkedAt) : tr('about.neverChecked'));
       const disabled = !connected || Boolean(updateOperation) || status === 'updating';
       check.disabled = install.disabled = disabled;
-      put(check, checking ? '检查中…' : '检查更新');
-      put(install, installing ? '更新中…' : '立即增量更新');
+      put(check, checking ? tr('about.checking') : tr('about.checkUpdate'));
+      put(install, installing ? tr('about.installing') : tr('about.installUpdate'));
       details.hidden = status !== 'update_available' || !candidate;
       if (!details.hidden) {
         put(version, 'v' + candidate.version);
         put(commit, candidate.shortCommit || candidate.commit.slice(0, 8));
         put(title, candidate.title);
       }
-      put(feedback, updateFeedback);
+      const note = !updateFeedback ? '' : updateFeedback.key ? tr(updateFeedback.key, { error: fail(updateFeedback.error) }) :
+        updateFeedback.message ? fail(updateFeedback.message) : ui.updateLabels[updateFeedback.status];
+      put(feedback, note);
       feedback.hidden = !updateFeedback;
     } };
   }
   function rewardPanel() {
-    const group = settingGroup('微信赞赏'), copy = el('div'),
+    const group = settingGroup(tr('about.rewardTitle')), copy = el('div'),
       frame = el('div', 'reward-frame'), img = el('img');
     group.classList.add('reward-card');
-    copy.append(group.firstChild, el('p', 'subtext', '如果 agy召唤符 帮到了你，欢迎微信扫码赞赏支持作者。'));
+    copy.append(group.firstChild, el('p', 'subtext', tr('about.rewardDesc')));
     Object.assign(img, {
       src: panelMeta?.rewardSrc || '/assets/wechat-reward.jpg',
-      alt: '朝禊ASOGI 微信赞赏码', width: 1024, height: 920,
+      alt: tr('about.rewardAlt'), width: 1024, height: 920,
     });
     frame.append(img);
     group.append(copy, frame);
     return group;
   }
   function collaborationPanel(root) {
-    const shared = settingGroup('同会话协作'), keys = settingGroup('快捷操作'), release = updatePanel();
-    const toggle = ui.createToggleSwitch('自动启用 Codex 协作工具', state.settings.sharedContextEnabled ?? true,
+    const shared = settingGroup(tr('about.collabGroup')), keys = settingGroup(tr('about.shortcutsGroup')), release = updatePanel();
+    const toggle = ui.createToggleSwitch(tr('about.sharedContext'), state.settings.sharedContextEnabled ?? true,
       async (value) => {
         toggle.el.disabled = true;
         try {
           const saved = await act('settings', { sharedContextEnabled: value });
           state.settings.sharedContextEnabled = saved.sharedContextEnabled;
-          toast(value ? '已开启同会话协作' : '已关闭自动启用协作工具');
+          toast(value ? tr('about.sharedContextOn') : tr('about.sharedContextOff'));
         } catch (e) { toast(fail(e)); }
         finally { toggle.el.disabled = false; toggle.setChecked(state.settings.sharedContextEnabled ?? true); }
       });
-    shared.append(switchRow('自动启用 Codex 协作工具',
-      '开启后，首个任务也能在同会话发布资料。关闭后，你仍可管理资料，派单时也可显式引用。', toggle.el));
-    for (const [key, text] of [['右键 / Shift+F10', '打开会话或任务的操作菜单。'],
-      ['Ctrl+Enter', '发送回复或续聊指令。'], ['Ctrl+K', '在反重力粘贴已复制的会话定位词。']]) {
+    shared.append(switchRow(tr('about.sharedContext'),
+      tr('about.sharedContextHint'), toggle.el));
+    for (const [key, text] of [[tr('about.shortcut.menuKey'), tr('about.shortcut.menuDesc')],
+      [tr('about.shortcut.sendKey'), tr('about.shortcut.sendDesc')], [tr('about.shortcut.locateKey'), tr('about.shortcut.locateDesc')]]) {
       const row = el('div', 'shortcut');
       row.append(el('kbd', '', key), el('span', '', text));
       keys.append(row);
@@ -1875,29 +1941,38 @@
       release.paint();
     };
   }
-  function dispatch(parent, current = parent?.id === state.currentParent?.id) {
+  function redispatch(task) {
+    if (!task || active(task)) return;
+    const parent = state.currentParent?.id === task.parentId ? state.currentParent :
+      state.parents.find((p) => p.id === task.parentId);
+    if (parent) dispatch(parent, parent.id === state.currentParent?.id, task);
+  }
+  function dispatch(parent, current = parent?.id === state.currentParent?.id, original) {
     if (!parent) return;
     const form = el('form'),
       prompt = el('textarea'),
       title = el('input'), details = el('details', 'disclosure'),
       collaboration = el('details', 'disclosure dispatch-context'), contexts = el('div');
+    // 重派是一张可编辑的新单；不复制依赖、发布键或旧任务的回复。
+    const draftKey = original ? 'redispatch:' + original.id : 'new:' + parent.id;
     title.maxLength = 160;
-    title.placeholder = '留空时由任务说明生成';
+    title.value = original?.title || '';
+    title.placeholder = tr('dispatch.titlePlaceholder');
     prompt.required = true;
     prompt.maxLength = 150000;
-    prompt.placeholder = '说明需要 Codex 完成的工作，以及你期望的结果…';
-    prompt.value = drafts.get('new:' + parent.id) || '';
-    prompt.addEventListener('input', () => drafts.set('new:' + parent.id, prompt.value));
+    prompt.placeholder = tr('dispatch.promptPlaceholder');
+    prompt.value = drafts.get(draftKey) ?? original?.prompt ?? '';
+    prompt.addEventListener('input', () => drafts.set(draftKey, prompt.value));
     form.append(
-      el('p', 'form-context', (current ? '当前对话：' : '父会话：') + (parent.title || parent.id)),
-      field('任务标题（选填）', title),
-      field('任务说明', prompt),
+      el('p', 'form-context', tr(current ? 'dispatch.currentParent' : 'dispatch.parent', { title: parent.title || parent.id })),
+      field(tr('dispatch.titleLabel'), title),
+      field(tr('dispatch.promptLabel'), prompt),
     );
     let workspace;
     if (!parent.cwd && parent.workspacePaths?.length > 1) {
       workspace = el('select');
       workspace.required = true;
-      const placeholder = el('option','','请选择目录');
+      const placeholder = el('option','',tr('dispatch.workspacePlaceholder'));
       placeholder.value = '';
       workspace.append(placeholder);
       for (const root of parent.workspacePaths) {
@@ -1907,55 +1982,60 @@
         workspace.append(option);
       }
       const selectedPath = el('p','hint workspace-path');
-      selectedPath.hidden = true;
-      workspace.addEventListener('change',()=>{
+      workspace.value = parent.workspacePaths.includes(original?.cwd) ? original.cwd : '';
+      const paintPath = () => {
         put(selectedPath,workspace.value);
         selectedPath.hidden = !workspace.value;
-      });
-      form.append(field('本次任务的工作目录',workspace),selectedPath);
+      };
+      workspace.addEventListener('change', paintPath);
+      paintPath();
+      form.append(field(tr('dispatch.workspaceLabel'),workspace),selectedPath);
     }
-    details.append(el('summary', '', '本次任务设置'));
-    const controls = config(details, state.settings || {}, false);
+    details.append(el('summary', '', tr('dispatch.taskSettings')));
+    const controls = config(details, original ? {
+      model: original.model ?? '', effort: original.effort ?? '', permission: original.permission ?? state.settings.permission,
+    } : state.settings, false);
+    details.open = !!original;
     const siblings = state.tasks.filter((task) => task.parentId === parent.id);
-    const completed = siblings.filter((task) => task.status === 'completed');
-    const eligible = siblings.filter((task) => active(task) || task.status === 'completed');
+    const completed = siblings.filter((task) => task.status === 'completed' || task.completedOnce);
+    const eligible = siblings.filter((task) => active(task) || task.status === 'completed' || task.completedOnce);
     const byTitle = (item) => item.title || item.id;
-    const from = choiceList('引用已完成任务的结论', completed, byTitle, '没有已完成的任务'),
-      dependencies = choiceList('等待前置任务完成', eligible, byTitle, '没有可选的前置任务'),
+    const from = choiceList(tr('dispatch.fromTasks'), completed, byTitle, tr('dispatch.noCompletedTasks')),
+      dependencies = choiceList(tr('dispatch.dependsOn'), eligible, byTitle, tr('dispatch.noEligibleTasks')),
       publishKey = el('input');
     publishKey.maxLength = 160;
-    publishKey.placeholder = '例如 api-spec';
-    collaboration.append(el('summary', '', '协作与依赖（按需）'), contexts, from.el, dependencies.el,
-      field('完成后发布到资料键', publishKey, '成功后将最终回复发布到同会话资料板。'));
+    publishKey.placeholder = tr('dispatch.publishKeyPlaceholder');
+    collaboration.append(el('summary', '', tr('dispatch.collabSection')), contexts, from.el, dependencies.el,
+      field(tr('dispatch.publishKeyLabel'), publishKey, tr('dispatch.publishKeyHint')));
     const selected = () => [...contexts.querySelectorAll('input:checked')].map((n) => n.value);
     let loading = false, loaded = false;
     async function loadContexts() {
       if (!collaboration.open || loaded || loading) return;
       loading = true;
-      contexts.replaceChildren(el('p', 'hint', '正在读取协作资料…'));
+      contexts.replaceChildren(el('p', 'hint', tr('dispatch.loadingContexts')));
       try {
         const items = await act('listContext', { parentId: parent.id });
-        contexts.replaceChildren(choiceList('引用协作资料', items, byTitle, '本会话还没有资料').el);
+        contexts.replaceChildren(choiceList(tr('dispatch.selectContexts'), items, byTitle, tr('dispatch.noContexts')).el);
         loaded = true;
       } catch (e) {
-        contexts.replaceChildren(el('p', 'error', fail(e)), btn('重试读取资料', '', loadContexts));
+        contexts.replaceChildren(el('p', 'error', fail(e)), btn(tr('dispatch.retryContexts'), '', loadContexts));
       } finally { loading = false; }
     }
     collaboration.addEventListener('toggle', loadContexts);
     form.append(details, collaboration);
-    submitForm(form, '派发给 Codex', async () => {
-      if (current && state.currentParent?.id !== parent.id) throw Error('当前对话已切换，请重新打开派发窗口。');
+    submitForm(form, tr('dispatch.submit'), async () => {
+      if (current && state.currentParent?.id !== parent.id) throw Error(tr('dispatch.parentSwitched'));
       const res = await act('dispatch', {
         parentId: parent.id, prompt: prompt.value, ...(title.value.trim() ? { title: title.value.trim() } : {}),
         ...(current ? {useCurrentConversation:true} : {}), ...(workspace ? {workspaceRoot:workspace.value} : {}),
         ...controls.read(), contextIds: selected(), fromTaskIds: from.read(), dependsOn: dependencies.read(),
         publishKey: publishKey.value.trim() || null,
       });
-      drafts.delete('new:' + parent.id);
+      drafts.delete(draftKey);
       choose(parent.id, res.taskId);
-      toast('任务已派发');
+      toast(tr('dispatch.success'));
     }, { modal: dialog });
-    openDialog('派发 Codex 任务', form);
+    openDialog(tr(original ? 'dispatch.redispatchTitle' : 'dispatch.dialogTitle'), form);
     prompt.focus();
   }
 
@@ -1972,55 +2052,81 @@
     group.append(items.length ? choices : el('p', 'hint', empty));
     return { el: group, read: () => [...choices.querySelectorAll('input:checked')].map((n) => n.value) };
   }
-  const contextKinds = { note: '笔记', decision: '决策', artifact: '产物', task_summary: '任务结论', file_ref: '文件引用' };
+  const contextKinds = ['note', 'decision', 'artifact', 'task_summary', 'file_ref'];
+  const contextKind = (kind) => tr('context.kind.' + kind, null, kind);
   function paintContextTags(parent, task) {
-    const wrap = $('task-context-tags'), count = contextCount(parent), chips = [
-      task.dependsOn?.length && '依赖 ' + task.dependsOn.length + ' 项',
-      task.contextIds?.length && '引用 ' + task.contextIds.length + ' 份资料',
-      task.fromTaskIds?.length && '引用 ' + task.fromTaskIds.length + ' 项任务结论',
-      task.publishKey && '发布到 ' + task.publishKey,
-    ].filter(Boolean);
+    const wrap = $('task-context-tags'), count = contextCount(parent), chips = [];
+    for (const [ids, tag, fallback] of [
+      [task.dependsOn, 'stage.tagDepends', 'stage.tagDependsCount'],
+      [task.fromTaskIds, 'stage.tagFromTask', 'stage.tagFromTaskCount'],
+    ]) {
+      let missing = 0;
+      for (const id of ids || []) {
+        const target = taskIndex.get(id);
+        if (target?.parentId === task.parentId) {
+          const title = taskTitle(target);
+          chips.push({ id, text: tr(tag, { title }), tip: tr('stage.jumpTaskTip', { title }) });
+        } else missing++;
+      }
+      if (missing) chips.push({ text: tr(fallback, { count: num(missing) }) });
+    }
+    if (task.contextIds?.length) chips.push({ text: tr('stage.tagContextCount', { count: num(task.contextIds.length) }) });
+    if (task.publishKey) chips.push({ text: tr('stage.tagPublish', { key: task.publishKey }) });
     const board = $('context-board-btn');
     board.hidden = !parent;
-    put(board, '协作资料' + (count ? ' ' + count : ''));
+    put(board, tr('stage.contextBoard') + (count ? ' ' + num(count) : ''));
     const key = JSON.stringify(chips);
     if (wrap.dataset.key === key) return;
     wrap.dataset.key = key;
-    wrap.replaceChildren(...chips.map((text) => el('span', 'context-tag', text)));
+    wrap.replaceChildren(...chips.map(({ id, text, tip }) => {
+      if (!id) return el('span', 'context-tag', text);
+      const chip = btn(text, 'context-tag context-jump', () => choose(task.parentId, id));
+      chip.title = tip;
+      return chip;
+    }));
     wrap.hidden = !wrap.childElementCount;
   }
   function contextBoard(parent) {
     const root = el('div', 'context-board'), heading = el('div', 'board-heading'),
-      count = el('span', 'hint', '正在读取…'), list = el('div', 'context-list'),
+      count = el('span', 'hint', tr('common.loading')), list = el('div', 'context-list'),
       editor = el('div');
     let items = [];
-    const create = btn('新建资料', 'primary', () => edit());
+    const create = btn(tr('context.create'), 'primary', () => edit());
     create.disabled = true;
     heading.append(el('strong', '', parent.title || parent.id), count, create);
     root.append(heading, editor, list);
     function paint() {
-      put(count, items.length + ' 条资料');
+      put(count, tr('context.count', { count: num(items.length) }));
       state.contextCounts = { ...state.contextCounts, [parent.id]: items.length };
       render();
       create.disabled = items.length >= 100;
       list.replaceChildren(...items.map((item) => {
         const details = el('details', 'context-item'), title = el('summary', '', item.title),
-          meta = el('p', 'hint', [contextKinds[item.kind], item.key && '键：' + item.key, dateTime(item.updatedAt)].filter(Boolean).join(' · ')),
+          meta = el('p', 'hint', [contextKind(item.kind), item.key && tr('context.keyPrefix', { key: item.key }), dateTime(item.updatedAt)].filter(Boolean).join(' · ')),
           actions = el('div', 'form-actions');
-        actions.append(copyButton('资料正文', () => item.content), btn('编辑', '', () => edit(item)),
-          btn('删除', 'danger', () => confirmAction('删除这份资料？', item.title, '确认删除', async () => {
+        actions.append(copyButton(tr('context.bodyLabel'), () => item.content), btn(tr('common.edit'), '', () => edit(item)),
+          btn(tr('common.delete'), 'danger', () => confirmAction(tr('context.deleteTitle'), item.title, tr('context.deleteConfirm'), async () => {
             const result = await act('deleteContext', { parentId: parent.id, id: item.id });
             items = items.filter((x) => x.id !== item.id);
             if (editor.dataset.id === item.id) editor.replaceChildren();
             paint();
-            toast(result.deleted ? '资料已删除' : '资料已不存在');
+            toast(result.deleted ? tr('context.deleted') : tr('context.notFound'));
           })));
+        const source = taskIndex.get(item.sourceTaskId);
+        if (source?.parentId === parent.id) {
+          const jump = btn(tr('context.sourceTask'), 'context-tag context-jump', () => {
+            dialog.close();
+            choose(parent.id, source.id);
+          }, 'go');
+          jump.title = tr('stage.jumpTaskTip', { title: taskTitle(source) });
+          actions.prepend(jump);
+        }
         const text = el('div', 'context-text');
         text.append(renderMarkdown(item.content, markdownOptions));
         details.append(title, meta, text, actions);
         return details;
       }));
-      if (!items.length) list.append(el('p', 'aside-msg', '暂无资料。可把决定、说明或任务结论存到这里。'));
+      if (!items.length) list.append(el('p', 'aside-msg', tr('context.empty')));
     }
     function edit(item) {
       const form = el('form', 'context-editor'), title = el('input'), content = el('textarea'), key = el('input');
@@ -2031,49 +2137,49 @@
       content.value = item?.content || '';
       key.value = item?.key || '';
       key.readOnly = !!item?.key;
-      const kind = createSelect('资料类型', contextKinds, item?.kind || 'note');
+      const kind = createSelect(tr('context.kindLabel'), localOptions('context.kind.', contextKinds), item?.kind || 'note');
       const copying = !!item && !item.key;
-      form.append(el('h3', '', item ? '编辑资料' : '新建资料'));
-      if (copying) form.append(el('p', 'hint', '这条旧资料没有键。另存为新资料可保留原条目和已有任务的引用。'));
-      form.append(field('资料标题', title), field('资料类型', kind.el),
-        field('资料键', key, item?.key ? '编辑时保留原键和资料 ID。' : '留空会自动分配一个键，之后可以原地更新。'),
-        field('资料正文', content));
+      form.append(el('h3', '', item ? tr('context.editTitle') : tr('context.create')));
+      if (copying) form.append(el('p', 'hint', tr('context.legacyHint')));
+      form.append(field(tr('context.titleLabel'), title), field(tr('context.kindLabel'), kind.el),
+        field(tr('context.keyLabel'), key, item?.key ? tr('context.keyHintEdit') : tr('context.keyHintNew')),
+        field(tr('context.bodyLabel'), content));
       // 给编辑器新建的资料分配稳定键；旧的无键条目不能用后端契约原地更新。
       const generatedKey = 'note-' + crypto.getRandomValues(new Uint32Array(3)).join('-');
-      submitForm(form, copying ? '另存新资料' : '保存资料', async () => {
+      submitForm(form, copying ? tr('context.saveAsNew') : tr('context.save'), async () => {
         const next = key.value.trim() || generatedKey;
         if (items.some((other) => other.key === next && other.id !== item?.id))
-          throw Error('此资料键已存在，请修改对应资料或使用其他键。');
+          throw Error(tr('context.duplicateKey'));
         const saved = await act('publishContext', { parentId: parent.id, title: title.value.trim(),
           kind: kind.value, content: content.value, key: next, ...(item?.tags ? { tags: item.tags } : {}) });
         items = [saved, ...items.filter((x) => x.id !== saved.id)];
         editor.replaceChildren();
         paint();
-        toast('资料已保存');
+        toast(tr('context.saved'));
       }, { cancel: () => { editor.replaceChildren(); create.focus(); } });
       editor.dataset.id = item?.id || '';
       editor.replaceChildren(form);
       title.focus();
     }
     async function load() {
-      list.replaceChildren(el('p', 'hint', '正在读取资料…'));
+      list.replaceChildren(el('p', 'hint', tr('context.loading')));
       try {
         items = await act('listContext', { parentId: parent.id, full: true });
         if (root.isConnected) paint();
       } catch (e) {
-        put(count, '读取失败');
-        list.replaceChildren(el('p', 'error', fail(e)), btn('重试', '', load));
+        put(count, tr('context.loadFailed'));
+        list.replaceChildren(el('p', 'error', fail(e)), btn(tr('common.retry'), '', load));
       }
     }
-    openDialog('协作资料板', root);
+    openDialog(tr('context.boardTitle'), root);
     void load();
   }
   function askCancel(t) {
     if (!active(t) || t.stopRequested || stopping.has(t.id)) return;
-    confirmAction('停止「' + (t.title || '当前任务') + '」？',
-      t.status === 'queued' ? '这条任务将从队列移除，历史仍会保留。' :
-        '将停止本轮执行。已经完成的操作不会撤销，稍后可以继续这个会话。',
-      '停止任务', async () => {
+    confirmAction(tr('cancel.title', { title: t.title || tr('cancel.fallbackTitle') }),
+      t.status === 'queued' ? tr('cancel.queuedDesc') :
+        tr('cancel.liveDesc'),
+      tr('menu.stopTask'), async () => {
       stopping.add(t.id);
       render();
       try {
@@ -2083,8 +2189,33 @@
         render();
         throw e;
       }
-      toast('已提交停止请求');
+      toast(tr('cancel.submitted'));
     });
+  }
+  const stoppable = (pid) => state.tasks.filter((task) =>
+    task.parentId === pid && active(task) && !task.stopRequested && !stopping.has(task.id));
+  function askCancelBatch(parent) {
+    const ids = stoppable(parent.id).map((task) => task.id);
+    if (!connected || !ids.length) return;
+    confirmAction(tr('cancel.batchTitle', { count: num(ids.length) }), tr('cancel.batchDesc'),
+      tr('cancel.batchConfirm'), async () => {
+        // 确认后只停止当时列入的任务，迟来的新派单不受影响。
+        for (const id of ids) stopping.add(id);
+        render();
+        let result;
+        try {
+          result = await act('cancelBatch', { parentId: parent.id, taskIds: ids });
+        } catch (e) {
+          for (const id of ids) stopping.delete(id);
+          render();
+          throw e;
+        }
+        for (const item of result.results) if (!item.ok) stopping.delete(item.taskId);
+        render();
+        const { cancelledCount, failedCount } = result;
+        toast(failedCount ? tr('cancel.batchPartial', { ok: num(cancelledCount), failed: num(failedCount) }) :
+          tr('cancel.batchDone', { count: num(cancelledCount) }));
+      });
   }
   // 输入区只在任务状态或提问标识改变时替换；模型流式输出不会清空尚未发送的答复。
   function renderComposer(t) {
@@ -2103,7 +2234,7 @@
     let read;
     const buttons = [],
       row = el('div', 'compose-actions'),
-      submit = el('button', 'primary', q ? '提交回复' : '继续任务');
+      submit = el('button', 'primary', q ? tr('composer.submitReply') : tr('composer.continueTask'));
     submit.type = 'submit';
     submit.append(ico('send'));
     const text = el('textarea');
@@ -2122,7 +2253,7 @@
     let run;
     const pending = q ? el('div', 'pending-card') : null;
     if (q) {
-      pending.append(el('h3', '', q.kind === 'approval' ? '需要你确认权限' : 'Codex 正在等回复'));
+      pending.append(el('h3', '', q.kind === 'approval' ? tr('composer.approvalTitle') : tr('composer.questionTitle')));
       form.append(pending);
       if (q.kind === 'approval') {
         pending.classList.add('approval');
@@ -2130,10 +2261,10 @@
         if (q.command) pending.append(el('pre', 'raw', q.command));
         const choices = el('div', 'options');
         const translations = {
-          accept: '允许',
-          decline: '拒绝',
-          cancel: '取消',
-          acceptForSession: '在本会话允许',
+          accept: tr('composer.approval.accept'),
+          decline: tr('composer.approval.decline'),
+          cancel: tr('composer.approval.cancel'),
+          acceptForSession: tr('composer.approval.acceptForSession'),
         };
         for (const o of q.options || []) {
           const value = val(o);
@@ -2158,14 +2289,14 @@
             el(
               'legend',
               '',
-              stripMarkdown(item.text || item.question || item.id) + (item.optional ? '（选填）' : ''),
+              stripMarkdown(item.text || item.question || item.id) + (item.optional ? tr('common.optional') : ''),
             ),
           );
           const input = el('input');
           input.type = 'text';
           input.maxLength = 150000;
-          input.setAttribute('aria-label', '自定义回答：' + (item.text || item.id));
-          input.placeholder = item.options?.length ? '或输入其他回答' : '输入回答';
+          input.setAttribute('aria-label', tr('composer.customAnswerAria', { question: item.text || item.id }));
+          input.placeholder = item.options?.length ? tr('composer.otherAnswerPlaceholder') : tr('composer.inputAnswerPlaceholder');
           const saved = answersDraft.get(item.id);
           if (saved?.free) input.value = saved.free;
           const remember = (v) => {
@@ -2199,7 +2330,7 @@
             if (!a && item.optional) return [item.id, []];
             if (!a) {
               input.focus();
-              throw Error('请回答：' + (item.text || item.id));
+              throw Error(tr('composer.answerRequired', { question: item.text || item.id }));
             }
             return [item.id, [a]];
           });
@@ -2220,14 +2351,14 @@
           }
           pending.append(options);
         }
-        text.placeholder = '写下给 Codex 的回答…';
-        useText(pending, '你的答复');
+        text.placeholder = tr('composer.replyPlaceholder');
+        useText(pending, tr('composer.yourReply'));
         row.append(submit);
       }
     } else {
-      text.placeholder = '给 Codex 下一条指令…';
-      useText(form, '续聊');
-      row.append(el('span', 'hint', 'Ctrl + Enter 发送'), submit);
+      text.placeholder = tr('composer.followupPlaceholder');
+      useText(form, tr('composer.followupLabel'));
+      row.append(el('span', 'hint', tr('composer.ctrlEnterHint')), submit);
     }
     form.append(err, row);
     box.append(form);
@@ -2243,7 +2374,7 @@
         drafts.delete(draftKey);
         drafts.delete(draftKey + ':answers');
         text.value = '';
-        toast('已提交给 Codex');
+        toast(tr('composer.submitted'));
       } catch (e) {
         err.textContent = fail(e);
       } finally {
@@ -2287,7 +2418,12 @@
   $('close').append(ico('cross'));
   $('close').addEventListener('click', () => dialog.close());
   dialog.addEventListener('close', () => {
-    if (importFocus?.isConnected) importFocus.focus({ preventScroll: true });
+    if (document.activeElement !== $('content') && importFocus?.isConnected)
+      importFocus.focus({ preventScroll: true });
+    if (prefs.locale !== i18n.getPref()) render();
+  });
+  confirmation.addEventListener('close', () => {
+    if (prefs.locale !== i18n.getPref()) render();
   });
   $('search-label').prepend(ico('search'));
   // 只有主动导航播放入场；快照渲染不修改动画类。宿主内的显式主题优先。
@@ -2321,7 +2457,7 @@
         $('dateTo').value &&
         $('dateFrom').value > $('dateTo').value
       ) {
-        toast('开始日期不能晚于结束日期');
+        toast(tr('directory.dateRangeInvalid'));
         $(id).value = prefs[id];
         return;
       }
@@ -2350,7 +2486,7 @@
       state.limits = limits;
       renderLimits();
     } catch (e) {
-      toast('未能手动刷新：' + fail(e));
+      toast(tr('quota.manualRefreshFailed', { error: fail(e) }));
     } finally {
       button.disabled = false;
     }
@@ -2409,18 +2545,31 @@
   function paintTaskTag(node, task, now = Date.now()) {
     const status = taskState(task);
     const time = ui.isLiveTask(task) ? ' · ' + dur(ui.taskDuration(task, now).turn) : '';
-    put(node, (statuses[status] || status) + time);
+    put(node, (statusLabel(status)) + time);
     node.parentElement.toggleAttribute('data-task-clock', !!time);
+  }
+  function paintQuiet(node, task, now) {
+    const minutes = ui.quietMinutes(task, now);
+    node.hidden = !minutes || stopping.has(task.id);
+    if (node.hidden) return;
+    const duration = tr('time.resetMin', { m: num(minutes) });
+    put(node, tr('stage.quietHint', { duration }));
+    node.title = tr('stage.quietTip', { duration });
   }
   // 统一时钟只改时钟文本；不重建 DOM，不丢焦点和中文输入法组合状态。
   function tick() {
     const now = Date.now(), task = $('content').task, out = $('elapsed');
+    renderOverview(now);
     if (task && out) {
+      paintQuiet($('detail-quiet'), task, now);
       const { turn, total } = ui.taskDuration(task, now);
-      put(out, task.priorDurationMs ? '本轮 ' + dur(turn) + ' · 累计 ' + dur(total) :
+      put(out, task.priorDurationMs ? tr('stage.turnTotal', { turn: dur(turn), total: dur(total) }) :
         task.turnStartedAt || ui.isLiveTask(task) ? dur(turn) : '');
     }
-    for (const row of $('tree').querySelectorAll('[data-task-clock]')) paintTaskTag(row.children[1], row.task, now);
+    for (const row of $('tree').querySelectorAll('.task-row')) {
+      if (row.hasAttribute('data-task-clock')) paintTaskTag(row.children[1], row.task, now);
+      paintQuiet(row.lastChild, row.task, now);
+    }
     if (ui.isLiveTask(task)) {
       for (const row of $('content').querySelectorAll('[data-event-clock]')) paintEventTime(row, now);
       for (const row of $('content').querySelectorAll('.step-group[data-live]')) paintStepSummary(row, now);
@@ -2439,7 +2588,7 @@
   render();
   if (!b || typeof b.subscribe !== 'function') {
     connection(false);
-    toast('面板桥未加载，请从反重力重新打开 agy召唤符');
+    toast(tr('toast.bridgeMissing'));
     return;
   }
   try {

@@ -4,7 +4,10 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { eventKey, groupTimeline, stepStats, taskDuration, eventDuration, eventClock, pageTimeline, clipPinned,
   isActiveTask, isLiveTask, TIMELINE_PAGE, updateLabels, updateNotice, defaultSelection,
-  parseMarkdown, stripMarkdown, markdownLinkTarget } = require('../ui/components.js');
+  taskOverview, quietMinutes, waitsForDeps, parseMarkdown, stripMarkdown, markdownLinkTarget } = require('../ui/components.js');
+
+const i18n = require('../ui/i18n.js');
+i18n.setLocale('zh-CN');
 
 const event = (id, kind, extra = {}) => ({ id, kind, text: '正文', ...extra });
 
@@ -198,7 +201,7 @@ test('运行事件每秒走时；完成后用报告时长，完成阶段优先�
   assert.equal(eventDuration(thought, 10_000), 0);
   assert.equal(eventDuration(running, 15_000, 13_000), 3_000);
   assert.deepEqual(stepStats([completed, running, thought], { status: 'running', turnStartedAt: 9_000 }, 13_000), {
-    current: thought, completed: 1, tools: 2, thoughts: 1, elapsed: 6_100,
+    current: thought, completed: 1, tools: 2, thoughts: 1, compactions: 0, elapsed: 6_100,
   });
   assert.equal(stepStats([running], { status: 'completed', finishedAt: 13_000 }, 60_000).elapsed, 3_000);
   assert.deepEqual(eventClock(running, { status: 'running', turnStartedAt: 20_000 }, 30_000),
@@ -232,4 +235,79 @@ test('目录智能裁剪：会话置顶，任务保留排序，超额必保和�
   assert.deepEqual(ids(clipPinned(rows, 6, pin)), [0, 1, 2, 15, 17, 19]);
   assert.deepEqual(ids(clipPinned(rows, 2, pin)), [15, 17, 19]);
   assert.equal(clipPinned(rows, 0, pin).visible, rows);
+});
+
+
+// 不依赖测试机本身的语言或时钟。
+test('三语：显式设置优先，自动用系统再回退浏览器偏好', () => {
+  const env = { systemLocale: 'ja_JP.UTF-8', navLanguages: ['fr', 'zh-HK'], navLanguage: 'en-US' };
+  assert.equal(i18n.detectLocale({ pref: 'auto', ...env }), 'ja');
+  assert.equal(i18n.detectLocale({ pref: 'en', ...env }), 'en');
+  assert.equal(i18n.detectLocale({ ...env, systemLocale: 'C.UTF-8' }), 'zh-CN');
+  assert.equal(i18n.detectLocale({ navLanguages: ['fr-FR'], navLanguage: 'ja' }), 'ja');
+  assert.equal(i18n.detectLocale({ systemLocale: 'de', navLanguages: ['fr'] }), 'en');
+  const changes = [];
+  const off = i18n.onChange((...args) => changes.push(args));
+  try {
+    i18n.setLocale('en', env);
+    assert.equal(i18n.t('common.noOutput'), 'No output');
+    assert.equal(i18n.formatDuration(62_000), '1m 02s');
+    assert.equal(i18n.formatNumber(1200), '1,200');
+    assert.equal(i18n.formatPercent(.507), '50.7%');
+    assert(i18n.compareText('Task 2','Task 10') < 0);
+    assert.equal(i18n.setLocale('en', env), false);
+    assert.equal(i18n.t('directory.parentCount', { count: 1 }), '1 chat');
+    assert.equal(i18n.t('directory.parentCount', { count: 2 }), '2 chats');
+    i18n.setLocale('auto', env);
+    assert.equal(i18n.getLocale(), 'ja');
+    assert.equal(i18n.t('common.noOutput'), '出力なし');
+    assert.deepEqual(changes, [['en', 'en'], ['ja', 'auto']]);
+    // 校验基础词条键三语完全对齐；英语可选的 .one 单数形态只需对应已存在的基础键。
+    const baseKeys = (dict) => Object.keys(dict).filter((k) => !k.endsWith('.one')).sort();
+    const keys = baseKeys(i18n.messages['zh-CN']);
+    for (const locale of i18n.SUPPORTED_LOCALES) {
+      assert.deepEqual(baseKeys(i18n.messages[locale]), keys);
+      for (const k of Object.keys(i18n.messages[locale])) {
+        if (k.endsWith('.one')) assert(Object.hasOwn(i18n.messages[locale], k.slice(0, -4)), 'orphan singular key: ' + k);
+      }
+    }
+  } finally {
+    off();
+    i18n.setLocale('zh-CN');
+  }
+});
+
+test('进展子类型优先读协议字段，旧压缩事件和思考事件分别统计', () => {
+  const commentary = event('progress', 'progress', { title: '思考摘要', subtype: 'commentary', text: '' });
+  const thinking = event('thought', 'progress', { title: '思考摘要' });
+  const compact = event('compact', 'progress', { title: '压缩上下文', text: '' });
+  const explicit = event('compact-explicit', 'progress', { title: 'Compaction', subtype: 'compaction' });
+  assert.deepEqual([commentary, thinking, compact, explicit].map(i18n.progressSubtype),
+    ['commentary', 'reasoning', 'compaction', 'compaction']);
+  const groups = groupTimeline([commentary, thinking, compact, explicit, event('cmd', 'tool')]);
+  assert.equal(groups[0].event, commentary);
+  assert.deepEqual(stepStats(groups[1].steps, {}, 0),
+    { current: undefined, completed: 4, tools: 1, thoughts: 1, compactions: 2, elapsed: 0 });
+});
+
+test('总览：依赖不重复算排队，续聊不撤销依赖，静默只看运行任务且严格超过三分钟', () => {
+  const now = Date.UTC(2026, 11, 8, 12);
+  const tasks = [
+    { id: 'silent', status: 'running', lastEventAt: now - 180_001, updatedAt: now },
+    { id: 'continued', status: 'running', completedOnce: true, updatedAt: now - 180_000 },
+    { id: 'first', status: 'queued', dependsOn: ['silent'] },
+    { id: 'second', status: 'queued', dependsOn: ['continued'] },
+    { id: 'third', status: 'queued', waitingOnDeps: false, dependsOn: ['silent'] },
+    { id: 'fourth', status: 'queued', waitingOnDeps: true },
+    { id: 'ready', status: 'waiting', lastEventAt: now - 300_000 },
+    { id: 'permit', status: 'approval', lastEventAt: now - 300_000 },
+  ];
+  assert.deepEqual(taskOverview(tasks, now), { running: 2, queued: 2, blocked: 2, waiting: 2, quiet: 1 });
+  assert.equal(waitsForDeps(tasks[3], new Map(tasks.map(t => [t.id, t]))), false);
+  assert.equal(quietMinutes(tasks[0], now), 3);
+  assert.equal(quietMinutes(tasks[1], now), 0);
+  assert.equal(quietMinutes({status:'running', turnStartedAt:now - 245_000}, now), 4);
+  assert.equal(quietMinutes({status:'running', lastEventAt:now - 245_000, turnStartedAt:now - 10_000}, now), 0);
+  assert.equal(i18n.progressSubtype({kind:'progress', title:'Codex 正在重试', text:'retrying'}), 'retry');
+  assert.equal(quietMinutes({ ...tasks[0], stopRequested: true }, now), 0);
 });

@@ -16,7 +16,7 @@ const destFor = (config = path.join(os.homedir(),'.gemini','config')) => path.re
 const hostFiles = ['server','binding','hook','ui-actions','wait'].map(n => 'host/' + n + '.cjs');
 const srcRequired = ['antigravity-conversations','antigravity-titles','client','codex','context','daemon','desk','install','install-meta',
   'ipc','maintenance','paths','projects','store','ui-prefs','updater'].map(n => 'src/' + n + '.cjs');
-const uiFiles = ['index.html','style.css','components.js','app.js','assets/wechat-reward.jpg'].map(n => 'ui/' + n);
+const uiFiles = ['index.html','style.css','i18n.js','components.js','app.js','assets/wechat-reward.jpg'].map(n => 'ui/' + n);
 const sidecarFiles = ['main.mjs','sidecar-bridge.js','sidecar.json'];
 const distFiles = ['sdk.cjs','sdk.cjs.licenses.txt'].map(n => 'host/dist/' + n);
 const pluginFiles = ['plugin.json','hooks.json','mcp_config.json','assets/summon.svg','skills/summon-codex/SKILL.md'];
@@ -83,7 +83,7 @@ function verifyStage(stage) {
     ...pluginFiles,...sidecarFiles.map(n => 'sidecars/panel/' + n),'LICENSE'])
     if (!read(file).trim()) throw Error('安装文件为空：' + file);
   for (const file of [...srcRequired,...hostFiles,'host/dist/sdk.cjs',
-    'sidecars/panel/sidecar-bridge.js','ui/components.js','ui/app.js']) {
+    'sidecars/panel/sidecar-bridge.js','ui/i18n.js','ui/components.js','ui/app.js']) {
     const source = read(file);
     new Script(file.endsWith('.cjs') ? wrap(source) : source,{filename:file});
   }
@@ -104,7 +104,8 @@ function verifyStage(stage) {
     throw Error('Sidecar 必须只注册一个 agy召唤符 AUX_PANE 右栏 /。');
   const html = read('ui/index.html');
   const scripts = [...html.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi)].map(m=>m[1]);
-  if (scripts.join(',') !== '/bridge.js,/components.js,/app.js' || !/<link\b[^>]*href=["']\/style\.css["']/i.test(html) ||
+  // 组件与应用启动前必须先加载语言词典。
+  if (scripts.join(',') !== '/bridge.js,/i18n.js,/components.js,/app.js' || !/<link\b[^>]*href=["']\/style\.css["']/i.test(html) ||
       !/<\/head>/i.test(html)) throw Error('Sidecar 面板资源不完整。');
   if (typeof require(path.join(stage,'host/wait.cjs')).runWait !== 'function')
     throw Error('安装缺少后台等待入口。');
@@ -126,7 +127,7 @@ function installEntries(root) {
 }
 
 function commitInPlace(stage,dest,backup) {
-  const old = installEntries(backup), next = installEntries(stage);
+  const old = installEntries(backup ?? dest), next = installEntries(stage);
   const obsolete = [...old].filter(([key,e]) => next.get(key)?.directory !== e.directory)
     .sort(([a],[b]) => byPath(b,a)); // 子项先于其父目录删除。
   const blocksNewPath = key => {
@@ -179,6 +180,8 @@ function commitInPlace(stage,dest,backup) {
       for (const tmp of temporary) attempt(() => { fs.rmSync(tmp,{force:true}); temporary.delete(tmp); });
     };
     cleanTemps();
+    // 恢复时原备份仍完整；中途再失败，下一次从同一份备份重做。
+    if (!backup) throw err;
     // 只撤销成功过的操作，不碰导致失败、但还没有改变的文件。
     for (const restore of undo.reverse()) attempt(restore);
     cleanTemps();
@@ -188,18 +191,47 @@ function commitInPlace(stage,dest,backup) {
   }
 }
 
+// 已完成的安装/卸载只保留 previous。整目录切换中断还留着 stage，
+// 原位替换则在动文件前留下标记，保证不会把部分复制的备份误当成完整旧版。
+async function recoverInstall(dir,dest,stop) {
+  const exists = assertOwned(dest);
+  const pending = fs.readdirSync(dir,{withFileTypes:true})
+    .filter(e => e.isDirectory() && e.name.startsWith('install-'))
+    .map(e => {
+      const work = path.join(dir,e.name);
+      return {work,backup:path.join(work,'previous'),stage:path.join(work,'stage'),journal:path.join(work,'in-place')};
+    }).filter(({backup,stage,journal}) => ownDir(backup)?.isDirectory() &&
+      (exists ? ownDir(journal)?.isFile() : ownDir(stage)?.isDirectory()));
+  if (!pending.length) return false;
+  if (pending.length > 1) throw Error('发现多份中断安装备份，请先确认要恢复的目录：'+dir);
+  const {work,backup,stage,journal} = pending[0];
+  assertOwned(backup,true);
+  readInstalled(backup);
+  if (exists) {
+    await stop();
+    commitInPlace(backup,dest);
+    fs.unlinkSync(journal);
+  } else {
+    assertOwned(stage,true);
+    fs.renameSync(backup,dest);
+  }
+  fs.rmSync(work,{recursive:true,force:true});
+  return exists;
+}
+
 // 调用方持有维护锁时才可进入：先验包，再停服务，优先整目录换名。
 async function commitInstall({source=sourceRoot,dest,identity={},uninstall=false,stop=stopDaemon}) {
-  const exists = assertOwned(dest);
-  if (uninstall && !exists) return {removed:false};
   const registry = path.dirname(dest);
   const dir = path.join(path.dirname(registry),'.summon-hud-updates');
+  const stopped = ownDir(dir)?.isDirectory() ? await recoverInstall(dir,dest,stop) : false;
+  const exists = assertOwned(dest);
+  if (uninstall && !exists) return {removed:false};
   fs.mkdirSync(registry,{recursive:true});
   fs.mkdirSync(dir,{recursive:true});
   const work = fs.mkdtempSync(path.join(dir,'install-'));
   const stage = path.join(work,'stage');
   const backup = exists ? path.join(work,'previous') : null;
-  let keepBackup = false;
+  let keepBackup = false, keepStage = false;
   try {
     if (!uninstall) {
       fs.mkdirSync(stage);
@@ -214,7 +246,7 @@ async function commitInstall({source=sourceRoot,dest,identity={},uninstall=false
       if (verify.status !== 0) throw Error('候选验包失败：'+verify.stderr.trim());
     }
     if (exists) {
-      await stop();
+      if (!stopped) await stop();
       try { fs.renameSync(dest,backup); keepBackup = true; }
       catch (err) {
         if (err.code !== 'EBUSY' && err.code !== 'EPERM') throw err;
@@ -224,7 +256,15 @@ async function commitInstall({source=sourceRoot,dest,identity={},uninstall=false
         // 先完成整份备份；复制失败只清理临时工作区，不碰 dest。
         fs.cpSync(dest,backup,{recursive:true,preserveTimestamps:true});
         keepBackup = true;
-        commitInPlace(stage,dest,backup);
+        const journal = path.join(work,'in-place');
+        fs.writeFileSync(journal,'');
+        try { commitInPlace(stage,dest,backup); }
+        catch (err) {
+          // 已完整回滚不再恢复；若回滚也遇错，保留标记和备份。
+          if (!(err instanceof AggregateError)) fs.unlinkSync(journal);
+          throw err;
+        }
+        fs.unlinkSync(journal);
         return {installed:true,path:dest,backup,inPlace:true};
       }
     }
@@ -233,13 +273,18 @@ async function commitInstall({source=sourceRoot,dest,identity={},uninstall=false
     } catch (err) {
       if (backup) {
         try { fs.renameSync(backup,dest); keepBackup = false; }
-        catch (restore) { throw new AggregateError([err,restore],'换版失败；请从此目录恢复旧版：'+backup,{cause:err}); }
+        catch (restore) {
+          keepStage = true; // 留给下一次从 previous 恢复的中断凭据。
+          throw new AggregateError([err,restore],'换版失败；请从此目录恢复旧版：'+backup,{cause:err});
+        }
       }
       throw err;
     }
     return {installed:!uninstall,path:dest,backup};
   } finally {
-    if (keepBackup) fs.rmSync(stage,{recursive:true,force:true});
+    if (keepBackup) {
+      if (!keepStage) fs.rmSync(stage,{recursive:true,force:true});
+    }
     else fs.rmSync(work,{recursive:true,force:true});
   }
 }

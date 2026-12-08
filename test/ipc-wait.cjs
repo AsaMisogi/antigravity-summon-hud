@@ -1,7 +1,10 @@
 'use strict';
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {EventEmitter} = require('node:events');
+const {EventEmitter,once} = require('node:events');
+const fs = require('node:fs'), os = require('node:os'), path = require('node:path'), net = require('node:net');
+const {execFile,execFileSync} = require('node:child_process');
+const {promisify} = require('node:util');
 const {serveSocket} = require('../src/daemon.cjs');
 const {waitMs,socketWaitMs,clientTimeoutMs} = require('../src/ipc.cjs');
 
@@ -11,6 +14,41 @@ test('IPC 长等保留默认值、回包余量和硬上限', () => {
     [60000,60000,615000,1900000]);
   assert.deepEqual([socketWaitMs(),socketWaitMs(600000),socketWaitMs(18000000)],[35000,615000,1815000]);
 });
+
+test('Windows：真实目录、大小写及 junction 别名共用管道；换版仍能检查旧管道',
+  {skip:process.platform!=='win32'}, async t=>{
+    const temp=fs.mkdtempSync(path.join(os.tmpdir(),'summon-pipe-'));
+    t.after(()=>fs.rmSync(temp,{recursive:true,force:true}));
+    const home=path.join(temp,'MixedCase'), alias=path.join(temp,'alias');
+    fs.mkdirSync(home);
+    fs.symlinkSync(home,alias,'junction');
+    const opts=dir=>({cwd:path.resolve(__dirname,'..'),env:{...process.env,SUMMON_HUD_HOME:dir},
+      encoding:'utf8',windowsHide:true});
+    const ipc=dir=>JSON.parse(execFileSync(process.execPath,['-p','JSON.stringify(require("./src/ipc.cjs"))'],opts(dir)));
+    const {endpoint,previousEndpoint,ticket}=ipc(home);
+    assert.equal(ipc(home.toLowerCase()).endpoint,endpoint);
+    assert.equal(ipc(alias).endpoint,endpoint);
+    const nonexistent=path.join(temp,'DoesNotExist');
+    const beforeMkdir=ipc(nonexistent).endpoint;
+    assert.equal(beforeMkdir,ipc(nonexistent.toLowerCase()).endpoint);
+    assert.notEqual(beforeMkdir,endpoint);
+    fs.mkdirSync(nonexistent);
+    assert.equal(ipc(nonexistent).endpoint,beforeMkdir);
+    const fresh='NotCreatedYet';
+    assert.equal(ipc(path.join(alias,fresh)).endpoint,ipc(path.join(home,fresh)).endpoint);
+    assert.notEqual(previousEndpoint,endpoint);
+    // 模拟旧版正在运行，规范化管道尚未监听，新安装器也必须阻止换版。
+    fs.writeFileSync(ticket,'local-test-key');
+    const server=net.createServer(socket=>serveSocket(socket,{active:new Set(),key:'local-test-key',
+      desk:{busy:new Set(['active']),tasks:new Map()},touch(){},isEnding:()=>false}));
+    server.listen(previousEndpoint);
+    await once(server,'listening');
+    try {
+      const {stdout}=await promisify(execFile)(process.execPath,['-e',
+        'require("./src/client.cjs").stopDaemon().catch(e=>console.log(e.code))'],opts(home));
+      assert.equal(stdout.trim(),'BUSY');
+    } finally { await new Promise(resolve=>server.close(resolve)); }
+  });
 
 // 用假 socket 精确触发 close 和 error，不需要打开管道或等待真实的几分钟。
 class Socket extends EventEmitter {

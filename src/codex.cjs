@@ -193,11 +193,13 @@ function formValue(f, values) {
 
 // 只展示公开摘要，不订阅原始推理或把 MCP 的二进制结果直接塞进面板。
 function presentItem(i) {
-  const fields = (kind, title, text = '') => ({ kind, title, text: printable(text) });
+  // 旧标题继续提供给旧面板；新面板按稳定子类型分类。
+  const fields = (kind, title, text = '', subtype) => ({ kind, title, text: printable(text), ...(subtype ? {subtype} : {}) });
   switch (i.type) {
     case 'userMessage': case 'hookPrompt': return null;
-    case 'reasoning': return fields('progress', '思考摘要', (i.summary || []).join('\n'));
-    case 'agentMessage': return fields(i.phase === 'commentary' ? 'progress' : 'message', i.phase === 'commentary' ? '进展' : 'Codex', i.text);
+    case 'reasoning': return fields('progress', '思考摘要', (i.summary || []).join('\n'), 'reasoning');
+    case 'agentMessage': return i.phase === 'commentary'
+      ? fields('progress', '进展', i.text, 'commentary') : fields('message', 'Codex', i.text);
     case 'plan': return fields('plan', '工作计划', i.text);
     case 'commandExecution': return fields('tool', i.command || '运行命令', i.aggregatedOutput);
     case 'fileChange': return fields('tool', '修改文件', i.changes?.map(c => c.path).join('\n'));
@@ -205,7 +207,7 @@ function presentItem(i) {
     case 'dynamicToolCall': return fields('tool', i.tool === ASK ? '询问反重力' : i.tool, i.contentItems?.filter(x => x.type === 'inputText').map(x => x.text).join('\n'));
     case 'webSearch': return fields('tool', '搜索网页', i.query);
     case 'functionCallOutput': return fields('tool', i.name || '工具结果', typeof i.output === 'string' ? i.output : '');
-    case 'contextCompaction': return fields('progress', '压缩上下文');
+    case 'contextCompaction': return fields('progress', '压缩上下文', '', 'compaction');
     case 'subAgentActivity': return fields('progress', '子代理活动', i.kind);
     case 'collabAgentToolCall': return fields('tool', i.tool || '协作工具');
     default: return fields('tool', i.type, i.path || '');
@@ -409,7 +411,10 @@ class CodexClient extends EventEmitter {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       // 超时不会自动重发 turn/start；Codex 可能已接收，重试会派出两遍任务。
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error('Codex 请求超时：' + method)); }, timeoutMs);
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(Object.assign(new Error('Codex 请求超时：' + method), {code:'ETIMEDOUT'}));
+      }, timeoutMs);
       timer.unref?.();
       this.pending.set(id, { resolve, reject, timer });
       try { this._write({ id, method, params }); }
@@ -435,7 +440,7 @@ class CodexClient extends EventEmitter {
         p.reject(new RpcResponseError(reason));
       }
       else if (Object.hasOwn(frame,'result')) p.resolve(frame.result);
-      else p.reject(Error('Codex RPC 响应缺少 result。'));
+      else p.reject(Object.assign(Error('Codex RPC 响应缺少 result。'),{code:'EBADMSG'}));
       return;
     }
     const { method, params:p } = frame;
@@ -474,7 +479,8 @@ class CodexClient extends EventEmitter {
         durationMs: i.durationMs ?? (i.completedAtMs != null && i.startedAtMs != null ? i.completedAtMs - i.startedAtMs : null) });
     } else if (DELTAS.has(method)) {
       if (!identifier(p.itemId) || typeof p.delta !== 'string') return this._badFrame(method);
-      this.event('delta', { ...ids, itemId: p.itemId, text: p.delta, kind:DELTAS.get(method) });
+      this.event('delta', { ...ids, itemId: p.itemId, text: p.delta, kind:DELTAS.get(method),
+        ...(method === 'item/reasoning/summaryTextDelta' ? {subtype:'reasoning'} : {}) });
     } else if (method === 'item/mcpToolCall/progress') {
       if (!identifier(p.itemId) || typeof p.message !== 'string') return this._badFrame(method);
       this.event('delta', { ...ids, itemId: p.itemId, text: p.message + '\n',kind:'tool' });
@@ -495,7 +501,7 @@ class CodexClient extends EventEmitter {
       this.releaseThread(p.threadId);
       this.event('done', { ...ids, status: p.turn.status, error: p.turn.error?.message || undefined });
     } else if (method === 'error' && p.willRetry) {
-      this.event('item', { ...ids, itemId: 'retry:' + ids.turnId, kind: 'progress', title: 'Codex 正在重试', text: p.error?.message || '', phase: 'completed' });
+      this.event('item', { ...ids, itemId: 'retry:' + ids.turnId, kind: 'progress', subtype: 'retry', title: 'Codex 正在重试', text: p.error?.message || '', phase: 'completed' });
     }
   }
 
@@ -587,30 +593,27 @@ class CodexClient extends EventEmitter {
     if (typeof text !== 'string' || !text.trim()) throw new Error('任务内容不能为空。');
     if (this.starting.has(threadId)) throw new Error('上一轮请求仍在启动。');
     const child = this.child;
-    // turn/start 的应答只表示“收到”，可能早于真正的 turn/started；此时 Codex
-    // 会拒绝立即中断。等到事件再交付 turnId，启动期间的停止就不会误伤或丢失。
-    let timer;
-    const started = new Promise((resolve,reject) => {
-      this.starting.set(threadId,{resolve,reject});
-      timer = setTimeout(() => reject(new Error('Codex 未发送本轮启动通知。')),90000);
-      timer.unref();
-    });
+    // 只有启动通知表示可以 interrupt。RPC 应答可能提前或丢失，不用它阻塞停止；
+    // 也不能因应答超时释放名额，仍等通知、明确拒绝或断线。
+    const started = new Promise((resolve,reject) => this.starting.set(threadId,{resolve,reject}));
+    const gate = this.starting.get(threadId);
     try {
       // 应用上下文和原始用户输入分开发送；无引用时协议形状与原来一致。
       const additionalContext = sharedContext ? {...DELEGATION_CONTEXT,'antigravity-summon:shared-context':{
         kind:'application',value:sharedContext}} : DELEGATION_CONTEXT;
-      const [r, startedId] = await Promise.all([this._rpc('turn/start', { threadId, input: [{ type: 'text', text, text_elements: [] }],
-        effort: effort || undefined, model: model || undefined, additionalContext }), started]);
-      if (startedId !== r?.turn?.id) throw new Error('Codex 确认的轮次与启动事件不符。');
-      return { turnId: r.turn.id };
+      void this._rpc('turn/start', { threadId, input: [{ type: 'text', text, text_elements: [] }],
+        effort: effort || undefined, model: model || undefined, additionalContext }).catch(err => {
+        if (err.code === 'ETIMEDOUT' || err.code === 'EBADMSG') this.emit('diagnostic',err.message);
+        else gate.reject(err);
+      });
+      return { turnId: await started };
     } catch (err) {
       // 只有明确拒绝才退订；应答超时可能已接单，留给后续通知或断线收尾。
       if (err instanceof RpcResponseError && this.child === child && this.owned.has(threadId))
         this.releaseThread(threadId);
       throw err;
     } finally {
-      clearTimeout(timer);
-      this.starting.delete(threadId);
+      if (this.starting.get(threadId) === gate) this.starting.delete(threadId);
     }
   }
 

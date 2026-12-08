@@ -2,7 +2,10 @@
 (() => {
   'use strict';
 
-  const isLiveTask = (t) => t?.status === 'running' || t?.status === 'waiting';
+  const i18n = typeof module === 'object' && module.exports ? require('./i18n.js') : window.summonI18n;
+  const { t, progressSubtype, formatNumber, dateValue } = i18n;
+  const isPendingTask = (task) => task?.status === 'waiting' || task?.status === 'approval';
+  const isLiveTask = (task) => task?.status === 'running' || isPendingTask(task);
   const isActiveTask = (t) => isLiveTask(t) || t?.status === 'queued';
   function taskDuration(task, now = Date.now()) {
     const start = task.turnStartedAt || (isLiveTask(task) ? task.startedAt ?? task.createdAt : null);
@@ -28,8 +31,8 @@
       : eventDuration(event, now, live ? undefined : task?.finishedAt);
     return { live, elapsed };
   }
-  const isStep = (e) => e.kind === 'tool' ||
-    (e.kind === 'progress' && (e.title === '思考摘要' || !String(e.text ?? '').trim()));
+  // 历史数据的中文标题由 i18n 识别；压缩上下文和思考分别计数。
+  const isStep = (e) => e.kind === 'tool' || ['reasoning', 'compaction'].includes(progressSubtype(e));
   // 同一条流式事件可原地更新；结构类别变了才重建，不能把旧工具按钮用来画正文。
   const eventKey = (e) => JSON.stringify([e.id, e.kind]);
 
@@ -37,22 +40,24 @@
   function groupTimeline(events) {
     const groups = [];
     for (const event of events) {
-    if (!isStep(event)) groups.push({ key: 'event:' + eventKey(event), event });
+      if (!isStep(event)) groups.push({ key: 'event:' + eventKey(event), event });
       else if (groups.at(-1)?.steps) groups.at(-1).steps.push(event);
       else groups.push({ key: 'steps:' + event.id, steps: [event] });
     }
     return groups;
   }
   function stepStats(steps, task, now = Date.now()) {
-    let elapsed = 0, tools = 0, completed = 0, current;
+    let elapsed = 0, tools = 0, thoughts = 0, compactions = 0, completed = 0, current;
     for (const step of steps) {
       if (step.kind === 'tool') tools++;
+      else if (progressSubtype(step) === 'compaction') compactions++;
+      else if (progressSubtype(step) === 'reasoning') thoughts++;
       const timing = eventClock(step, task, now);
       if (timing.live) current = step;
       else completed++;
       elapsed += timing.elapsed ?? 0;
     }
-    return { current, completed, tools, thoughts: steps.length - tools, elapsed };
+    return { current, completed, tools, thoughts, compactions, elapsed };
   }
   const TIMELINE_PAGE = 240;
   function pageTimeline(groups, limit = TIMELINE_PAGE) {
@@ -74,24 +79,41 @@
     return { visible, hidden: items.length - visible.length };
   }
 
-  const updateLabels = {
-    not_checked: '尚未检查更新',
-    up_to_date: '当前已是最新版本',
-    update_available: '发现可用更新',
-    updating: '正在安装更新…',
-    updated_pending_reload: '更新已安装，请重启或重载 Antigravity 生效',
-    access_required: '无法访问 Git 仓库，请确认当前 Git 身份有读取权限',
-    offline: '暂时离线，无法检查更新',
-    timeout: '连接 Git 仓库超时，请稍后重试',
-    git_unavailable: '未找到 Git，无法检查更新',
-    ref_missing: '更新来源中没有配置的 Git 引用',
-    busy: '正在检查或安装更新，请稍后再试',
-    error: '暂时无法获取更新，请稍后重试',
-  };
+  // 读取时翻译，换语言后不会留下模块加载时的更新状态文案。
+  const updateLabels = {};
+  for (const key of Object.keys(i18n.messages.en).filter((key) => key.startsWith('update.') && !key.startsWith('update.badge')))
+    Object.defineProperty(updateLabels, key.slice(7), { enumerable: true, get: () => t(key) });
   function updateNotice(status) {
-    if (status === 'update_available') return { text: '有更新', label: '有更新，查看版本与更新' };
-    if (status === 'updated_pending_reload') return { text: '待重启', label: '更新待重启，查看版本与更新' };
+    if (status === 'update_available') return { text: t('update.badgeAvailable'), label: t('update.badgeAvailableTip') };
+    if (status === 'updated_pending_reload') return { text: t('update.badgeReload'), label: t('update.badgeReloadTip') };
     return null;
+  }
+
+  // 新快照直接提供依赖状态；旧快照用已完成标记和任务索引判断。
+  function waitsForDeps(task, byId) {
+    return task.status === 'queued' && (task.waitingOnDeps ?? task.dependsOn?.some((id) => {
+      const dependency = byId.get(id);
+      return dependency?.status !== 'completed' && !dependency?.completedOnce;
+    }) ?? false);
+  }
+  function quietMinutes(task, now = Date.now()) {
+    if (task.status !== 'running' || task.stopRequested) return 0;
+    // 本轮刚开始运行时不沿用排队前的旧事件时间，避免刚启动就误报静默。
+    const last = dateValue(task.lastEventAt)?.getTime() || 0;
+    const turn = dateValue(task.turnStartedAt)?.getTime() || 0;
+    const base = Math.max(last, turn) || dateValue(task.updatedAt)?.getTime() || 0;
+    const elapsed = base ? now - base : 0;
+    return elapsed > 180_000 ? Math.floor(elapsed / 60_000) : 0;
+  }
+  function taskOverview(tasks, now = Date.now(), byId = new Map(tasks.map((task) => [task.id, task]))) {
+    const counts = { running: 0, queued: 0, blocked: 0, waiting: 0, quiet: 0 };
+    for (const task of tasks) {
+      if (isPendingTask(task)) counts.waiting++;
+      else if (task.status === 'running') counts.running++;
+      else if (task.status === 'queued') counts[waitsForDeps(task, byId) ? 'blocked' : 'queued']++;
+      if (quietMinutes(task, now)) counts.quiet++;
+    }
+    return counts;
   }
 
   // 没有可用的当前对话时，右栏等待宿主；只有全局工作台默认选历史。
@@ -459,7 +481,7 @@
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = { isLiveTask, isActiveTask, taskDuration, isRunningEvent, eventClock,
-      eventDuration, eventKey, groupTimeline, stepStats, pageTimeline, clipPinned, TIMELINE_PAGE,
+      eventDuration, taskOverview, quietMinutes, waitsForDeps, isPendingTask, eventKey, groupTimeline, stepStats, pageTimeline, clipPinned, TIMELINE_PAGE,
       updateLabels, updateNotice, defaultSelection, parseMarkdown, stripMarkdown, markdownLinkTarget };
     return;
   }
@@ -474,7 +496,7 @@
   const codeLanguages = { js: 'JavaScript', javascript: 'JavaScript', ts: 'TypeScript', typescript: 'TypeScript',
     pwsh: 'PowerShell', ps1: 'PowerShell', powershell: 'PowerShell', py: 'Python', python: 'Python',
     sh: 'Shell', bash: 'Bash', json: 'JSON', html: 'HTML', css: 'CSS', sql: 'SQL', md: 'Markdown',
-    text: '纯文本', txt: '纯文本', plaintext: '纯文本' };
+    text: '', txt: '', plaintext: '' };
   function renderInline(parent, nodes, state) {
     for (const node of nodes) {
       const { type, text, children, url } = node;
@@ -484,7 +506,7 @@
         let n;
         if (type === 'image') {
           // 保留替代文字，不下载图片，也不把图片 URL 放进 DOM。
-          n = el('span', 'md-image-ref', '图片：' + (inlinePlain(children) || '未命名'));
+          n = el('span', 'md-image-ref', t('md.imageRef', { alt: inlinePlain(children) || t('md.unnamedImage') }));
         } else if (type === 'link') {
           const dest = markdownLinkTarget(url);
           if (dest?.href) {
@@ -499,7 +521,7 @@
             n = el('button', 'md-file-ref', inlinePlain(children) || dest.path);
             n.type = 'button';
             n.title = dest.path;
-            n.setAttribute('aria-label', '复制路径：' + dest.path);
+            n.setAttribute('aria-label', t('md.copyPathAria', { path: dest.path }));
             n.onclick = () => state.options.onCopyPath?.(dest.path);
           } else n = el('span', dest?.path ? 'md-file-ref' : '');
           if (!n.textContent) {
@@ -517,14 +539,13 @@
   function renderBlock(block, state) {
     if (block.type === 'code') {
       const code = el('div', 'code-block'), head = el('div', 'code-head');
-      const lang = (Object.hasOwn(codeLanguages, block.lang.toLowerCase()) && codeLanguages[block.lang.toLowerCase()]) ||
-        block.lang || '纯文本';
+      const lang = (Object.hasOwn(codeLanguages, block.lang.toLowerCase()) ? codeLanguages[block.lang.toLowerCase()] : block.lang) || t('md.plainText');
       const pre = el('pre');
       pre.append(el('code', '', block.text));
       pre.tabIndex = 0;
-      pre.setAttribute('aria-label', lang + '代码');
+      pre.setAttribute('aria-label', t('md.codeAria', { lang }));
       head.append(el('span', 'code-lang', lang));
-      const copy = el('button', 'event-copy', '复制代码');
+      const copy = el('button', 'event-copy', t('md.copyCode'));
       copy.type = 'button';
       copy.disabled = !state.options.onCopyCode;
       copy.onclick = () => state.options.onCopyCode?.(block.text);
@@ -537,7 +558,7 @@
       const head = el('thead'), body = el('tbody');
       wrap.tabIndex = 0;
       wrap.setAttribute('role', 'region');
-      wrap.setAttribute('aria-label', '数据表格');
+      wrap.setAttribute('aria-label', t('md.tableAria'));
       const row = (cells, tag) => {
         const tr = el('tr');
         cells.forEach((content, i) => {
@@ -563,7 +584,7 @@
         else {
           const check = el('input', 'md-check');
           Object.assign(check, { type: 'checkbox', checked: item.checked, disabled: true });
-          check.setAttribute('aria-label', item.checked ? '已完成' : '未完成');
+          check.setAttribute('aria-label', item.checked ? t('md.taskDone') : t('md.taskTodo'));
           const content = el('div', 'md-task-body');
           content.append(...item.children.map((b) => renderBlock(b, state)));
           li.append(check, content);
@@ -710,15 +731,15 @@
     if (prefix) trigger.append(el('span', 'select-prefix', prefix));
     trigger.append(current, arrow);
     const menu = el('div', 'ui-overlay select-menu'), search = el('input', 'select-search'),
-      list = el('div', 'select-options'), empty = el('p', 'select-empty', '没有匹配的选项');
+      list = el('div', 'select-options'), empty = el('p', 'select-empty', t('common.noMatchOption'));
     list.id = 'select-list-' + ++selectId;
     list.setAttribute('role', 'listbox');
     list.setAttribute('aria-label', label);
     trigger.setAttribute('aria-controls', list.id);
     search.type = 'search';
-    search.placeholder = '搜索选项…';
+    search.placeholder = t('common.searchOptions');
     search.setAttribute('role', 'combobox');
-    search.setAttribute('aria-label', '搜索' + label);
+    search.setAttribute('aria-label', t('common.searchField', { label }));
     search.setAttribute('aria-autocomplete', 'list');
     search.setAttribute('aria-expanded', 'true');
     search.setAttribute('aria-controls', list.id);
@@ -727,7 +748,7 @@
     let all = options, visible = [], index = 0;
     value = String(value);
     function paintValue() {
-      const text = all.find((o) => String(o.value) === value)?.label ?? '请选择';
+      const text = all.find((o) => String(o.value) === value)?.label ?? t('common.selectOption');
       current.textContent = text;
       trigger.title = text;
     }
@@ -861,7 +882,7 @@
           return row;
         });
         menu.replaceChildren(...rows);
-        menu.setAttribute('aria-label', '操作菜单');
+        menu.setAttribute('aria-label', t('common.actionMenu'));
         const a = anchor.getBoundingClientRect();
         popup.open(anchor, { keyboard, point: keyboard ?
           { x: a.left + 12, y: a.bottom } : { x: e.clientX, y: e.clientY } });
@@ -893,6 +914,6 @@
   window.summonUI = { symbol, createCustomSelect, createContextMenu, createToggleSwitch, isLiveTask,
     isActiveTask, taskDuration, isRunningEvent, eventClock, groupTimeline, stepStats,
     eventKey, pageTimeline, clipPinned, TIMELINE_PAGE, updateLabels, updateNotice, defaultSelection,
-    parseMarkdown, stripMarkdown, renderMarkdown, patchMarkdown,
+    taskOverview, quietMinutes, waitsForDeps, isPendingTask, parseMarkdown, stripMarkdown, renderMarkdown, patchMarkdown,
     closePopup: (restore) => activePopup?.(restore) };
 })();

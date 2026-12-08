@@ -56,7 +56,11 @@
     // preload 提供同源 fetch 封装，自动附带宿主令牌；离线预览用原生 fetch。
     const response = await (window.sidecar?.fetch ? window.sidecar.fetch(url,options) : window.fetch(url,options));
     const data = await response.json();
-    if (!response.ok) throw Error(data.error || '本机调度服务未应答。');
+    // bridge.js 先于词典加载；请求发出时再读取当前语言。
+    if (!response.ok) {
+      const i18n = window.summonI18n;
+      throw Error(i18n.translateSystemError(data.error || i18n.t('error.daemonUnreachable')));
+    }
     return data;
   }
   function schedule(delay) {
@@ -66,7 +70,7 @@
   function nextDelay() {
     if (document.hidden) return 8000;
     if (failures) return Math.min(4000,1500 * 2 ** (failures-1));
-    return latest?.tasks.some(t => ['queued','running','waiting'].includes(t.status)) ? 750 : 2200;
+    return latest?.tasks.some(t => ['queued','running','waiting','approval'].includes(t.status)) ? 750 : 2200;
   }
   async function refresh() {
     clearTimeout(timer);
@@ -130,7 +134,7 @@
     async action(name,payload={}) {
       if (name === 'dispatch' && payload.useCurrentConversation) {
         const {useCurrentConversation:unused,...rest} = payload;
-        if (!conversation.id || rest.parentId !== conversation.id) throw Error('当前对话已切换，请重新打开派发窗口。');
+        if (!conversation.id || rest.parentId !== conversation.id) throw Error(window.summonI18n.t('dispatch.parentSwitched'));
         payload = {...rest,conversation};
       }
       const data = await post('/api/action',{action:name,payload});

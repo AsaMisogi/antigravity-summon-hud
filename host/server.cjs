@@ -73,7 +73,7 @@ function watchCommand(taskId,parentId) {
 function createServer({call=(...args)=>require('../src/client.cjs').call(...args),dir}={}) {
   const server=new sdk.Server({name:'summon-hud',title:'agy召唤符',version},{capabilities:{tools:{}}});
   const spent=new Map();
-  async function invoke(name,args) {
+  async function invoke(name,args,{signal}={}) {
     if(name===PANEL) {
       const parentId = args.hostBinding ? verify(name,args,dir).parent.id : null;
       // 复制链接不登记会话；真正打开右栏时由宿主提供当前对话。
@@ -102,7 +102,8 @@ function createServer({call=(...args)=>require('../src/client.cjs').call(...args
     catch (err) { spent.delete(mark); throw err; }
     // 资料和多任务等待有自己的返回形状，不能套用单任务 report。
     if(name==='codex_wait'){
-      const result=await call('wait',payload,{timeoutMs:payload.timeoutMs});
+      // SDK 的取消通知直接沿 IPC 关闭本次等待，不会取消任务本身。
+      const result=await call('wait',payload,{timeoutMs:payload.timeoutMs,signal});
       return textResult(result.tasks ? result : {...report(result,args),waitSummary:result.waitSummary,
         timedOut:result.timedOut,wakeReason:result.wakeReason});
     }
@@ -113,8 +114,8 @@ function createServer({call=(...args)=>require('../src/client.cjs').call(...args
     return textResult(summary);
   }
   server.setRequestHandler(sdk.ListToolsRequestSchema,async()=>({tools:toolDefs}));
-  server.setRequestHandler(sdk.CallToolRequestSchema,async({params})=>{
-    try {return await invoke(params.name,params.arguments||{});}
+  server.setRequestHandler(sdk.CallToolRequestSchema,async({params},extra)=>{
+    try {return await invoke(params.name,params.arguments||{},extra);}
     catch(e){return {isError:true,content:[{type:'text',text:e.message||'调度失败。'}]};}
   });
   return {server,invoke};

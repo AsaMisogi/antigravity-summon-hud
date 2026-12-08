@@ -38,6 +38,8 @@
   --hud-warn: #f2bd64;
   --hud-bad: #ff8582;
   --hud-info: #72c8eb;
+  --hud-progress: #38d9a9;
+  --hud-progress-bg: color-mix(in srgb, #38d9a9 15%, transparent);
   --hud-ink: var(--hud-text);
   --hud-ease-modern: cubic-bezier(0.16, 1, 0.3, 1);
   --hud-shadow-overlay: 0 22px 52px rgb(0 0 0 / 0.42), 0 4px 16px rgb(0 0 0 / 0.2);
@@ -70,6 +72,8 @@
   --hud-warn: #805909;
   --hud-bad: #aa2a2a;
   --hud-info: #195d80;
+  --hud-progress: #0b8763;
+  --hud-progress-bg: color-mix(in srgb, #0b8763 12%, transparent);
   --hud-shadow-overlay: 0 14px 38px rgb(26 38 60 / 0.16), 0 2px 6px rgb(26 38 60 / 0.08);
   --hud-shadow: 0 1px 3px rgb(0 0 0 / 0.045), 0 4px 14px rgb(0 0 0 / 0.028);
 }
@@ -471,7 +475,8 @@ dialog[open],
   padding: 0 14px 12px;
 }
 .side-head {
-  min-height: 48px;
+  flex: none;
+  min-height: 36px;
   padding: 0 2px;
   align-items: center;
 }
@@ -488,7 +493,7 @@ dialog[open],
 }
 .toolbar {
   gap: 6px;
-  padding-bottom: 8px;
+  padding-bottom: 6px;
 }
 .toolbar > button {
   font-size: 0.8571rem;
@@ -557,7 +562,7 @@ dialog[open],
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
 }
 @media (min-width: 780px) {
   .directory {
@@ -569,6 +574,8 @@ dialog[open],
   font-size: 0.8571rem;
 }
 #tree {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
   padding: 2px 1px 10px;
@@ -881,6 +888,14 @@ details[open] > summary > .chevron {
   border-radius: 8px;
   color: var(--hud-text-muted);
 }
+.kind-progress.subtype-commentary .glyph {
+  color: var(--hud-progress);
+  background: var(--hud-progress-bg);
+}
+.kind-progress.subtype-commentary .event-title strong { color: var(--hud-text); }
+.kind-plan .glyph { color: var(--hud-info); background: color-mix(in srgb, var(--hud-info) 13%, transparent); }
+.kind-question .glyph { color: var(--hud-warn); background: color-mix(in srgb, var(--hud-warn) 13%, transparent); }
+.kind-error .glyph { color: var(--hud-bad); background: color-mix(in srgb, var(--hud-bad) 13%, transparent); }
 .kind-message .glyph {
   color: var(--hud-accent-text);
   background: var(--hud-selected-bg);
@@ -971,7 +986,7 @@ details[open] > summary > .chevron {
   max-height: 240px;
 }
 .output-text:empty::before {
-  content: '暂无输出';
+  content: attr(data-empty);
   color: var(--hud-text-muted);
 }
 /* 任务说明像一张便签：预览留三行；展开后只滚动气泡内部，正文和复制使用同一份原文。 */
@@ -1377,19 +1392,118 @@ dialog::backdrop {
   width: min(100%, 340px);
   text-align: center;
 }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 .current-conversation {
-  display: grid;
-  justify-items: start;
-  gap: 6px;
-  padding: 12px;
-  margin-bottom: 8px;
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 8px;
+  min-height: 42px;
+  padding: 5px 7px 5px 10px;
+  margin-bottom: 3px;
   border: 1px solid var(--hud-line);
-  border-radius: 12px;
+  border-radius: 9px;
   background: var(--hud-panel);
 }
-.current-conversation p { color: var(--hud-text-muted); overflow-wrap: anywhere; }
-.current-conversation button { margin-top: 4px; min-height: 44px; }
-#tree-empty[data-mode='no-history'] { background: none; border: 0; padding: 4px 0; box-shadow: none; }
+.current-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--hud-text-muted);
+}
+.current-conversation[data-ready] .current-dot { background: var(--hud-good); }
+.current-conversation p {
+  flex: 1;
+  color: var(--hud-text-muted);
+  font-size: .9rem;
+  line-height: 1.25;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.current-conversation[data-ready] p {
+  color: var(--hud-text);
+  white-space: nowrap;
+  display: block;
+  text-overflow: ellipsis;
+}
+.current-conversation .primary {
+  flex: none;
+  min-height: 28px;
+  font-size: .88rem;
+  padding: 3px 8px;
+  white-space: nowrap;
+}
+#overview {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  padding: 0 0 6px;
+}
+/* 数字与操作共享换行，英文较长时不会额外挤占整行。 */
+.overview-counts, .overview-actions { display: contents; }
+.overview-actions button:first-child:not([hidden]),
+.overview-actions button[hidden] + button { margin-inline-start: auto; }
+.overview-chip, .overview-actions button {
+  white-space: nowrap;
+  font-size: .8rem;
+  border-radius: 99px;
+  padding: 2px 7px;
+}
+.overview-chip { color: var(--hud-text-muted); background: var(--hud-chip-bg); font-variant-numeric: tabular-nums; }
+.overview-running { color: var(--hud-info); }
+.overview-chip.overview-waiting, .overview-actions .overview-waiting {
+  color: var(--hud-warn);
+  background: color-mix(in srgb, var(--hud-warn) 12%, transparent);
+}
+.overview-actions button { min-height: 24px; }
+.task-quiet { color: var(--hud-text-muted); font-size: .8rem; }
+.task-row .task-quiet { grid-column: 1 / -1; }
+.context-jump { color: var(--hud-accent-text); }
+.task-context-tags .context-jump {
+  max-width: min(100%, 26ch);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#tree:empty { flex: 0; padding: 0; }
+#tree-empty:has(.skeleton) { border: 0; box-shadow: none; background: none; padding: 4px 0; }
+.skeleton { display: grid; gap: 10px; padding: 10px 8px; animation: hud-skeleton-breathe 2s ease-in-out infinite; }
+.skeleton i { display: block; height: 9px; border-radius: 5px; background: var(--hud-input-bg); }
+.skeleton i:nth-child(2) { width: 72%; }
+.skeleton i:nth-child(3) { width: 45%; }
+@keyframes hud-skeleton-breathe { 50% { opacity: .55; } }
+
+/* 保留正文的对比度，只让一笔细流光在运行中的摘要下划过。 */
+.animate-shimmer-text { position: relative; overflow: hidden; }
+.animate-shimmer-text::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent 15%, var(--hud-info) 50%, transparent 85%);
+  opacity: 0;
+  pointer-events: none;
+  animation: hud-live-shimmer 3s linear infinite;
+}
+@keyframes hud-live-shimmer {
+  0%, 15% { transform: translateX(-75%); opacity: 0; }
+  40% { opacity: .65; }
+  65%, 100% { transform: translateX(75%); opacity: 0; }
+}
+#tree-empty[data-mode^='no-history:'] { background: none; border: 0; padding: 4px 0; box-shadow: none; }
 .welcome {
   padding: 22px 20px;
 }
@@ -1402,7 +1516,7 @@ dialog::backdrop {
   line-height: 1.65;
   text-wrap: pretty;
 }
-#tree-empty[data-mode='filtered'] h2 {
+#tree-empty[data-mode^='filtered:'] h2 {
   margin-bottom: 10px;
 }
 .aside-msg {
@@ -1776,6 +1890,8 @@ dialog::backdrop {
   .crumb {
     min-height: 40px;
   }
+  #task-actions { flex: 0 1 auto; flex-wrap: wrap; justify-content: flex-end; }
+  #back { flex: none; }
   #stage {
     padding-inline: 10px;
   }
@@ -1799,6 +1915,17 @@ dialog::backdrop {
   #quota-btn { padding-inline: 6px; }
   #limits { gap: 8px; }
   #limits .meter + .meter::before { left: -4px; }
+}
+/* 极矮面板让工具区可滚动，至少留一块空间给真正的历史列表。 */
+@media (max-height: 470px) {
+  .directory { padding-bottom: 6px; }
+  .side-head { min-height: 30px; }
+  .tools { max-height: max(36px, calc(100dvh - 260px)); overflow-y: auto; }
+  #tree:not(:empty) { min-height: 48px; }
+}
+@media (max-height: 375px) {
+  /* 首屏停在视图分段之后，滚动工具区才露出下面的日期与排序。 */
+  .tools { max-height: min(5.35rem, max(36px, calc(100dvh - 260px))); }
 }
 /* 禁用不靠整控件降透明度：标签与图标都保持可读。 */
 .hud-shell button:disabled {
