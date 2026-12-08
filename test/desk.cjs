@@ -474,6 +474,8 @@ test('登记后的四次标题同步防抖，真实标题和定位词互不覆�
   title = '反重力自动命名';
   ctx.mock.timers.tick(4000);
   await pump();
+  assert.deepEqual(h.desk.store.parents(),[],'异步同步标题也不能让空会话入库');
+  await h.call('publishContext',{parentId:'p',title:'标题测试',content:'首条资料'});
   const state = await h.call('snapshot');
   assert.deepEqual([state.parents[0].title,state.parents[0].locateText,state.parents[0].titleSource,state.parents[0].titleSyncedAt],
     ['反重力自动命名','最早能搜索的原话','antigravity',5000]);
@@ -494,6 +496,7 @@ test('周期刷新只在有活跃客户端时执行；手动同步按父 ID 定�
     fetches.push(ids); return {titles:{p:'手动标题'},ok:true,endpointReady:true};
   }});
   await h.setup(1,'p','other');
+  for (const parentId of ['p','other']) await h.call('publishContext',{parentId,title:'标题测试',content:'首条资料'});
   ctx.mock.timers.tick(45000);
   assert.deepEqual(fetches,[]);
   const manual = await h.call('syncTitles',{parentId:'p'});
@@ -505,6 +508,88 @@ test('周期刷新只在有活跃客户端时执行；手动同步按父 ID 定�
   assert.deepEqual(new Set(fetches[1]),new Set(['p','other']));
   assert.equal((await h.call('snapshot')).connection.antigravity.titleSyncOk,true);
   await assert.rejects(h.call('syncTitles',{parentId:'foreign'}),/未找到父会话/);
+});
+
+test('空历史保留在库中但不进目录；首条任务或资料遇到 SQLite 写入错误时一起回滚', async ctx => {
+  const h=harness(ctx), legacy={id:'old-empty',title:'反重力会话 · old-empt',createdAt:Date.now()};
+  h.desk.store.parent(legacy);
+  await h.restart();
+  const store=h.desk.store;
+  await h.call('noteParent',{id:'old-empty',title:'仅内存标题'});
+  await h.call('noteParent',{id:'hint-only',cwd:h.dir});
+  assert.deepEqual(store.parents(),[legacy]);
+  assert.deepEqual((await h.call('snapshot')).parents,[]);
+  assert.deepEqual(await h.call('listContext',{parentId:'hint-only'}),[]);
+  await h.call('registerParent',{id:'fresh-task',cwd:h.dir});
+  await h.call('registerParent',{id:'fresh-note',cwd:h.dir});
+  await assert.rejects(h.call('dispatch',{parentId:'fresh-task',prompt:' '}),/请填写/);
+  await assert.rejects(h.call('publishContext',{parentId:'fresh-note',title:'空',content:''}),/资料内容/);
+  assert.deepEqual(store.parents(),[legacy]);
+  for (const [table, action, payload] of [
+    ['events','dispatch',{parentId:'fresh-task',prompt:'第一单'}],
+    ['context_items','publishContext',{parentId:'fresh-note',title:'规划',content:'第一份资料'}]
+  ]) {
+    store.db.exec(`CREATE TRIGGER reject_first BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT,'fixture rollback'); END`);
+    await assert.rejects(h.call(action,payload),/fixture rollback/);
+    store.db.exec('DROP TRIGGER reject_first');
+    assert.deepEqual(store.parents(),[legacy]);
+    assert.deepEqual(store.tasks(),[]);
+    assert.deepEqual(store.contexts(payload.parentId),[]);
+    assert.deepEqual((await h.call('snapshot')).parents,[]);
+  }
+  const t=await h.call('dispatch',{parentId:'fresh-task',prompt:'第一单'});
+  await h.call('publishContext',{parentId:'fresh-note',title:'规划',content:'第一份资料'});
+  assert.equal(store.events(t.id)[0].text,'第一单');
+  const state=await h.call('snapshot');
+  assert.deepEqual(state.parents.map(p=>[p.id,p.taskCount,p.contextCount]).sort(),[['fresh-note',0,1],['fresh-task',1,0]]);
+  assert.equal(store.parents().length,3);
+});
+
+test('从宿主只读索引核对两个新对话；阻止子代理、串会话和多根目录猜测', async ctx => {
+  const fs=require('node:fs'), {randomUUID}=require('node:crypto'), {DatabaseSync}=require('node:sqlite');
+  const {pathToFileURL}=require('node:url'), {readConversation}=require('../src/antigravity-conversations.cjs');
+  let file;
+  const h=harness(ctx,{conversationReader:id=>readConversation(id,file)});
+  file=path.join(h.dir,'conversation_summaries.db');
+  const projectA=path.join(h.dir,'工程 A'), projectB=path.join(h.dir,'工程 B');
+  for (const dir of [projectA,projectB]) fs.mkdirSync(dir);
+  const A=randomUUID(), B=randomUUID(), child=randomUUID();
+  const db=new DatabaseSync(file);
+  db.exec('CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER)');
+  const insert=db.prepare('INSERT INTO conversation_summaries VALUES(?,?,?,?,?)');
+  insert.run(A,'新对话 A',JSON.stringify([pathToFileURL(projectA).href]),'',0);
+  insert.run(B,'新对话 B',JSON.stringify([pathToFileURL(projectA).href,pathToFileURL(projectB).href]),'',0);
+  insert.run(child,'子代理','[]',A,1);
+  db.close();
+  await h.call('registerParent',{id:'old',cwd:h.dir});
+  const old=await h.call('dispatch',{parentId:'old',prompt:'其他对话任务'});
+  const a={id:A,workspaceUris:[pathToFileURL(projectB).href]}, b={id:B};
+  assert.equal((await h.call('snapshot',{conversation:{id:null}})).currentConversationStatus,'no_conversation');
+  assert.equal((await h.call('snapshot',{conversation:{id:randomUUID()}})).currentConversationStatus,'unverified');
+  await assert.rejects(h.call('registerParent',{id:randomUUID(),verifyHost:true,writes:true}),/尚未确认/);
+  await h.call('registerParent',{id:randomUUID(),verifyHost:true,writes:true,nestingDepth:0});
+  assert.equal((await h.call('snapshot',{conversation:{id:child}})).currentConversationStatus,'subagent');
+  await assert.rejects(h.call('registerParent',{id:child,verifyHost:true}),/子代理/);
+  await assert.rejects(h.call('registerParent',{id:child,depth:1}),/子代理/);
+  await assert.rejects(h.call('dispatch',{parentId:child,conversation:{id:child},prompt:'不能派单'}),/子代理/);
+  const opening=await h.call('snapshot',{conversation:a});
+  assert.equal(opening.currentParent.id,A);
+  assert.deepEqual(opening.currentParent.workspacePaths,[projectA]);
+  assert.equal(opening.detailTaskId,null);
+  assert.deepEqual(opening.parents.map(p=>p.id),['old']);
+  assert.equal((await h.call('snapshot',{taskId:old.id})).currentParent,null);
+  assert.deepEqual(h.desk.store.parents().map(p=>p.id),['old']);
+  await assert.rejects(h.call('dispatch',{parentId:'old',conversation:a,prompt:'串会话'}),/无法确认/);
+  await assert.rejects(h.call('dispatch',{parentId:B,conversation:b,prompt:'猜目录'}),/多个工作区/);
+  await assert.rejects(h.call('agentDispatch',{parentId:B,workspaceRoot:projectA,prompt:'代替用户选目录'}),/多个工作区/);
+  const ta=await h.call('dispatch',{parentId:A,conversation:a,prompt:'A 的第一单'});
+  const tb=await h.call('dispatch',{parentId:B,conversation:b,workspaceRoot:projectB,prompt:'B 的第一单'});
+  assert.deepEqual([ta.parentId,ta.cwd,tb.parentId,tb.cwd],[A,projectA,B,projectB]);
+  const final=await h.call('snapshot',{conversation:b});
+  assert.equal(final.detailTaskId,tb.id);
+  assert.equal(final.currentParent.taskCount,1);
+  assert.deepEqual(new Set(final.parents.map(p=>p.id)),new Set(['old',A,B]));
+  assert.equal((await h.call('snapshot',{conversation:a,since:final.revision,currentKey:final.currentKey})).currentParent.id,A);
 });
 
 test('HUD 安全探活不杀轮次；强制重连先中断旧轮并在握手后调度', async ctx => {
@@ -803,6 +888,7 @@ test('按最长项目根、普通目录和无项目分组；最近有任务动�
   config('outer','外层',root); config('inner','子项目',sub); config('internal','内部',x,{sidecar:false});
   for(const [id,cwd,roots] of [['p',x,[sub]],['x',x,[]],['y',y,[]],['none','',[]]])
     await h.call('registerParent',{id,cwd,workspacePaths:roots});
+  for(const parentId of ['x','y','none']) await h.call('publishContext',{parentId,title:'保留分组',content:'只有资料'});
   const id=await h.dispatch('p','测试摘要'); await pump();
   const turn=h.wire.turns[0];
   h.wire.event(turn,{type:'item',kind:'progress',itemId:'m',text:'进展\n  '+ '好'.repeat(180)});

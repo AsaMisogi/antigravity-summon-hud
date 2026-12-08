@@ -5,16 +5,15 @@ const crypto = require('node:crypto');
 const { dataDir } = require('../src/paths.cjs');
 
 const {workspacePaths} = require('../src/projects.cjs');
+const {uuid,isSubagent,SUBAGENT} = require('../src/antigravity-conversations.cjs');
 
 const AGENT_TOOLS = Object.freeze({
   codex_dispatch: 'agentDispatch', codex_status: 'get', codex_wait: 'wait',
   codex_reply: 'agentReply', codex_cancel: 'cancel',
   codex_context_publish: 'publishContext', codex_context_list: 'listContext'
 });
-const APP_TOOL = 'summon_panel_action';
 const PANEL = 'open_summon_panel';
 const SERVER = /^summon[-_]hud_desk$/;
-const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const ttl = 15 * 60 * 1000; // 给宿主的 MCP 人工确认留出时间。
 
 // 所有进程读取同一个安装用户私有的随机密钥。先写完整临时文件再原子建硬链接，
@@ -49,15 +48,18 @@ function withoutBinding(args) {
 function signature(dir, envelope, args) {
   return crypto.createHmac('sha256', key(dir)).update(envelope).update('\n').update(canonical(withoutBinding(args))).digest('base64url');
 }
-function parentOf(hook, captureTitle = true) {
+function parentOf(hook) {
   if (!uuid.test(hook.conversationId || '')) throw Error('反重力没有提供有效的当前会话 ID。');
   // 签名同时覆盖宿主交付的多根工作区，跨进程登记时不再猜测归属。
   const roots = workspacePaths(hook.workspacePaths);
-  const cwd = workspacePaths([hook.cwd])[0] || roots[0];
+  const cwd = workspacePaths([hook.cwd])[0];
   // 只用宿主主动交付的输入：登记时保留原文，定位词只取首个非空行。
-  const lastUserInput = captureTitle && typeof hook.lastUserInput === 'string' ? hook.lastUserInput : undefined;
+  const lastUserInput = typeof hook.lastUserInput === 'string' ? hook.lastUserInput : undefined;
   const locateText = lastUserInput?.split(/\r\n?|\n/).find(x => x.trim())?.trim().slice(0,80) || '';
+  const depths = [hook.nestingDepth,hook.depth].filter(n => Number.isSafeInteger(n) && n >= 0);
   return {id:hook.conversationId, cwd:cwd || '', workspacePaths:roots, locateText,
+    ...(hook.parentConversationId ? {parentConversationId:hook.parentConversationId} : {}),
+    ...(depths.length ? {nestingDepth:Math.max(...depths)} : {}),
     lastUserInput, ...(locateText ? {title:locateText} : {})};
 }
 // 语言服务凭证只在两个受信进程发出本地 IPC 时读取，不进入可解码的签名信封。
@@ -67,6 +69,7 @@ function registration(parent, env = process.env) {
 }
 function issue(hook, tool, args, dir = dataDir(), now = Date.now()) {
   // MCP 补登记只需要短定位词；不把完整用户输入带进工具调用或撑大令牌。
+  if (tool !== PANEL && isSubagent(hook)) throw Error(SUBAGENT);
   const {lastUserInput: unused, ...parent} = parentOf(hook);
   const data = {parent, tool, id:hook.toolCall.id || crypto.randomUUID(), issued:now};
   const envelope = Buffer.from(JSON.stringify(data)).toString('base64url');
@@ -99,4 +102,4 @@ function targetOf(call) {
   const m = /^mcp_summon[-_]hud_desk_(.+)$/.exec(name);
   return m ? {name:m[1],args:call.args || {},lazy:false} : null;
 }
-module.exports = {AGENT_TOOLS,APP_TOOL,PANEL,uuid,issue,verify,withoutBinding,parentOf,registration,targetOf};
+module.exports = {AGENT_TOOLS,PANEL,issue,verify,withoutBinding,parentOf,registration,targetOf};

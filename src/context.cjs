@@ -43,6 +43,15 @@ class ContextBoard {
 
   // 调用者负责事务：自动发布和最终任务状态一起落盘，订阅者不会读到一半的结果。
   write(parentId, p, sourceTaskId = null, modelNote = false) {
+    return this.insert(this.prepare(parentId,p,sourceTaskId,modelNote));
+  }
+
+  insert(row) {
+    this.store.putContext(row);
+    return view(row,true);
+  }
+
+  prepare(parentId, p, sourceTaskId = null, modelNote = false) {
     const key = keyOf(p.key), kind = p.kind ?? 'note';
     const title = typeof p.title === 'string' ? p.title.trim() : '';
     const {content,tags = []} = p;
@@ -59,11 +68,9 @@ class ContextBoard {
     if (!previous && this.store.contextCount(parentId) >= 100)
       throw new ContextInputError('本父会话资料板已满（100 条）；请先删除旧资料。');
     const now = Date.now();
-    const row = {id:previous?.id ?? randomUUID(),parent_id:parentId,key,kind,title,content,
+    return {id:previous?.id ?? randomUUID(),parent_id:parentId,key,kind,title,content,
       source_task_id:sourceTaskId,tags:JSON.stringify([...new Set(tags.map(tag => tag.trim()))]),
       created_at:previous?.created_at ?? now,updated_at:now};
-    this.store.putContext(row);
-    return view(row,true);
   }
 }
 module.exports = {ContextBoard,ContextInputError,ids,keyOf};

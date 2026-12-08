@@ -52,7 +52,8 @@ class Projects {
         match = { projectKey:'project:'+proj.id, projectId:proj.id, projectName:proj.name, projectRoot:root };
     }
     if (match) return match;
-    const cwd = parent.cwd;
+    const roots = workspacePaths(parent.workspacePaths);
+    const cwd = parent.cwd || (roots.length === 1 ? roots[0] : '');
     if (cwd && path.isAbsolute(cwd) && !within(normalized(privateRoot),normalized(cwd)) && fs.statSync(cwd,{throwIfNoEntry:false})?.isDirectory())
       return {projectKey:'cwd:'+normalized(cwd),projectId:null,projectName:path.basename(cwd)||cwd,projectRoot:cwd};
     return {projectKey:'__no_project__',projectId:null,projectName:'无项目',projectRoot:''};

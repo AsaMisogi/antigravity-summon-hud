@@ -88,14 +88,14 @@ time,
 .aside-msg {
   color: var(--muted);
 }
-button, input, textarea {
+button, input, select, textarea {
   font: inherit;
   color: inherit;
 }
 button, summary {
   cursor: pointer;
 }
-button, input, textarea {
+button, input, select, textarea {
   border: 0;
   border-radius: 8px;
   background: var(--soft);
@@ -116,6 +116,7 @@ button:disabled {
 }
 button:focus-visible,
 input:focus-visible,
+select:focus-visible,
 summary:focus-visible,
 textarea:focus-visible {
   outline: 2px solid var(--focus-ring);
@@ -1160,6 +1161,8 @@ details[open] > summary > .chevron {
 .field textarea {
   min-height: 85px;
 }
+.field select { width: 100%; min-height: 38px; }
+.workspace-path { margin: -7px 0 13px; overflow-wrap: anywhere; font-size: .9286rem; }
 .disclosure {
   margin: 12px 0;
 }
@@ -1224,6 +1227,19 @@ dialog::backdrop {
   width: min(100%, 340px);
   text-align: center;
 }
+.current-conversation {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  padding: 12px;
+  margin-bottom: 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-panel);
+}
+.current-conversation p { color: var(--muted); overflow-wrap: anywhere; }
+.current-conversation button { margin-top: 4px; min-height: 44px; }
+#tree-empty[data-mode='no-history'] { background: none; border: 0; padding: 4px 0; box-shadow: none; }
 .welcome {
   padding: 22px 20px;
 }

@@ -102,8 +102,13 @@
     </section>
     <div class="layout directory-open" id="layout">
       <aside class="directory" aria-label="会话目录">
+        <section id="current-conversation" class="current-conversation" aria-labelledby="current-conversation-title" hidden>
+          <h2 id="current-conversation-title">当前对话</h2>
+          <p id="current-conversation-description"></p>
+          <button id="dispatch-current" class="primary" type="button" hidden></button>
+        </section>
         <div class="side-head">
-          <h1>会话目录</h1>
+          <h1>历史目录</h1>
           <span id="parent-count"></span>
         </div>
         <!-- 搜索独立；视图分段和两个等宽下拉各占一行，窄栏不压缩选项文字。 -->

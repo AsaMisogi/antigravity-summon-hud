@@ -154,6 +154,7 @@
   function update(s) {
     if (!s || typeof s !== 'object' || s.unchanged) return;
     const first = !received;
+    const previousContext = state.currentKey;
     received = true;
     Object.assign(state, s);
     if (s.uiPrefs && JSON.stringify(s.uiPrefs) !== lastRemote) {
@@ -165,37 +166,22 @@
       const t = state.tasks.find((t) => t.id === id);
       if (!t || !active(t) || t.stopRequested) stopping.delete(id);
     }
-    if (s.focusParentId && state.parents?.some((p) => p.id === s.focusParentId)) {
-      parentId = s.focusParentId;
-      const own = state.tasks
-        .filter((t) => t.parentId === parentId)
-        .sort((a, b) => (date(b.updatedAt) || 0) - (date(a.updatedAt) || 0));
-      taskId = own[0]?.id || null;
-      manualPick = true;
-      toggleDirectory(!taskId);
-      if (taskId && state.detailTaskId !== taskId) requestDetail(taskId);
-    }
-    if (!state.parents?.some((p) => p.id === parentId)) {
-      const selected = state.tasks.find((t) => t.id === state.detailTaskId) || state.tasks[0];
-      parentId = selected?.parentId || state.parents[0]?.id || null;
-      taskId = selected?.id || null;
+    const current = state.currentParent, inConversation = state.currentConversationStatus != null;
+    if (previousContext !== state.currentKey) manualPick = false;
+    const validSelection = parentId && (parentId === current?.id || state.parents.some(p => p.id === parentId));
+    if (!validSelection || (inConversation && !manualPick)) {
+      ({parentId,taskId} = ui.defaultSelection(state));
     }
     if (taskId && !state.tasks.some((t) => t.id === taskId)) taskId = null;
-    if (!manualPick && !taskId && state.detailTaskId) {
-      const t = state.tasks.find((t) => t.id === state.detailTaskId);
-      if (t) {
-        parentId = t.parentId;
-        taskId = t.id;
-      }
-    }
     if (!taskId) toggleDirectory(true);
     render(true);
-    if (first && taskId && taskId !== state.detailTaskId) requestDetail(taskId);
+    if ((first || previousContext !== state.currentKey) && taskId && taskId !== state.detailTaskId) requestDetail(taskId);
   }
   function connection(on) {
     const becameReady = on && !connected;
     connected = !!on;
     renderConnection();
+    renderCurrentConversation();
     renderSettings();
     if (!received) render();
     if (connected && Object.keys(patch).length) savePrefsSoon();
@@ -224,8 +210,9 @@
     put(button, caption);
   }
   function render(fromSnapshot = false) {
-    const p = state.parents?.find((p) => p.id === parentId),
+    const p = state.currentParent?.id === parentId ? state.currentParent : state.parents.find((p) => p.id === parentId),
       t = state.tasks?.find((t) => t.id === taskId);
+    renderCurrentConversation();
     renderTree();
     renderLimits();
     renderMain(p, t, fromSnapshot);
@@ -234,6 +221,24 @@
     renderSettings();
     tick();
   }
+  function renderCurrentConversation() {
+    const status = state.currentConversationStatus, p = state.currentParent;
+    $('current-conversation').hidden = status == null;
+    if (status == null) return;
+    const hint = p ? [p.titleSource !== 'fallback' ? p.title : p.projectName !== '无项目' ? p.projectName : '',
+      p.taskCount ? `${p.taskCount} 个任务` : '尚未有任务'].filter(Boolean).join(' · ') : {
+      no_conversation: '先在这条对话里发送一条消息，再来派任务。',
+      unverified: '正在等反重力确认当前对话。确认后就能派任务。',
+      workspace_pending: '正在读取当前对话的工作目录。',
+      subagent: '请回到父会话派任务。',
+    }[status];
+    put($('current-conversation-description'),hint);
+    const action = $('dispatch-current');
+    action.hidden = !p;
+    action.disabled = !connected;
+    put(action,p?.taskCount ? '在当前对话派任务' : '派发第一单');
+  }
+  $('dispatch-current').onclick = () => dispatch(state.currentParent,true);
 
   // 目录的持久状态与临时搜索分开。写入合并发送；旧服务不认识偏好时仍可本地使用。
   const prefs = {
@@ -451,7 +456,8 @@
     const noParents = state.parents.length === 0;
     $('directory-tools').hidden = noParents;
     if (noParents) $('search').value = '';
-    document.querySelector('.directory').classList.toggle('first-use', noParents && received);
+    const inConversation = state.currentConversationStatus != null;
+    document.querySelector('.directory').classList.toggle('first-use', noParents && received && !inConversation);
     const q = $('search').value.trim().toLowerCase(),
       now = new Date(),
       today = dayKey(now),
@@ -645,7 +651,7 @@
       empty.id = 'tree-empty';
       $('tree').after(empty);
     }
-    const k = state.parents.length ? 'filtered' : received ? 'new' : 'load';
+    const k = state.parents.length ? 'filtered' : inConversation ? 'no-history' : received ? 'new' : 'load';
     if (empty.dataset.mode !== k) {
       empty.dataset.mode = k;
       if (k === 'filtered')
@@ -653,6 +659,7 @@
           el('h2', '', '没有匹配的会话'),
           btn('清除筛选', 'outline', clearFilters),
         );
+      else if (k === 'no-history') empty.replaceChildren(el('p', 'hint', '已派任务或有协作资料的会话会出现在这里。'));
       else empty.replaceChildren(welcome());
     }
   }
@@ -1834,7 +1841,7 @@
       identity = el('div', 'release-identity'), links = el('div', 'about-links');
     about.setAttribute('aria-label', '关于 agy召唤符');
     const commit = panelMeta?.commit;
-    identity.append(el('span', 'release-version', 'v' + (panelMeta?.version || '2.1.0')));
+    if (panelMeta?.version) identity.append(el('span', 'release-version', 'v' + panelMeta.version));
     if (commit) identity.append(el('code', 'release-commit', commit.slice(0, 8)));
     brand.append(el('h2', '', 'agy召唤符'), identity);
     links.append(aboutLink('朝禊ASOGI', 'https://space.bilibili.com/315312'),
@@ -1924,7 +1931,7 @@
       release.paint();
     };
   }
-  function dispatch(parent) {
+  function dispatch(parent, current = parent?.id === state.currentParent?.id) {
     if (!parent) return;
     const form = el('form'),
       prompt = el('textarea'),
@@ -1938,10 +1945,31 @@
     prompt.value = drafts.get('new:' + parent.id) || '';
     prompt.addEventListener('input', () => drafts.set('new:' + parent.id, prompt.value));
     form.append(
-      el('p', 'form-context', '父会话：' + (parent.title || parent.id)),
+      el('p', 'form-context', (current ? '当前对话：' : '父会话：') + (parent.title || parent.id)),
       field('任务标题（选填）', title),
       field('任务说明', prompt),
     );
+    let workspace;
+    if (!parent.cwd && parent.workspacePaths?.length > 1) {
+      workspace = el('select');
+      workspace.required = true;
+      const placeholder = el('option','','请选择目录');
+      placeholder.value = '';
+      workspace.append(placeholder);
+      for (const root of parent.workspacePaths) {
+        const leaf = root.split(/[\\/]/).filter(Boolean).at(-1);
+        const option = el('option','',leaf && leaf !== root ? `${leaf} — ${root}` : root);
+        option.value = root;
+        workspace.append(option);
+      }
+      const selectedPath = el('p','hint workspace-path');
+      selectedPath.hidden = true;
+      workspace.addEventListener('change',()=>{
+        put(selectedPath,workspace.value);
+        selectedPath.hidden = !workspace.value;
+      });
+      form.append(field('本次任务的工作目录',workspace),selectedPath);
+    }
     details.append(el('summary', '', '本次任务设置'));
     const controls = config(details, state.settings || {}, false);
     const siblings = state.tasks.filter((task) => task.parentId === parent.id);
@@ -1972,8 +2000,10 @@
     collaboration.addEventListener('toggle', loadContexts);
     form.append(details, collaboration);
     submitForm(form, '派发给 Codex', async () => {
+      if (current && state.currentParent?.id !== parent.id) throw Error('当前对话已切换，请重新打开派发窗口。');
       const res = await act('dispatch', {
         parentId: parent.id, prompt: prompt.value, ...(title.value.trim() ? { title: title.value.trim() } : {}),
+        ...(current ? {useCurrentConversation:true} : {}), ...(workspace ? {workspaceRoot:workspace.value} : {}),
         ...controls.read(), contextIds: selected(), fromTaskIds: from.read(), dependsOn: dependencies.read(),
         publishKey: publishKey.value.trim() || null,
       });

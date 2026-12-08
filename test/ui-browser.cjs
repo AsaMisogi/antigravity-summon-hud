@@ -13,6 +13,160 @@ try {
   if (e.code !== 'MODULE_NOT_FOUND') throw e;
 }
 const root = path.join(__dirname, '..', 'ui');
+const browserOptions = {skip:!chromium && '设置 PLAYWRIGHT_PATH 或提供 Playwright 后运行'};
+const captureDir = () => {
+  const dir=process.env.UI_CAPTURE_DIR || path.join(os.tmpdir(),'summon-hud-ui');
+  fs.mkdirSync(dir,{recursive:true});
+  return dir;
+};
+
+test('聊天启动卡：真实 MCP Apps 握手、随宿主切主题，只在点击时打开 Sidecar',browserOptions,async t=>{
+  const {renderResource,SIDECAR_URI}=require('../host/resource.cjs');
+  const server=http.createServer((req,res)=>{
+    res.setHeader('content-type','text/html; charset=utf-8');
+    if(req.url==='/card') return res.end(renderResource().text);
+    res.end(`<!doctype html><style>body{margin:0} iframe{border:0;width:100%;height:100vh}</style>
+      <script>
+        window.requests=[];
+        window.outcome='ok';
+        addEventListener('message',({source,data:m})=>{
+          if(m?.jsonrpc!=='2.0') return;
+          const reply=o=>source.postMessage({jsonrpc:'2.0',id:m.id,...o},'*');
+          if(m.method==='ui/initialize') reply({result:{protocolVersion:m.params.protocolVersion,
+            hostInfo:{name:'fixture',version:'1'},hostCapabilities:{},
+            hostContext:{theme:'light',styles:{variables:{'--color-background-secondary':'#f5f7fb'}}}}});
+          if(m.method==='ui/notifications/initialized') source.postMessage({jsonrpc:'2.0',
+            method:'ui/notifications/tool-result',params:{content:[],structuredContent:{parentId:'old'}}},'*');
+          if(m.method==='com.google.antigravity/toggle-aux-pane') {
+            requests.push(m.params);
+            if(outcome==='unsupported') reply({error:{code:-32601,message:'Method not found'}});
+            else reply({result:outcome==='denied'?{isError:true}:{}});
+          }
+        });
+      </script><iframe title="启动卡" src="/card"></iframe>`);
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>server.close());
+  const browser=await chromium.launch({headless:true,executablePath:process.env.UI_CHROMIUM_PATH});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({viewport:{width:530,height:180},colorScheme:'dark'});
+  const errors=[];
+  page.on('pageerror',e=>errors.push(e.message));
+  await page.goto('http://127.0.0.1:'+server.address().port);
+  const frame=page.frameLocator('iframe');
+  await frame.locator('html[data-theme=light]').waitFor({state:'attached'});
+  const button=frame.getByRole('button',{name:'打开 agy召唤符'}), status=frame.getByRole('status');
+  assert.equal(await frame.locator('main').evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(245, 247, 251)');
+  assert.deepEqual(await page.evaluate(()=>requests),[],'旧工具结果重放不打开面板');
+  await frame.locator('main').screenshot({path:path.join(captureDir(),'launcher-light.png')});
+  await button.focus();
+  await page.keyboard.press('Enter');
+  await button.waitFor();
+  assert.deepEqual(await page.evaluate(()=>requests),[{tabType:'sidecarView',uri:SIDECAR_URI}]);
+  assert(await status.isHidden());
+  await page.evaluate(()=>document.querySelector('iframe').contentWindow.postMessage({jsonrpc:'2.0',
+    method:'ui/notifications/host-context-changed',params:{theme:'dark',styles:{variables:{'--color-background-secondary':'#212733'}}}},'*'));
+  await frame.locator('html[data-theme=dark]').waitFor({state:'attached'});
+  await page.setViewportSize({width:280,height:210});
+  for (const outcome of ['denied','unsupported']) {
+    await page.evaluate(value=>{window.outcome=value;},outcome);
+    await button.click();
+    await status.getByText('无法从这里打开右栏。请在对话右侧选择「+ → 插件 → agy召唤符」。').waitFor();
+    assert(await button.isEnabled());
+  }
+  assert(await frame.locator('html').evaluate(el=>el.scrollWidth<=innerWidth));
+  await frame.locator('main').screenshot({path:path.join(captureDir(),'launcher-dark-narrow.png')});
+  assert.deepEqual(errors,[]);
+});
+
+test('真实 Sidecar 页面：新对话首单进入正确项目，左栏只展示历史',browserOptions,async t=>{
+  const {createSidecarHandlers}=await import('../host/sidecar/main.mjs');
+  const {Desk}=require('../src/desk.cjs'), {Store}=require('../src/store.cjs');
+  const {EventEmitter}=require('node:events'), {randomUUID}=require('node:crypto');
+  const {pathToFileURL}=require('node:url');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'summon-first-task-ui-'));
+  const roots=['工程甲','工程乙'].map(name=>path.join(dir,name));
+  for(const cwd of roots)fs.mkdirSync(cwd);
+  const ids=[randomUUID(),randomUUID()], child=randomUUID();
+  const rows=new Map(ids.map((id,i)=>[id,{id,title:'新对话 '+(i+1),workspacePaths:[]} ]));
+  rows.set(child,{id:child,parentConversationId:ids[0],nestingDepth:1});
+  const store=new Store(dir);
+  store.parent({id:'legacy-empty',title:'旧的空会话',createdAt:Date.now()});
+  const codex=Object.assign(new EventEmitter(),{async open(){return {threadId:randomUUID()}},async turn(){return {turnId:'fixture'}},
+    async limits(){return {}},async capabilities(){return {}},close(){}});
+  const desk=new Desk(store,codex,{projectsDir:path.join(dir,'projects'),titleRetryMs:[],conversationReader:id=>rows.get(id)});
+  t.after(async()=>{await desk.close();fs.rmSync(dir,{recursive:true,force:true});});
+  await desk.call('registerParent',{id:'note-only',cwd:dir,title:'仅有资料的旧对话'});
+  await desk.call('publishContext',{parentId:'note-only',title:'旧资料',content:'保留我'});
+  const requests=[];
+  const handle=createSidecarHandlers({updater:{getUpdateStatus:()=>({status:'up_to_date'})},call:(action,payload)=>{
+    requests.push([action,payload]);return desk.call(action,payload);
+  }});
+  const server=http.createServer(async(req,res)=>{
+    if(req.url==='/preload.js'){res.setHeader('content-type','application/javascript');return res.end('');}
+    const r=await handle(req);
+    res.writeHead(r.status,{'content-type':r.contentType,...r.headers});res.end(r.body);
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>server.close());
+  const browser=await chromium.launch({headless:true,executablePath:process.env.UI_CHROMIUM_PATH});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({viewport:{width:365,height:650},colorScheme:'light'});
+  const errors=[];
+  page.on('pageerror',err=>errors.push(err.message));
+  await page.addInitScript(uris=>{
+    const p=new URLSearchParams(location.search);
+    window.sidecar={conversationId:p.get('conv'),getWorkspaceUris:()=>{
+      const roots=uris.slice(Number(p.get('root')||0));
+      return p.has('wait') ? new Promise(resolve=>{window.sendWorkspace=()=>resolve(roots);}) : Promise.resolve(roots);
+    }};
+  },roots.map(dir=>pathToFileURL(dir).href));
+  const base='http://127.0.0.1:'+server.address().port;
+  const current=page.locator('#current-conversation');
+  for (const [i,id] of ids.entries()) {
+    await page.goto(`${base}/?conv=${id}&root=${i}${i===0?'&wait':''}`);
+    const send=current.getByRole('button',{name:'派发第一单'});
+    if(i===0){
+      await current.getByText('正在读取当前对话的工作目录。').waitFor();
+      assert(await send.isHidden(),'工作区未到达不能派单到备用目录');
+      await page.evaluate(()=>window.sendWorkspace());
+    }
+    await send.waitFor();
+    assert.match(await current.innerText(),new RegExp(`新对话 ${i+1} · 尚未有任务`));
+    assert.equal(await page.locator('#tree').getByText('新对话 '+(i+1),{exact:true}).count(),0);
+    assert(!store.parents().some(p=>p.id===id));
+    if(i===0) await page.screenshot({path:path.join(captureDir(),'sidecar-current-first-task.png'),animations:'disabled'});
+    await send.click();
+    await page.getByLabel('任务说明',{exact:true}).fill('测试首单 '+(i+1));
+    if(i===0) {
+      await page.getByLabel('本次任务的工作目录').selectOption(roots[0]);
+      assert.equal(await page.locator('.workspace-path').innerText(),roots[0]);
+      await page.screenshot({path:path.join(captureDir(),'sidecar-multi-root-dispatch.png'),animations:'disabled'});
+    }
+    else assert.equal(await page.getByLabel('本次任务的工作目录').count(),0);
+    await page.getByRole('button',{name:'派发给 Codex'}).click();
+    await page.getByRole('heading',{name:'测试首单 '+(i+1)}).waitFor();
+    const [task]=store.tasks().filter(row=>row.parentId===id);
+    assert.deepEqual([task.parentId,task.cwd,task.prompt],[id,roots[i],'测试首单 '+(i+1)]);
+    assert.equal(requests.findLast(([a])=>a==='dispatch')[1].conversation.id,id);
+  }
+  await page.goto(`${base}/?conv=${child}`);
+  await current.getByText('请回到父会话派任务。').waitFor();
+  assert(await page.locator('#dispatch-current').isHidden());
+  await page.goto(`${base}/`);
+  await current.getByText('先在这条对话里发送一条消息，再来派任务。').waitFor();
+  assert(await page.locator('#dispatch-current').isHidden());
+  assert.equal(await page.locator('#task-actions').getByText('同会话派发').count(),0);
+  await page.setViewportSize({width:1040,height:650});
+  await page.goto(`${base}/workspace?conv=${ids[0]}`);
+  await page.locator('#tree').getByText('仅有资料的旧对话',{exact:true}).waitFor();
+  assert.equal(await page.locator('#tree').getByText('旧的空会话').count(),0);
+  for (const i of [1,2]) await page.locator('#tree').getByText('新对话 '+i,{exact:true}).waitFor();
+  assert(await current.isHidden());
+  assert.equal(requests.findLast(([action])=>action==='snapshot')[1].conversation,undefined);
+  assert.deepEqual(errors,[]);
+});
+
 test(
   '面板：宽/窄布局、实际父会话定位、流式刷新、回复、审批、派发与设置',
   { skip: !chromium && '设置 PLAYWRIGHT_PATH 或提供 Playwright 后运行' },
@@ -166,7 +320,7 @@ test(
     await page.addInitScript((s) => {
       window.fixture = s;
       window.calls = [];
-      window.__SUMMON_PANEL_META__ = { version: '2.1.0', commit: '62ee39c8', rewardSrc: '/assets/wechat-reward.jpg' };
+      window.__SUMMON_PANEL_META__ = { version: '2.1.1', commit: '62ee39c8', rewardSrc: '/assets/wechat-reward.jpg' };
       window.updateStatus = { status: 'not_checked', checkedAt: null, candidate: null };
       let on;
       const snap = () => {
@@ -345,7 +499,7 @@ test(
         }
       }
       await notice.click();
-      assert.match(await about.innerText(), /agy召唤符[\s\S]*v2\.1\.0[\s\S]*62ee39c8[\s\S]*以此符召唤来自codex的灵体们，为你而战/);
+      assert.match(await about.innerText(), /agy召唤符[\s\S]*v2\.1\.1[\s\S]*62ee39c8[\s\S]*以此符召唤来自codex的灵体们，为你而战/);
       const author = about.getByRole('link', { name: '朝禊ASOGI' });
       const repo = about.getByRole('link', { name: 'GitHub 仓库' });
       assert.equal(await author.getAttribute('href'), 'https://space.bilibili.com/315312');
@@ -969,9 +1123,10 @@ test(
       await page.emulateMedia({ colorScheme: 'light' });
       await page.evaluate(() => {
         Object.assign(window.fixture.tasks[0], { status: 'completed', pending: null });
-        window.fixture.focusParentId = 'p2';
+        window.fixture.currentParent = window.fixture.parents.find(p => p.id === 'p2');
+        window.fixture.currentConversationStatus = 'ready';
+        window.fixture.currentKey = 'ready:p2';
         window.tick();
-        delete window.fixture.focusParentId;
       });
       await page.getByRole('heading', { name: '检查导入文件' }).waitFor();
       await page.getByRole('button', { name: '返回会话目录' }).click();
@@ -1012,6 +1167,9 @@ test(
         window.fixture.parents = [];
         window.fixture.tasks = [];
         window.fixture.detailTaskId = null;
+        window.fixture.currentParent = null;
+        window.fixture.currentConversationStatus = null;
+        window.fixture.currentKey = null;
         window.tick();
       });
       await page

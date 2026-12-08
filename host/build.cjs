@@ -11,7 +11,7 @@ for (const [entry,target,platform,format] of [['sdk.mjs','sdk.cjs','node','cjs']
   for(const root of [...roots].sort()) {
     const dir=path.join(__dirname,root);
     const f=fs.readdirSync(dir).find(n=>/^licen[sc]e(?:[.-].*)?$/i.test(n));
-    if(f)notices.push(root+'\n'+fs.readFileSync(path.join(dir,f),'utf8'));
+    if(f)notices.push(root+'\n'+fs.readFileSync(path.join(dir,f),'utf8').replace(/[ \t]+(?=\r?$)/gm,''));
   }
   fs.writeFileSync(licenseFile,notices.join('\n\n'));
 }

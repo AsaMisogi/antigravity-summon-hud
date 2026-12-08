@@ -95,11 +95,15 @@ class Store {
   deleteContext(parentId,id) {
     return this.sql('DELETE FROM context_items WHERE parent_id=? AND id=?').run(parentId,id).changes !== 0;
   }
+  // 新父行只随首条任务或资料插入；登记和标题同步只能更新已有行。
   parent(p) {
     this.sql('INSERT INTO parents VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(
       p.id,
       JSON.stringify(p),
     );
+  }
+  updateParent(p) {
+    this.sql('UPDATE parents SET data=? WHERE id=?').run(JSON.stringify(p),p.id);
   }
   task(t) {
     this.sql('INSERT INTO tasks VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(

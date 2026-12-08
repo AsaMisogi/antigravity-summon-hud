@@ -1,7 +1,7 @@
 # agy召唤符（Antigravity Summon HUD）
 
 <p>
-  <img alt="Version 2.1.0" src="https://img.shields.io/badge/version-2.1.0-5B63D3">
+  <img alt="Version 2.1.1" src="https://img.shields.io/badge/version-2.1.1-5B63D3">
   <a href="LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/license-MIT-2E7D5A"></a>
   <img alt="Node.js &gt;=22" src="https://img.shields.io/badge/Node.js-%3E%3D22-3C873A">
   <img alt="Antigravity Plugin" src="https://img.shields.io/badge/Antigravity-Plugin-444C67">
@@ -17,7 +17,7 @@
 
 ## 快速开始
 
-需要 **Windows**、支持 Sidecar 或 MCP Apps 的 **Antigravity 桌面版**、已登录的本机 **Codex**，以及 **Node.js 22.13 或更新版本**。用 Git 获取源码或使用面板增量更新时，还需要命令行能找到 **Git**。
+需要 **Windows**、支持左右栏 Sidecar 的 **Antigravity 桌面版**、已登录的本机 **Codex**，以及 **Node.js 22.13 或更新版本**。聊天启动卡还需要宿主支持 MCP Apps。用 Git 获取源码或使用面板增量更新时，命令行需能找到 **Git**。
 
 1. 用 PowerShell 克隆仓库并安装：
 
@@ -27,7 +27,7 @@
    npm run install:local
    ```
 
-   已下载 ZIP 时只需在解压后的项目根目录运行最后一行。仓库附带宿主运行包，安装前无需运行 `npm install`。从 2.0 升级时，请先等任务结束并退出 Antigravity，让旧侧板释放安装目录。
+   已下载 ZIP 时只需在解压后的项目根目录运行最后一行。仓库附带宿主运行包，安装前无需运行 `npm install`。**从 2.1.0 或更早版本升级到 2.1.1**：先等任务结束并退出 Antigravity，再用 2.1.1 源码运行 `npm run install:local`。2.1.0 的更新器仍要求旧版的重复入口清单，不能验收新清单；本地安装会保留任务历史、设置和协作资料。
 
 2. 重新打开 Antigravity。在左栏「插件」下点击 **agy召唤符**，即可打开整页工作台。
 3. 打开一个项目对话，直接说：
@@ -36,7 +36,7 @@
 
 ## 派出去，再接着聊
 
-- **左栏整页统筹，右栏贴着对话。** 整页按「项目 → Antigravity 会话 → Codex 任务」组织，可以搜索和筛选。只想看眼前这条任务时，从对话右侧打开 **agy召唤符**，或在对话里说「打开 agy召唤符」。两处是同一套任务；关掉面板不会取消任务。
+- **左栏整页统筹，右栏贴着对话。** 左栏工作台按「项目 → Antigravity 会话 → Codex 任务」组织。右栏从 **+ → 插件 → agy召唤符** 打开，或在对话里说「打开 agy召唤符」后点击启动卡。新对话可在右栏点击「派发第一单」；只有成功派单或发布资料后，这条对话才进入历史目录。关掉面板不会取消任务。
 - **零 Token 后台等待。** 派单后由本机事件通知 Antigravity；任务完成、需要追问或审批时再接着处理。后台等候本身不消耗模型 Token，Codex 执行任务仍使用账户额度。默认 10 分钟兜底报告一次状态，到点不停止、不重派。
 - **让任务接力，不用手动搬结果。** 比如请 Codex「先梳理导出字段并发布到协作资料板，再让另一个任务引用这份资料写校验测试」。有依赖的任务等前置结果，独立任务可以并行；资料只在同一个 Antigravity 会话内共享。
 - **进度、结论和额度分开看。** 顶栏显示账户剩余额度，点开可看重置时间；任务详情保留结构化时间线，折叠工具步骤，把任务指令、进展和结论留在阅读区。打开「运行信息」可查看本轮的模型和上下文占用。
@@ -64,7 +64,7 @@
 | `%LOCALAPPDATA%\SummonHUD\history.sqlite` | 任务历史、设置和协作资料 |
 | `%LOCALAPPDATA%\SummonHUD\updater\` | Git 增量缓存与检查状态 |
 
-**隐私。** 插件把历史和资料存到本机，不读取 Antigravity 聊天日志，也不打开 Codex 登录凭据文件。派发的指令、引用资料及任务读取的上下文仍可能交给 Codex 服务处理，别在其中放凭据。备份历史前先结束任务并关闭应用；如同目录里还有 SQLite 的 `-wal`、`-shm` 文件，请和数据库一起保存。
+**隐私。** 插件把历史和资料存到本机，只读 Antigravity 会话索引中的标题、工作区及父子关系，不读取聊天日志，也不打开 Codex 登录凭据文件。派发的指令、引用资料及任务读取的上下文仍可能交给 Codex 服务处理，别在其中放凭据。备份历史前先结束任务并关闭应用；如同目录里还有 SQLite 的 `-wal`、`-shm` 文件，请和数据库一起保存。
 
 遇到连接问题，先打开 **设置 → 连接与诊断**，确认是面板桥接、本机调度器还是 Codex 服务断开。若派发提示缺少会话绑定，请回到 Antigravity 项目对话中重试，并确认插件 Hooks 已启用。
 

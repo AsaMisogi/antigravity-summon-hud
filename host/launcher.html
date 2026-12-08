@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>agy召唤符</title>
+  <style>
+    :root { color-scheme: light dark; }
+    :root[data-theme='light'] { color-scheme: light; }
+    :root[data-theme='dark'] { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 2px; color: var(--color-text-primary, CanvasText); font: 14px/1.5 var(--font-sans, system-ui, sans-serif); }
+    main { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px 20px;
+      padding: 14px 16px; border: 1px solid var(--color-border-primary, color-mix(in srgb, currentColor 22%, transparent));
+      border-radius: 12px; background: var(--color-background-secondary, Canvas); }
+    h1 { margin: 0 0 3px; font-size: 16px; line-height: 1.35; font-weight: 650; }
+    p { margin: 0; color: var(--color-text-secondary, inherit); }
+    button { min-height: 44px; padding: 8px 13px; border: 0; border-radius: 8px; font: inherit; font-weight: 600;
+      color: white; background: light-dark(#2455a6, #2b58a0); cursor: pointer; }
+    button:hover:enabled { background: light-dark(#19498f, #3364ae); }
+    button:focus-visible { outline: 2px solid var(--color-ring-primary, currentColor); outline-offset: 3px; }
+    button:disabled { opacity: .7; cursor: wait; }
+    #launcher-status { grid-column: 1 / -1; }
+    #launcher-status:empty { display: none; }
+    @media (max-width: 375px) { main { grid-template-columns: minmax(0, 1fr); } button { justify-self: start; } }
+  </style>
+</head>
+<body>
+  <main aria-labelledby="launcher-title">
+    <div>
+      <h1 id="launcher-title">agy召唤符</h1>
+      <p>在对话右栏派发任务、查看进度和回复。</p>
+    </div>
+    <button id="open-summon" type="button">打开 agy召唤符</button>
+    <p id="launcher-status" role="status"></p>
+  </main>
+  <!-- launcher-bridge -->
+</body>
+</html>

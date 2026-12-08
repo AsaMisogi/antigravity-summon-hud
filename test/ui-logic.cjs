@@ -3,9 +3,19 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { eventKey, groupTimeline, stepStats, taskDuration, eventDuration, eventClock, pageTimeline, clipPinned,
-  isActiveTask, isLiveTask, TIMELINE_PAGE, updateLabels, updateNotice } = require('../ui/components.js');
+  isActiveTask, isLiveTask, TIMELINE_PAGE, updateLabels, updateNotice, defaultSelection } = require('../ui/components.js');
 
 const event = (id, kind, extra = {}) => ({ id, kind, text: '正文', ...extra });
+test('右栏从不把最新历史当成空白或未验证的当前对话', () => {
+  const history = {parents:[{id:'old'}],tasks:[{id:'t0',parentId:'old'}],detailTaskId:'t0'};
+  assert.deepEqual(defaultSelection(history),{parentId:'old',taskId:'t0'});
+  for (const currentConversationStatus of ['no_conversation','unverified','subagent','workspace_pending'])
+    assert.deepEqual(defaultSelection({...history,currentConversationStatus}),{parentId:null,taskId:null});
+  const newConversation = {...history,currentConversationStatus:'ready',currentParent:{id:'new'}};
+  assert.deepEqual(defaultSelection(newConversation),{parentId:'new',taskId:null});
+  newConversation.tasks = [...history.tasks,{id:'t1',parentId:'new'}];
+  assert.deepEqual(defaultSelection(newConversation),{parentId:'new',taskId:'t1'});
+});
 test('事件节点只在换结构时换键；普通流式更新保留原键', () => {
   const before = event('id:a', 'progress');
   const after = { ...before, text: '新正文' };

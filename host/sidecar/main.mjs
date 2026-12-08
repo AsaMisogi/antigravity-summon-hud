@@ -1,4 +1,4 @@
-// Sidecar 只在真实 HTTP 入口认证一次；固定白名单提供右栏资源。
+// 两个 Sidecar 视图共用同一份固定白名单资源；业务请求只在真实 HTTP 入口认证一次。
 // 更新动作在宿主进程内完成，静态图片和版本状态都不依赖 daemon。
 import { readFile } from 'node:fs/promises';
 import { timingSafeEqual } from 'node:crypto';
@@ -10,6 +10,7 @@ import { createUpdater, UPDATE_ACTIONS, updateAction } from '../../src/updater.c
 import { panelMeta, panelScript } from '../../src/install-meta.cjs';
 import { leaveInstallCwd } from '../../src/paths.cjs';
 import actions from '../../host/ui-actions.cjs';
+import { uuid } from '../../src/antigravity-conversations.cjs';
 
 // 源码 host/sidecar 与安装后的 sidecars/panel 都离插件根两层。
 const uiRoot = new URL('../../ui/', import.meta.url);
@@ -38,6 +39,7 @@ export function isLocalHostRequest(req) {
 
 const assets = new Map([
   ['/', ['index.html', 'text/html']],
+  ['/workspace', ['index.html', 'text/html']],
   ['/style.css', ['style.css', 'text/css']],
   ['/bridge.js', [null, 'application/javascript']],
   ['/components.js', ['components.js', 'application/javascript']],
@@ -50,9 +52,14 @@ const result = (status, body, type) => ({status, body, contentType:Buffer.isBuff
 const json = (status, data) => result(status, JSON.stringify(data), 'application/json');
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const validId = value => typeof value === 'string' && value.trim().length > 0;
+const validConversation = value => record(value) && Object.keys(value).every(k => ['id','workspaceUris'].includes(k)) &&
+  (value.id === null || typeof value.id === 'string' && uuid.test(value.id)) &&
+  (value.workspaceUris === undefined || Array.isArray(value.workspaceUris) && value.workspaceUris.length <= 16 &&
+    value.workspaceUris.every(uri => typeof uri === 'string' && uri.length <= 8192));
 const snapshotFields = new Map([
   ['taskId', validId], ['parentId', validId], ['panelOpened', value => typeof value === 'boolean'],
-  ['since', value => Number.isSafeInteger(value) && value >= 0]
+  ['since', value => Number.isSafeInteger(value) && value >= 0],
+  ['conversation', validConversation], ['currentKey', value => typeof value === 'string' && value.length < 96]
 ]);
 function validSnapshot(payload) {
   return record(payload) && Object.entries(payload).every(([key,value]) => snapshotFields.get(key)?.(value));
@@ -85,12 +92,13 @@ function sidecarRoutes({call=ipcCall,uiDir=uiRoot,bridgePath=bridgeFile,pin=fals
     try {
       const filePath = !file ? bridgePath : uiDir instanceof URL ? new URL(file,uiDir) : resolve(uiDir,file);
       let body = await readFile(filePath,type === 'image/jpeg' ? undefined : 'utf8');
-      if (pathname === '/') body = body.replace(/<\/head>/i,()=>'<script>'+meta+'</script><script src="/preload.js"></script></head>');
+      if (file === 'index.html') body = body.replace(/<\/head>/i,()=>'<script>'+meta+'</script><script src="/preload.js"></script></head>');
       return result(200,body,type);
     } catch (err) { return json(err.code === 'ENOENT' ? 404 : 500,{error:'无法读取面板资源。'}); }
   }
   // 运行中的旧面板继续使用本进程启动时的 UI，避免换版后桥接和脚本跨版本混装。
-  const pinned = pin ? new Map([...assets.keys()].map(key => [key,readAsset(key)])) : null;
+  const pinned = pin ? new Map([...assets.keys()].filter(key => key !== '/workspace').map(key => [key,readAsset(key)])) : null;
+  if (pinned) pinned.set('/workspace',pinned.get('/'));
   return async (req,pathname) => {
     if (assets.has(pathname)) {
       if (req.method !== 'GET') return json(405, {error:'不支持此请求方法。'});
@@ -115,7 +123,8 @@ function sidecarRoutes({call=ipcCall,uiDir=uiRoot,bridgePath=bridgeFile,pin=fals
       if (!actions.includes(action)) return json(403, {error:'此操作不属于面板接口。'});
       payload = data.payload === undefined ? {} : data.payload;
     }
-    if (!record(payload) || (action === 'snapshot' && !validSnapshot(payload)))
+    if (!record(payload) || (action === 'snapshot' && !validSnapshot(payload)) ||
+        (action === 'dispatch' && payload.conversation !== undefined && !validConversation(payload.conversation)))
       return json(400, {error:'面板请求参数无效。'});
     try { return json(200, await (UPDATE_ACTIONS.has(action) ? updateAction(updater,action,payload) : call(action,payload))); }
     catch (err) { return json(502, {error:err.message || '本机调度服务未应答。'}); }

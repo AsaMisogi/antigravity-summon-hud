@@ -14,7 +14,8 @@ const {stopDaemon} = require('./client.cjs');
 const sourceRoot = path.resolve(__dirname,'..');
 const destFor = (config = path.join(os.homedir(),'.gemini','config')) => path.resolve(config,'plugins','summon-hud');
 const hostFiles = ['server','binding','hook','resource','ui-actions','wait'].map(n => 'host/' + n + '.cjs');
-const srcRequired = ['antigravity-titles','client','codex','context','daemon','desk','install','install-meta',
+const launcherFile = 'host/launcher.html';
+const srcRequired = ['antigravity-conversations','antigravity-titles','client','codex','context','daemon','desk','install','install-meta',
   'ipc','maintenance','paths','projects','store','ui-prefs','updater'].map(n => 'src/' + n + '.cjs');
 const uiFiles = ['index.html','style.css','components.js','app.js','assets/wechat-reward.jpg'].map(n => 'ui/' + n);
 const sidecarFiles = ['main.mjs','sidecar-bridge.js','sidecar.json'];
@@ -53,7 +54,7 @@ function assemble(source, stage, dest, identity) {
     throw Error('发布包的版本号不一致。');
   const srcFiles = fs.readdirSync(path.join(source,'src'),{withFileTypes:true})
     .filter(e => e.name.endsWith('.cjs')).map(e => 'src/' + e.name);
-  for (const file of [...new Set([...srcFiles,...srcRequired]),...hostFiles,...distFiles,...uiFiles,'package.json','LICENSE'])
+  for (const file of [...new Set([...srcFiles,...srcRequired]),...hostFiles,launcherFile,...distFiles,...uiFiles,'package.json','LICENSE'])
     copyFile(source,stage,file);
   for (const file of pluginFiles) copyFile(source,stage,'host/plugin/' + file,file);
   for (const file of sidecarFiles) copyFile(source,stage,'host/sidecar/' + file,'sidecars/panel/' + file);
@@ -79,7 +80,7 @@ function assemble(source, stage, dest, identity) {
 // 验证候选自身的 MCP 注册表与单文件页面，不走工作区的同名模块。
 function verifyStage(stage) {
   const read = file => fs.readFileSync(path.join(stage,file),'utf8');
-  for (const file of [...srcRequired,...hostFiles,...distFiles,...uiFiles.filter(f => !f.endsWith('.jpg')),
+  for (const file of [...srcRequired,...hostFiles,launcherFile,...distFiles,...uiFiles.filter(f => !f.endsWith('.jpg')),
     ...pluginFiles,...sidecarFiles.map(n => 'sidecars/panel/' + n),'LICENSE'])
     if (!read(file).trim()) throw Error('安装文件为空：' + file);
   for (const file of [...srcRequired,...hostFiles,'host/dist/sdk.cjs','host/dist/bridge.js',
@@ -93,33 +94,36 @@ function verifyStage(stage) {
     throw Error('微信赞赏码必须是完整的 JPEG：ui/assets/wechat-reward.jpg');
   const plugin = readJson(path.join(stage,'plugin.json'));
   const mcp = readJson(path.join(stage,'mcp_config.json')).mcpServers.desk;
-  if (plugin.name !== 'summon-hud' || plugin.version !== packageMeta.version || mcp.command !== process.execPath ||
+  if (plugin.name !== 'summon-hud' || plugin.version !== packageMeta.version || plugin.logo !== 'assets/summon.svg' || mcp.command !== process.execPath ||
       JSON.stringify(mcp.args) !== JSON.stringify(['${PLUGIN_ROOT}/host/server.cjs']))
     throw Error('宿主启动清单不完整。');
   const sidecar = readJson(path.join(stage,'sidecars/panel/sidecar.json'));
   const views = sidecar.ui_config?.views;
+  const entries = [['/','AUX_PANE'],['/workspace','SIDEBAR']];
   if (sidecar.command !== process.execPath || sidecar.args?.length !== 1 || sidecar.args[0] !== 'main.mjs' ||
-      sidecar.has_web_ui !== true || views?.length !== 1 || views[0].path !== '/' ||
-      views[0].entrypoint !== 'SIDECAR_UI_ENTRYPOINT_AUX_PANE' || views[0].title !== 'agy召唤符')
-    throw Error('Sidecar 必须使用当前 Node 并且只注册右侧栏入口。');
+      sidecar.has_web_ui !== true || !Array.isArray(views) || views.length !== entries.length ||
+      !entries.every(([url,entry]) => views.some(v => v?.path === url &&
+        v.entrypoint === 'SIDECAR_UI_ENTRYPOINT_'+entry && v.title === 'agy召唤符')))
+    throw Error('Sidecar 必须各注册一个 agy召唤符 右栏 / 和左栏 /workspace。');
+  const html = read('ui/index.html');
+  const scripts = [...html.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi)].map(m=>m[1]);
+  if (scripts.join(',') !== '/bridge.js,/components.js,/app.js' || !/<link\b[^>]*href=["']\/style\.css["']/i.test(html) ||
+      !/<\/head>/i.test(html)) throw Error('Sidecar 面板资源不完整。');
   if (typeof require(path.join(stage,'host/wait.cjs')).runWait !== 'function')
     throw Error('安装缺少后台等待入口。');
   const {toolDefs} = require(path.join(stage,'host/server.cjs'));
-  const {URI,MIME,renderResource} = require(path.join(stage,'host/resource.cjs'));
-  const registered = toolDefs.filter(t => t._meta?.['com.google.antigravity/ui']?.entrypoints?.length);
-  const panel = registered[0], entries = panel?._meta['com.google.antigravity/ui'].entrypoints ?? [];
-  if (registered.length !== 1 || panel.name !== 'open_summon_panel' || entries.length !== 2 ||
-      !['aux_pane','global'].every((type,i) => entries[i].type === type && entries[i].title === 'agy召唤符') ||
-      panel._meta.ui?.resourceUri !== URI)
-    throw Error('MCP 面板必须仅在同一工具上注册右侧栏和全局入口。');
-  const {uri,mimeType,text} = renderResource('installation-check',stage);
-  const inline = s => s.replace(/<\/script/gi,'<\\/script');
-  const scripts = ['host/dist/bridge.js','ui/components.js','ui/app.js'].map(f => '<script>'+inline(read(f))+'</script>').join('');
-  if (uri !== URI || mimeType !== MIME || !text.includes('<style>'+read('ui/style.css')+'</style>') ||
-      !text.includes(scripts+'</body>') || !text.includes('window.__SUMMON_PANEL_META__=') ||
-      !text.includes('data:image/jpeg;base64,'+reward.toString('base64')) ||
+  const {URI,MIME,SIDECAR_URI,renderResource} = require(path.join(stage,'host/resource.cjs'));
+  const panels = toolDefs.filter(t => t.name === 'open_summon_panel');
+  if (panels.length !== 1 || JSON.stringify(panels[0]._meta) !== JSON.stringify({ui:{resourceUri:URI}}) ||
+      toolDefs.some(t => Object.hasOwn(t._meta?.['com.google.antigravity/ui'] || {},'entrypoints')))
+    throw Error('MCP 只能提供聊天启动卡，不能注册左栏或右栏入口。');
+  const {uri,mimeType,text} = renderResource(stage);
+  const bridge = read('host/dist/bridge.js').replace(/<\/script/gi,'<\\/script');
+  if (uri !== URI || mimeType !== MIME || !text.includes('<style>') || !text.includes('id="launcher-status"') ||
+      !text.includes('window.__SUMMON_LAUNCHER__=') || !text.includes(SIDECAR_URI) || !text.includes(bridge+'</script>') ||
+      !bridge.includes('com.google.antigravity/toggle-aux-pane') ||
       /<script\b[^>]*\bsrc\s*=/i.test(text) || /<link\b[^>]*\brel\s*=\s*["']stylesheet["']/i.test(text))
-    throw Error('面板资源不完整。');
+    throw Error('MCP 启动卡资源不完整。');
 }
 
 // 调用方持有维护锁时才可进入：先验包，再停服务。两次同卷换名之间

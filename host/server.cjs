@@ -1,12 +1,11 @@
 'use strict';
-// MCP 公开代理工具与两个面板入口；面板凭证只在当前连接有效。
-// 更新动作直接交给独立引擎，查看版本不需要唤醒任务调度器。
-const crypto = require('node:crypto');
+// MCP 提供代理工具和聊天启动卡；左右栏与面板动作由 Sidecar 独占。
 const path = require('node:path');
-const {AGENT_TOOLS,APP_TOOL,PANEL,registration,verify,withoutBinding} = require('./binding.cjs');
-const {URI,MIME,renderResource} = require('./resource.cjs');
+const {AGENT_TOOLS,PANEL,registration,verify,withoutBinding} = require('./binding.cjs');
+const {isSubagent,SUBAGENT} = require('../src/antigravity-conversations.cjs');
+const {URI,MIME,SIDECAR_URI,renderResource} = require('./resource.cjs');
 const {version} = require('../package.json');
-const {createUpdater,UPDATE_ACTIONS,updateAction} = require('../src/updater.cjs');
+const {createUpdater} = require('../src/updater.cjs');
 const {leaveInstallCwd} = require('../src/paths.cjs');
 const sdk = require('./dist/sdk.cjs');
 const str={type:'string'},int={type:'integer',minimum:0};
@@ -15,13 +14,8 @@ const waitMaxMs=60000;
 const binding={type:'string',description:'由 Antigravity Hook 注入，请省略。'};
 const obj=(properties,required=[])=>({type:'object',properties,required,additionalProperties:false});
 const id={taskId:str}, bound=(props,req)=>obj({...props,hostBinding:binding},req);
-// 左栏只由 MCP 注册；Sidecar 仍只占对话旁的右栏入口。
-const panelMeta={ui:{resourceUri:URI},'com.google.antigravity/ui':{entrypoints:[
-  {type:'aux_pane',title:'agy召唤符'},{type:'global',title:'agy召唤符'}
-]}};
-const UI_ACTIONS=new Set(require('./ui-actions.cjs'));
 const toolDefs=[
-  {name:PANEL,title:'agy召唤符',description:'打开侧面板查看任务、额度、设置和待答问题。',inputSchema:bound({}),_meta:panelMeta},
+  {name:PANEL,title:'agy召唤符',description:'显示启动卡，点击后在右栏查看和派发任务。',inputSchema:bound({}),_meta:{ui:{resourceUri:URI}}},
   {name:'codex_dispatch',description:'向当前父会话派单，可指定依赖与协作资料；立即返回 taskId 和后台等待命令。常规开发、构建、测试任务请省略 permission，自动继承用户在设置中选定的默认权限（例如「完整权限」）；仅在纯只读分析或审计时显式传 permission: "read-only"。不要传 workspace-write 把常规任务降权，以免触发不必要的审批。',inputSchema:bound(
     {prompt:str,title:str,model:str,effort:str,permission:{enum:['read-only','workspace-write','danger-full-access'],type:'string'},
       dependsOn:strings,contextIds:strings,fromTaskIds:strings,publishKey:str,sharedContextEnabled:bool},['prompt'])},
@@ -39,8 +33,7 @@ const toolDefs=[
       title:str,content:str,tags:strings,fromTaskId:str}),
     anyOf:[{required:['title','content']},{required:['fromTaskId']}]
   }},
-  {name:'codex_context_list',description:'列出当前父会话资料；默认返回摘录，full 为 true 时读正文。',inputSchema:bound({ids:strings,key:str,full:bool})},
-  {name:APP_TOOL,description:'agy召唤符 iframe 专用接口。',inputSchema:obj({viewKey:str,action:{type:'string',enum:[...UI_ACTIONS]},payload:{type:'object'}},['viewKey','action']),_meta:{ui:{visibility:['app']}}}
+  {name:'codex_context_list',description:'列出当前父会话资料；默认返回摘录，full 为 true 时读正文。',inputSchema:bound({ids:strings,key:str,full:bool})}
 ];
 
 // 让模型只读当前任务的近期进展；完整历史供面板检查，较长结果可按 eventId 续读。
@@ -66,25 +59,21 @@ function watchCommand(taskId,parentId) {
   return `node ${quote(path.join(__dirname,'wait.cjs'))} --task ${arg(taskId)} --parent ${arg(parentId)}`;
 }
 
-function createServer({call=(...args)=>require('../src/client.cjs').call(...args),dir,root,updater=createUpdater({root})}={}) {
+function createServer({call=(...args)=>require('../src/client.cjs').call(...args),dir,root}={}) {
   const server=new sdk.Server({name:'summon-hud',title:'agy召唤符',version},{capabilities:{tools:{},resources:{}}});
-  // 面板能力仅限当前 stdio 宿主连接。它不能连调度 daemon，也不能用于 agent 工具。
-  const viewKey=crypto.randomBytes(24).toString('base64url');
-  const resource=renderResource(viewKey,root);
+  const resource=renderResource(root);
   const supportsUI=()=>Boolean(server.getClientCapabilities()?.extensions?.['io.modelcontextprotocol/ui']);
   const spent=new Map();
   async function invoke(name,args) {
-    if(name===APP_TOOL) {
-      if(!supportsUI()||args.viewKey!==viewKey||!UI_ACTIONS.has(args.action))throw Error('仅限本机agy召唤符界面。');
-      const result=await (UPDATE_ACTIONS.has(args.action)
-        ? updateAction(updater,args.action,args.payload)
-        : call(args.action,args.payload||{}));
-      // MCP structuredContent 必须是对象；浏览器桥接恢复资料列表的原始数组。
-      return {content:[{type:'text',text:'agy召唤符已更新。'}],structuredContent:Array.isArray(result)?{items:result}:result};
+    if(name===PANEL) {
+      const parentId = args.hostBinding ? verify(name,args,dir).parent.id : null;
+      // 启动卡不访问 daemon；宿主在打开 Sidecar 时提供当前对话，而不是从旧工具结果恢复。
+      return {content:[{type:'text',text:`从右栏打开 [agy召唤符](${SIDECAR_URI})。`}],
+        ...(parentId ? {structuredContent:{parentId}} : {})};
     }
-    if(name===PANEL&&!args.hostBinding)return {content:[{type:'text',text:'agy召唤符已就绪。'}],structuredContent:{}};
-    if(name!==PANEL&&!Object.hasOwn(AGENT_TOOLS,name))throw Error('未知工具。');
+    if(!Object.hasOwn(AGENT_TOOLS,name))throw Error('未知工具。');
     const env=verify(name,args,dir), now=Date.now();
+    if(isSubagent(env.parent))throw Error(SUBAGENT);
     const payload={...withoutBinding(args),parentId:env.parent.id};
     if(name==='codex_wait'){
       // MCP 前台预算比后台 CLI 短。即使宿主没校验 JSON Schema，也不能绕过上限。
@@ -99,9 +88,9 @@ function createServer({call=(...args)=>require('../src/client.cjs').call(...args
     spent.set(mark,env.issued+15*60*1000);
     // 先占位阻止并发重放；只在登记失败（业务尚未发送）时归还凭证。
     // 业务发送后响应丢失也可能已执行，不能允许重派。
-    try { await call('registerParent',registration(env.parent)); }
+    const writes = name === 'codex_dispatch' || name === 'codex_context_publish';
+    try { await call('registerParent',{...registration(env.parent),verifyHost:true,writes}); }
     catch (err) { spent.delete(mark); throw err; }
-    if(name===PANEL)return {content:[{type:'text',text:'已打开当前会话的 agy召唤符。'}],structuredContent:{parentId:env.parent.id}};
     // 资料和多任务等待有自己的返回形状，不能套用单任务 report。
     if(name==='codex_wait'){
       const result=await call('wait',payload,{timeoutMs:payload.timeoutMs});
@@ -114,7 +103,7 @@ function createServer({call=(...args)=>require('../src/client.cjs').call(...args
     if(name==='codex_dispatch'||name==='codex_reply')summary.watchCommand=watchCommand(summary.taskId,env.parent.id);
     return textResult(summary);
   }
-  server.setRequestHandler(sdk.ListToolsRequestSchema,async()=>({tools:toolDefs.filter(x=>x.name!==APP_TOOL||supportsUI())}));
+  server.setRequestHandler(sdk.ListToolsRequestSchema,async()=>({tools:toolDefs}));
   server.setRequestHandler(sdk.CallToolRequestSchema,async({params})=>{
     try {return await invoke(params.name,params.arguments||{});}
     catch(e){return {isError:true,content:[{type:'text',text:e.message||'调度失败。'}]};}
@@ -129,7 +118,7 @@ function createServer({call=(...args)=>require('../src/client.cjs').call(...args
 if(require.main===module) {
   const updater=createUpdater();
   leaveInstallCwd(path.resolve(__dirname,'..'));
-  createServer({updater}).server.connect(new sdk.StdioServerTransport())
+  createServer().server.connect(new sdk.StdioServerTransport())
     .then(()=>updater.scheduleStartupCheck(8000))
     .catch(e=>{console.error(e.message);process.exitCode=1;});
 }

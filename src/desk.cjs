@@ -12,6 +12,7 @@ const {homedir} = require('node:os');
 const {waitMs} = require('./ipc.cjs');
 const {ContextBoard,ContextInputError,ids,keyOf} = require('./context.cjs');
 const {AntigravityTitles} = require('./antigravity-titles.cjs');
+const {isSubagent,SUBAGENT,workspaceFromUris,readConversation} = require('./antigravity-conversations.cjs');
 const {version} = require('../package.json');
 const emptyQuota = () => ({fiveHour:null, weekly:null, planType:null, limitId:null, ordinaryUsageAllowed:null, resetCreditsCount:null, extraWindows:[]});
 // 摘要随事件写入任务行，列表不用逐个打开时间线；旧数据只在加载时补算。
@@ -71,13 +72,16 @@ const wakeStatus = t => t.stopRequested ? 'stop_requested' : t.status === 'waiti
 /** 一个账户一个调度器：MCP 的进程寿命、面板开关与任务寿命互不绑定。 */
 class Desk extends EventEmitter {
   constructor(store, codex, {projectsDir = path.join(homedir(),'.gemini','config','projects'),
-    titleFetcher, clientsActive, titleRetryMs = [0,4000,12000,30000], titleRefreshMs = 45000} = {}) {
+    titleFetcher, conversationReader = readConversation, clientsActive,
+    titleRetryMs = [0,4000,12000,30000], titleRefreshMs = 45000} = {}) {
     super();
     this.store = store;
     this.codex = codex;
     this.startedAt = Date.now();
     this.board = new ContextBoard(store);
     this.parents = new Map(store.parents().map((x) => [x.id, x]));
+    this.ephemeralParents = new Map();
+    this.readConversation = conversationReader;
     this.tasks = new Map(store.tasks().map((x) => [x.id, x]));
     this.threads = new Map();
     this.busy = new Set();
@@ -139,9 +143,11 @@ class Desk extends EventEmitter {
   // publish 同步维护相关索引，订阅者收到 change 时看到的是完整的一次转换。
   save(t, entries = [], patch = {}, publish, removeEvent, afterEvents) {
     const next = {...t, ...patch, revision:(t.revision || 0)+1, updatedAt:Date.now()};
+    const fresh = !this.tasks.has(t.id);
+    const newParent = fresh && !this.parents.has(t.parentId) ? this.parent(t.parentId) : null;
     this.store.transaction(() => {
       // 首次派单必须先插入任务以满足事件外键；它的首条事件只有用户说明。
-      const fresh = !this.tasks.has(t.id);
+      if (newParent) this.store.parent(newParent);
       if (fresh) { setSummary(next); this.store.task(next); }
       let newest = next.summaryEventId;
       let seq;
@@ -163,12 +169,18 @@ class Desk extends EventEmitter {
       afterEvents?.();
       if (!fresh || newest) this.store.task(next);
     });
+    if (newParent) this.commitParent(newParent);
     Object.assign(t, next);
     publish?.();
     this.changed();
   }
   parent(id) {
-    return this.parents.get(id) || fail('未找到父会话，请先从反重力会话调用插件。');
+    return this.ephemeralParents.get(id) || this.parents.get(id) || fail('未找到父会话，请先从反重力会话调用插件。');
+  }
+  commitParent(parent) {
+    this.parents.set(parent.id,parent);
+    this.ephemeralParents.delete(parent.id);
+    this.scheduleTitle(parent.id,false);
   }
   task(p) {
     const t = this.tasks.get(p.taskId);
@@ -194,17 +206,19 @@ class Desk extends EventEmitter {
       ...(detail ? { events: this.store.events(t.id) } : {}),
     };
   }
-  register(p) {
+  register(p, {memoryOnly = false, hostTitle = ''} = {}) {
+    if (isSubagent(p)) fail(SUBAGENT);
     const id = clean(p.id, 160),
       cwd = clean(p.cwd, 32767),
-      existing = this.parents.get(id);
+      stored = this.parents.get(id),
+      existing = this.ephemeralParents.get(id) || stored;
     if (!id || (cwd && !path.isAbsolute(cwd))) fail('反重力提供的会话或工作目录无效。');
     const old = existing && parentView(existing);
     const input = typeof p.lastUserInput === 'string' ? p.lastUserInput.trim().split(/\r?\n/).find(s => s.trim()) : '';
     const locateText = old?.locateText || clean(p.locateText) || clean(input,80) || clean(p.title);
-    const synced = old?.titleSource === 'antigravity';
+    const confirmed = clean(hostTitle), synced = confirmed || old?.titleSource === 'antigravity';
     // 老 Hook 仍用 title 传搜索短句；真实标题只能替换显示字段。
-    const title = synced ? old.title : locateText || old?.title || '反重力会话 · ' + id.slice(0, 8);
+    const title = confirmed || (synced ? old.title : locateText || old?.title || '反重力会话 · ' + id.slice(0, 8));
     const newHint = p.lsHint === undefined ? false : this.titles.setHint(id,p.lsHint);
     const v = {
       id,
@@ -212,15 +226,21 @@ class Desk extends EventEmitter {
       hasTitle: Boolean(locateText),
       locateText,
       titleSource:synced ? 'antigravity' : locateText ? 'user_input' : 'fallback',
-      titleSyncedAt:old?.titleSyncedAt ?? null,
+      titleSyncedAt:confirmed && confirmed !== old?.title ? Date.now() : old?.titleSyncedAt ?? null,
       workspacePaths: workspacePaths(p.workspacePaths ?? existing?.workspacePaths),
       cwd: cwd || existing?.cwd || '',
       createdAt: existing?.createdAt || Date.now(),
       url: null,
     };
-    if (JSON.stringify(old) !== JSON.stringify(parentView(v))) {
-      this.store.parent(v);
+    const changed = JSON.stringify(old) !== JSON.stringify(parentView(v));
+    // SessionStart 只提示内存；签名调用可刷新历史，不能单独插入一条父会话。
+    if (stored && !memoryOnly && JSON.stringify(parentView(stored)) !== JSON.stringify(parentView(v))) {
+      this.store.updateParent(v);
       this.parents.set(id, v);
+      this.ephemeralParents.delete(id);
+      this.changed();
+    } else if (changed) {
+      this.ephemeralParents.set(id,v);
       this.changed();
     }
     if (newHint) {
@@ -229,8 +249,22 @@ class Desk extends EventEmitter {
       this.titleState.endpointReady = true;
       this.changed();
     }
-    this.scheduleTitle(id,newHint);
+    if (!memoryOnly && (changed || newHint) && !confirmed) this.scheduleTitle(id,newHint);
     return parentView(v);
+  }
+  currentConversation(conversation) {
+    if (!conversation?.id) return {status:'no_conversation'};
+    const live = this.readConversation(conversation.id);
+    if (!live || live.id !== conversation.id) return {status:'unverified'};
+    if (isSubagent(live)) return {status:'subagent'};
+    // 索引有工作区时优先用该会话的记录；宿主推送用于新会话尚未保存工作区的窗口。
+    const known = this.ephemeralParents.get(live.id) || this.parents.get(live.id);
+    if (conversation.workspaceUris === undefined && !live.workspacePaths?.length && !known?.cwd && !known?.workspacePaths?.length)
+      return {status:'workspace_pending'};
+    const workspace = live.workspacePaths?.length ? live.workspacePaths : conversation.workspaceUris === undefined
+      ? undefined : workspaceFromUris(conversation.workspaceUris);
+    const parent = this.register({id:live.id,workspacePaths:workspace},{hostTitle:live.title});
+    return {status:'ready',parent};
   }
   scheduleTitle(id, reset) {
     const existing = this.titleJobs.get(id);
@@ -281,8 +315,14 @@ class Desk extends EventEmitter {
       if (title) updates.push({...parentView(this.parent(id)),title,titleSource:'antigravity',titleSyncedAt:now});
     }
     if (updates.length) {
-      this.store.transaction(() => { for (const parent of updates) this.store.parent(parent); });
-      for (const parent of updates) this.parents.set(parent.id,parent);
+      const stored = updates.filter(parent => this.parents.has(parent.id));
+      if (stored.length) this.store.transaction(() => { for (const parent of stored) this.store.updateParent(parent); });
+      for (const parent of updates) {
+        if (this.parents.has(parent.id)) {
+          this.parents.set(parent.id,parent);
+          this.ephemeralParents.delete(parent.id);
+        } else this.ephemeralParents.set(parent.id,parent);
+      }
     }
     const old = this.titleState;
     if (attempt === this.titleAttempt) this.titleState = {titleSyncOk:Boolean(result.ok),
@@ -292,13 +332,14 @@ class Desk extends EventEmitter {
     return {parents:selected.map(id => parentView(this.parent(id))),antigravity:{...this.titleState}};
   }
   recentParentIds() {
-    const times = new Map([...this.parents.values()].map(p => [p.id,p.createdAt]));
-    for (const t of this.tasks.values()) if (times.has(t.parentId))
-      times.set(t.parentId,Math.max(times.get(t.parentId),activity(t)));
+    const times = new Map();
+    for (const id of this.store.contextCounts().keys()) if (this.parents.has(id)) times.set(id,this.parents.get(id).createdAt);
+    for (const t of this.tasks.values()) if (this.parents.has(t.parentId))
+      times.set(t.parentId,Math.max(times.get(t.parentId) || 0,activity(t)));
     return [...times].sort((a,b) => b[1]-a[1]).slice(0,50).map(([id]) => id);
   }
   publishContext(p) {
-    const {id:parentId} = this.parent(p.parentId);
+    const parent = this.parent(p.parentId), parentId = parent.id;
     let fields = p, sourceTaskId = null;
     if (p.fromTaskId !== undefined) {
       const t = this.task({parentId,taskId:p.fromTaskId});
@@ -308,7 +349,13 @@ class Desk extends EventEmitter {
       sourceTaskId = t.id;
       fields = {...p,content:text,kind:'task_summary',title:p.title ?? t.title};
     }
-    const result = this.store.transaction(() => this.board.write(parentId,fields,sourceTaskId));
+    const row = this.board.prepare(parentId,fields,sourceTaskId);
+    const fresh = !this.parents.has(parentId);
+    const result = this.store.transaction(() => {
+      if (fresh) this.store.parent(parent);
+      return this.board.insert(row);
+    });
+    if (fresh) this.commitParent(parent);
     this.changed();
     return result;
   }
@@ -370,6 +417,12 @@ class Desk extends EventEmitter {
     return text;
   }
   dispatch(p, agent) {
+    if (p.conversation !== undefined) {
+      const current = this.currentConversation(p.conversation);
+      if (current.status === 'subagent') fail(SUBAGENT);
+      if (current.parent?.id !== p.parentId || current.status !== 'ready')
+        fail('无法确认当前对话，请从该对话重新打开右栏再派发。');
+    }
     const parent = this.parent(p.parentId),
       prompt = content(p.prompt),
       config = options(p, this.settings);
@@ -384,10 +437,13 @@ class Desk extends EventEmitter {
       if (this.task({parentId:parent.id,taskId}).status !== 'completed') fail('只可引用已完成任务的最终回复。');
     const sharedContextEnabled = p.sharedContextEnabled ?? this.settings.sharedContextEnabled;
     // 没有关联项目的普通分析也能运行，但不能把插件目录或另一项目当作工作区。
-    const cwd =
-      parent.cwd ||
+    const roots = workspacePaths(parent.workspacePaths);
+    if (!parent.cwd && roots.length > 1 && (agent || !roots.includes(p.workspaceRoot)))
+      fail('此会话有多个工作区，请先在面板里选择本次任务的目录。');
+    const workdir = parent.cwd || (roots.length > 1 ? p.workspaceRoot : roots[0]);
+    const cwd = workdir ||
       path.join(this.store.dir, 'workspaces', Buffer.from(parent.id).toString('base64url'));
-    if (!parent.cwd) fs.mkdirSync(cwd, { recursive: true });
+    if (!workdir) fs.mkdirSync(cwd, { recursive: true });
     if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory())
       fail('原项目目录已不可用；请在反重力重新打开该项目。');
     if (agent && LEVELS.indexOf(config.permission) > LEVELS.indexOf(this.settings.permission))
@@ -770,6 +826,7 @@ class Desk extends EventEmitter {
   }
   snapshot(p) {
     const scoped = p.parentId === undefined ? null : this.parent(p.parentId);
+    const current = p.conversation === undefined ? null : this.currentConversation(p.conversation);
     const projectRows = this.projects.read();
     if (projectRows !== this.projectRows) {
       const signature = JSON.stringify(projectRows);
@@ -781,21 +838,25 @@ class Desk extends EventEmitter {
     if (scoped && p.taskId !== undefined) this.task(p);
     const compare = (a,b) => activity(b)-activity(a) || tie(a,b);
     const inScope = t => !scoped || t.parentId === scoped.id;
+    const focus = current ? current.parent?.id : scoped?.id;
     let selected = this.tasks.get(p.taskId);
     if (!selected) for (const t of this.tasks.values())
-      if (inScope(t) && (!selected || compare(t,selected) < 0)) selected = t;
+      if (inScope(t) && (!current || t.parentId === focus) && (!selected || compare(t,selected) < 0)) selected = t;
     const parentsInScope = scoped ? [scoped] : [...this.parents.values()];
-    const caps = this.discover(selected?.cwd || parentsInScope.at(-1)?.cwd)?.value;
+    const cwd = selected?.cwd || (current ? current.parent?.cwd : parentsInScope.at(-1)?.cwd);
+    const caps = this.discover(cwd)?.value;
     // 首次握手即使在缓存期内也读一次；普通轮询复用缓存或在途请求。
     this.refreshLimits(p.panelOpened === true && !this.quotaPending);
-    if (p.since === this.rev) return { unchanged: true, revision: this.rev };
+    const currentKey = current ? `${current.status}:${current.parent?.id || ''}` : null;
+    if (p.since === this.rev && (p.currentKey ?? null) === currentKey) return { unchanged: true, revision: this.rev };
     const tasks = [...this.tasks.values()].filter(inScope).sort(compare);
     // 一次遍历任务行统计父会话，不为每个父会话重复扫描历史。
     const counts = scoped ? new Map([[scoped.id,this.store.contextCount(scoped.id)]]) : this.store.contextCounts();
-    const parents = parentsInScope.map(v => ({...parentView(v),
+    const describe = v => ({...parentView(v),
       ...this.projects.group(v,path.join(this.store.dir,'workspaces')), lastActivityAt:v.createdAt,contextCount:counts.get(v.id) || 0,
-      taskCount:0,runningCount:0,waitingCount:0,failedCount:0}));
-    const byId = new Map(parents.map(v => [v.id,v])), names = new Map();
+      taskCount:0,runningCount:0,waitingCount:0,failedCount:0});
+    const candidates = parentsInScope.map(describe);
+    const byId = new Map(candidates.map(v => [v.id,v])), names = new Map();
     for (const t of tasks) {
       const v = byId.get(t.parentId);
       if (!v) continue;
@@ -803,6 +864,7 @@ class Desk extends EventEmitter {
       v.taskCount++;
       if (['running','waiting','failed'].includes(t.status)) v[t.status+'Count']++;
     }
+    const parents = candidates.filter(v => v.taskCount > 0 || v.contextCount > 0);
     for (const v of parents.filter(v => v.projectKey.startsWith('cwd:'))) {
       const name = process.platform === 'win32' ? v.projectName.toLowerCase() : v.projectName;
       if (!names.has(name)) names.set(name,new Set());
@@ -816,6 +878,8 @@ class Desk extends EventEmitter {
     parents.sort((a,b) => b.lastActivityAt-a.lastActivityAt || tie(a,b));
     return {
       revision: this.rev, parents,
+      currentParent:current?.parent ? byId.get(current.parent.id) || describe(current.parent) : null,
+      currentConversationStatus:current?.status ?? null, currentKey,
       tasks: tasks.map(t => this.view(t,t === selected)),
       detailTaskId: selected?.id || null,
       settings: { ...this.settings },
@@ -880,7 +944,17 @@ class Desk extends EventEmitter {
   async call(action, p = {}, {signal} = {}) {
     this.lastClientAt = Date.now();
     switch (action) {
+      case 'noteParent':
+        return this.register(p,{memoryOnly:true});
       case 'registerParent':
+        if (p.verifyHost) {
+          const live = this.readConversation(p.id);
+          if (live && isSubagent(live)) fail(SUBAGENT);
+          // 老宿主可能省略深度。首笔业务不能把「没查到」当成「这是根会话」。
+          if (p.writes && !live && p.nestingDepth !== 0 &&
+              (!this.parents.has(p.id) || !this.store.contextCount(p.id) && !this.tasks.values().some(t => t.parentId === p.id)))
+            fail('反重力尚未确认这是父会话，请在原对话稍后重试。');
+        }
         return this.register(p);
       case 'dispatch':
       case 'agentDispatch':

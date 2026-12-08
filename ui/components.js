@@ -94,10 +94,20 @@
     return null;
   }
 
+  // 没有可用的当前对话时，右栏等待宿主；只有全局工作台默认选历史。
+  function defaultSelection({currentConversationStatus,currentParent,parents,tasks,detailTaskId}) {
+    if (currentConversationStatus != null) {
+      const id = currentParent?.id ?? null;
+      return {parentId:id,taskId:id ? tasks.find(t => t.parentId === id)?.id ?? null : null};
+    }
+    const selected = tasks.find(t => t.id === detailTaskId) || tasks[0];
+    return {parentId:selected?.parentId ?? parents[0]?.id ?? null,taskId:selected?.id ?? null};
+  }
+
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = { isLiveTask, isActiveTask, taskDuration, isRunningEvent, eventClock,
       eventDuration, eventKey, groupTimeline, stepStats, pageTimeline, clipPinned, TIMELINE_PAGE,
-      updateLabels, updateNotice };
+      updateLabels, updateNotice, defaultSelection };
     return;
   }
 
@@ -384,6 +394,6 @@
 
   window.summonUI = { symbol, createCustomSelect, createContextMenu, createToggleSwitch, isLiveTask,
     isActiveTask, taskDuration, isRunningEvent, eventClock, groupTimeline, stepStats,
-    eventKey, pageTimeline, clipPinned, TIMELINE_PAGE, updateLabels, updateNotice,
+    eventKey, pageTimeline, clipPinned, TIMELINE_PAGE, updateLabels, updateNotice, defaultSelection,
     closePopup: (restore) => activePopup?.(restore) };
 })();
