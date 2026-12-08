@@ -13,7 +13,7 @@
 
 [![右栏展开后：历史目录与任务时间线并排。](docs/screenshots/workspace-wide.png)](docs/screenshots/workspace-wide.png)
 
-*宽右栏可并排查看历史目录与任务时间线。文中截图使用虚构项目、任务、额度和更新数据，点击可看原图。*
+*宽右栏可并排查看历史目录与任务时间线。*
 
 ---
 
