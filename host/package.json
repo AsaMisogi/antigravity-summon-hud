@@ -1,12 +1,11 @@
 {
   "name": "summon-hud-antigravity-host",
   "private": true,
-  "version": "2.1.1",
+  "version": "2.1.2",
   "scripts": { "build": "node build.cjs" },
   "dependencies": {
     "@modelcontextprotocol/core": "2.4.0",
-    "@modelcontextprotocol/sdk": "1.32.2",
-    "@modelcontextprotocol/ext-apps": "2.0.4"
+    "@modelcontextprotocol/sdk": "1.32.2"
   },
   "devDependencies": { "esbuild": "0.28.2" }
 }

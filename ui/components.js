@@ -152,7 +152,7 @@
       listeners = new AbortController();
       const { signal } = listeners;
       node.toggleAttribute('data-keyboard', keyboard);
-      (anchor.closest('dialog[open]') || document.body).append(node);
+      (anchor.closest('dialog[open]') || document.getElementById('hud-shell')).append(node);
       node.showPopover();
       // 先量自然尺寸，再在可用的一侧限高；菜单内容自己滚动。
       const margin = 8, gap = 5;
@@ -172,7 +172,7 @@
       const top = Math.max(margin, Math.min(flip ? above - h : below, height - margin - h));
       node.style.left = left + 'px';
       node.style.top = top + 'px';
-      node.style.setProperty('--popup-origin', Math.max(0, Math.min(w, (point?.x ?? a.left + a.width / 2) - left)) + 'px ' + (flip ? 'bottom' : 'top'));
+      node.style.setProperty('--hud-popup-origin', Math.max(0, Math.min(w, (point?.x ?? a.left + a.width / 2) - left)) + 'px ' + (flip ? 'bottom' : 'top'));
       document.addEventListener('pointerdown', (e) => {
         if (!node.contains(e.target) && !anchor.contains(e.target)) close(node.contains(document.activeElement));
       }, { capture: true, signal });

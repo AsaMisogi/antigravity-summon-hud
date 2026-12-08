@@ -6,8 +6,9 @@ const {spawn,spawnSync}=require('node:child_process'),{createInterface}=require(
 const {handle}=require('../host/hook.cjs');
 const {issue,verify,PANEL}=require('../host/binding.cjs');
 const {createServer,report,toolDefs}=require('../host/server.cjs');
-const {URI,SIDECAR_URI,renderResource}=require('../host/resource.cjs');
 const {install,verifyStage}=require('../scripts/install.cjs');
+const oldResourceUri='ui://summon-hud/desk.html';
+const panelText='已就绪，点击在右栏打开 [agy召唤符](sidecar://summon-hud/panel/)。';
 const id=randomUUID();
 function tmp(t){const dir=fs.mkdtempSync(path.join(os.tmpdir(),'summon-hook-test-'));t.after(()=>fs.rmSync(dir,{force:true,recursive:true}));return dir;}
 const pre=(name,args)=>({hookEventName:'PreToolUse',conversationId:id,cwd:process.cwd(),toolCall:{name,args,id:randomUUID()}});
@@ -83,18 +84,18 @@ test('实际 SessionStart 不启动 daemon；子代理不发提示，也不能�
     const {parent}=verify(PANEL,overwrite,dir);
     assert.equal(parent.parentConversationId,child.parentConversationId);
     assert.equal(parent.nestingDepth,child.nestingDepth ?? child.depth);
-    const {invoke}=createServer({dir,call:()=>assert.fail('启动卡不访问 IPC')});
+    const {invoke}=createServer({dir,call:()=>assert.fail('面板链接不访问 IPC')});
     assert.equal((await invoke(PANEL,overwrite)).structuredContent.parentId,id);
   }
 });
-test('lazy 包装只识别本插件；其他工具保持原宿主权限；模型不能把启动卡作为文本读取',async t=>{
+test('lazy 包装只识别本插件；其他工具保持原宿主权限',async t=>{
   const dir=tmp(t),payload={taskId:'abc'};
   const lazy=(server,tool)=>pre('call_mcp_tool',{ServerName:server,ToolName:tool,Arguments:JSON.stringify(payload)});
   const {overwrite:{Arguments}}=await handle(lazy('summon-hud_desk','codex_status'),{dir});
   assert.equal(verify('codex_status',JSON.parse(Arguments),dir).parent.id,id);
   assert.deepEqual(await handle(lazy('unrelated_desk',PANEL),{dir}),{decision:'allow'});
-  assert.equal((await handle(pre('read_resource',{ServerName:'summon-hud_desk',Uri:URI}),{dir})).decision,'deny');
-  assert.equal((await handle(pre('read_resource',{ServerName:'unrelated',Uri:URI}),{dir})).decision,'allow');
+  assert.equal((await handle(pre('read_resource',{ServerName:'summon-hud_desk',Uri:oldResourceUri}),{dir})).decision,'allow');
+  assert.equal((await handle(pre('read_resource',{ServerName:'unrelated',Uri:oldResourceUri}),{dir})).decision,'allow');
 });
 
 test('协作工具要求验签并固定父会话；等待保留单任务和多任务结果',async t=>{
@@ -154,7 +155,7 @@ test('长 Codex 结果可按事件续读，不仅保留首段',()=>{
   assert.equal(page.nextOffset,null);assert.equal(brief.events[0].text+page.text,all);
 });
 
-// 通过真实 stdin/stdout 握手，覆盖宿主发现、非 UI 客户端以及单文件界面资源。
+// 通过真实 stdin/stdout 握手，验证支持 MCP Apps 的宿主也不会发现旧资源。
 async function session(t,capabilities) {
   const home=tmp(t);
   const child=spawn(process.execPath,[path.resolve(__dirname,'../host/server.cjs')],{
@@ -169,29 +170,32 @@ async function session(t,capabilities) {
   }
   const init=await request('initialize',{protocolVersion:'2025-11-25',capabilities,clientInfo:{name:'contract-test',version:'1.0'}});
   assert.equal(init.serverInfo.name,'summon-hud');
-  assert.equal(init.serverInfo.version,'2.1.1');
+  assert.equal(init.serverInfo.version,'2.1.2');
   child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
-  return Object.assign(request,{home});
+  return Object.assign(request,{home,init});
 }
-test('MCP 只公布聊天启动卡，不注册入口或提供完整面板接口',{timeout:12000},async t=>{
+test('MCP 对支持 UI 的客户端也只公布面板链接，不支持资源枚举或读取',{timeout:12000},async t=>{
   const send=await session(t,{extensions:{'io.modelcontextprotocol/ui':{},'com.google.antigravity/ui':{entrypoints:['aux_pane','global']}}});
   const {tools}=await send('tools/list');const panel=tools.find(x=>x.name===PANEL);
-  assert.deepEqual(tools.filter(x=>x._meta?.['com.google.antigravity/ui']),[]);
-  assert.deepEqual(panel._meta,{ui:{resourceUri:URI}});
+  assert.deepEqual(send.init.capabilities,{tools:{}});
+  assert.doesNotMatch(JSON.stringify(tools),/"(?:resourceUri|com\.google\.antigravity\/ui)":/);
   assert.equal(panel.title,'agy召唤符');
   assert.ok(!tools.some(t=>t.name==='summon_panel_action'));
-  const {contents:[r]}=await send('resources/read',{uri:URI});
-  assert.equal(r.mimeType,'text/html;profile=mcp-app');
-  assert.match(r.text,/id="open-summon"/);assert.match(r.text,/com\.google\.antigravity\/toggle-aux-pane/);
-  assert.doesNotMatch(r.text,/__SUMMON_PANEL_META__|data:image\/jpeg|<script[^>]*src=/);
+  await assert.rejects(send('resources/list'),/Method not found/i);
+  await assert.rejects(send('resources/read',{uri:oldResourceUri}),/Method not found/i);
   const result=await send('tools/call',{name:PANEL,arguments:{}});
-  assert.ok(result.content[0].text.includes('[agy召唤符]('+SIDECAR_URI+')'));
+  assert.deepEqual(result,{content:[{type:'text',text:panelText}]});
   assert.deepEqual(fs.readdirSync(send.home),[]);
 });
-test('非界面客户端不会发现资源，仍可使用 Sidecar 聊天链接',async t=>{
+test('非界面客户端可用宿主绑定打开链接，不登记空父会话',async t=>{
   const send=await session(t,{});
-  assert.equal((await send('resources/list')).resources.length,0);
-  assert.ok((await send('tools/call',{name:PANEL,arguments:{}})).content[0].text.includes(SIDECAR_URI));
+  const h=pre(direct(PANEL),{});
+  const hostBinding=issue(h,PANEL,{},send.home);
+  const before=fs.readdirSync(send.home);
+  assert.deepEqual(await send('tools/call',{name:PANEL,arguments:{hostBinding}}),
+    {content:[{type:'text',text:panelText}],structuredContent:{parentId:id}});
+  assert.deepEqual(fs.readdirSync(send.home),before);
+  assert.equal((await send('tools/call',{name:PANEL,arguments:{hostBinding:'invalid'}})).isError,true);
 });
 
 // 登记失败发生在业务调用之前。同一凭证能补登记一次，但成功后不能重派。
@@ -216,23 +220,6 @@ test('登记失败可重试；工作区去重，省略的权限不被宿主覆�
   assert.equal(jobs,1);
 });
 
-test('ui:// 只加载启动卡和桥接，正确转义内联脚本',t=>{
-  const dir=tmp(t);
-  fs.mkdirSync(path.join(dir,'host/dist'),{recursive:true});
-  const write=(file,text)=>fs.writeFileSync(path.join(dir,file),text);
-  const template='<style>main{}</style><button id="open-summon"></button><!-- launcher-bridge -->';
-  write('host/launcher.html',template);
-  assert.throws(()=>renderResource(dir),/bridge\.js/);
-  write('host/dist/bridge.js','console.log("</script>")');
-  const {text}=renderResource(dir);
-  assert.ok(text.includes('console.log("<\\/script>")'));
-  const config=JSON.parse(text.match(/window\.__SUMMON_LAUNCHER__=(.*?);/)[1]);
-  assert.deepEqual(config,{version:'2.1.1',uri:SIDECAR_URI});
-  assert.doesNotMatch(text,/<script[^>]*src=/);
-  write('host/launcher.html',template.replace('<!-- launcher-bridge -->',''));
-  assert.throws(()=>renderResource(dir),/启动卡资源不完整/);
-});
-
 test('离线暂存安装能加载发布产物；缺少 Sidecar 或残留外部脚本会拒绝升级',async t=>{
   const home=process.env.SUMMON_HUD_HOME;
   process.env.SUMMON_HUD_HOME=tmp(t);
@@ -242,11 +229,12 @@ test('离线暂存安装能加载发布产物；缺少 Sidecar 或残留外部�
   const file=name=>path.join(stage,name);
   assert.equal(installed.installed,true);
   assert.ok(fs.existsSync(file('host/wait.cjs')));
-  for (const excluded of ['docs','test','node_modules'])
+  for (const excluded of ['docs','test','node_modules','host/launcher.html','host/resource.cjs','host/bridge.mjs',
+    'host/dist/bridge.js','host/dist/bridge.js.licenses.txt'])
     assert.equal(fs.existsSync(file(excluded)),false,excluded);
   assert.deepEqual(fs.readdirSync(stage,{recursive:true}).filter(name=>/\.md$/i.test(name))
     .map(name=>name.split(path.sep).join('/')),['skills/summon-codex/SKILL.md']);
-  assert.equal(JSON.parse(fs.readFileSync(file('.install-meta.json'))).version,'2.1.1');
+  assert.equal(JSON.parse(fs.readFileSync(file('.install-meta.json'))).version,'2.1.2');
   assert.equal(JSON.parse(fs.readFileSync(file('sidecars/panel/sidecar.json'),'utf8')).command,process.execPath);
   // 从安装后的两层目录导入，验证 client、白名单和 UI 路径不是只在源码布局有效。
   const {createSidecarHandlers}=await import(require('node:url').pathToFileURL(file('sidecars/panel/main.mjs')).href);
@@ -256,7 +244,7 @@ test('离线暂存安装能加载发布产物；缺少 Sidecar 或残留外部�
   fs.writeFileSync(index,html.replace('</head>','<script src="/遗漏.js"></script></head>'));
   assert.throws(()=>verifyStage(stage),/面板资源不完整/);
   fs.writeFileSync(index,html);
-  for (const name of ['ui/components.js','ui/assets/wechat-reward.jpg']) {
+  for (const name of ['ui/components.js','ui/assets/wechat-reward.jpg','sidecars/panel/sidecar-bridge.js']) {
     const bytes=fs.readFileSync(file(name));
     fs.unlinkSync(file(name));
     assert.throws(()=>verifyStage(stage),new RegExp(path.basename(name)));
@@ -264,14 +252,21 @@ test('离线暂存安装能加载发布产物；缺少 Sidecar 或残留外部�
   }
   const manifestFile=file('sidecars/panel/sidecar.json'), manifest=fs.readFileSync(manifestFile,'utf8');
   const parsed=JSON.parse(manifest);
-  parsed.ui_config.views[1]={...parsed.ui_config.views[0]};
+  parsed.ui_config.views[1]={path:'/workspace',entrypoint:'SIDECAR_UI_ENTRYPOINT_SIDEBAR',title:'agy召唤符'};
   fs.writeFileSync(manifestFile,JSON.stringify(parsed));
-  assert.throws(()=>verifyStage(stage),/各注册一个/);
+  assert.throws(()=>verifyStage(stage),/只注册一个/);
   fs.writeFileSync(manifestFile,manifest);
   const panel=require(file('host/server.cjs')).toolDefs.find(t=>t.name===PANEL);
-  panel._meta['com.google.antigravity/ui']={entrypoints:[{type:'aux_pane'}]};
-  assert.throws(()=>verifyStage(stage),/不能注册左栏或右栏入口/);
-  delete panel._meta['com.google.antigravity/ui'];
-  fs.renameSync(file('sidecars/panel/sidecar-bridge.js'),file('sidecars/panel/sidecar-bridge.missing'));
-  assert.throws(()=>verifyStage(stage),/sidecar-bridge\.js/);
+  for (const meta of [{ui:{resourceUri:oldResourceUri}},{'com.google.antigravity/ui':{}}]) {
+    panel._meta=meta;
+    assert.throws(()=>verifyStage(stage),/不得声明界面资源或入口/);
+  }
+  delete panel._meta;
+  const components=file('ui/components.js'), js=fs.readFileSync(components);
+  fs.writeFileSync(components,'const =');
+  assert.throws(()=>verifyStage(stage),SyntaxError);
+  fs.writeFileSync(components,js);
+  const reward=file('ui/assets/wechat-reward.jpg');
+  fs.writeFileSync(reward,Buffer.from([0xff,0xd8,0,0]));
+  assert.throws(()=>verifyStage(stage),/完整的 JPEG/);
 });

@@ -116,7 +116,7 @@
     } catch {
       const n = el('textarea');
       n.value = value;
-      (dialog.open ? $('dialog-body') : document.body).append(n);
+      (dialog.open ? $('dialog-body') : $('hud-shell')).append(n);
       n.select();
       let ok = false;
       try {
@@ -559,7 +559,7 @@
     [...document.querySelectorAll('[data-tab]')].forEach((n, i) => {
       const yes = n.dataset.tab === prefs.viewTab;
       n.setAttribute('aria-pressed', yes);
-      if (yes) n.parentNode.style.setProperty('--index', i);
+      if (yes) n.parentNode.style.setProperty('--hud-index', i);
     });
     const unpaged = !!q || prefs.viewTab !== 'all';
     reconcile(
@@ -1552,7 +1552,7 @@
       const tab = $('tab-' + id), selected = id === activeTab;
       tab.setAttribute('aria-selected', selected);
       tab.tabIndex = selected ? 0 : -1;
-      if (selected) settingsNav.style.setProperty('--index', i);
+      if (selected) settingsNav.style.setProperty('--hud-index', i);
       tabPanels.get(id).panel.hidden = !selected;
     }
     const active = tabPanels.get(activeTab);
@@ -1726,8 +1726,7 @@
     return () => {
       const c = state.connection || {}, d = c.daemon, service = c.codex, title = c.antigravity;
       const mode = String(b?.mode || '').toLowerCase();
-      bridge({ state: connected ? '已连接' : '重连中', mode: mode.includes('sidecar') ? 'Sidecar' :
-        mode.includes('mcp') ? 'MCP App' : '未上报' });
+      bridge({ state: connected ? '已连接' : '重连中', mode: mode.includes('sidecar') ? 'Sidecar' : '未上报' });
       daemon({ state: d?.ok ? (connected ? '正常' : '上次正常') : '未取得状态', pid: d?.pid,
         uptime: d?.startedAt ? dur(Math.max(0, Date.now() - d.startedAt)) : '—', version: d?.version });
       codex({ state: service ? codexStates[service.status]?.[2] : '未取得状态',

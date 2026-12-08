@@ -37,4 +37,4 @@ try { npm run test:live } finally { Remove-Item Env:SUMMON_CODEX_LIVE }
 
 ## 哪些数据来自宿主
 
-项目不是 Codex 线程属性。[调度器](../src/projects.cjs)只读 Antigravity 项目配置，按父会话目录匹配项目；目录分组不改变派单权限或任务归属。2.1.1 起，[Sidecar](../host/sidecar/sidecar.json)独占右栏 `/` 和左栏 `/workspace`；[MCP](../host/server.cjs)只提供聊天里的启动卡。右栏用宿主提供的会话 ID 核对会话索引，左栏不带当前对话。多根工作区没有宿主给定的 `cwd` 时，手动派单需要选定本次工作目录。打开面板或普通会话不会建立历史；第一笔任务或资料与父会话由 SQLite 一次提交。
+项目不是 Codex 线程属性。[调度器](../src/projects.cjs)只读 Antigravity 项目配置，按父会话目录匹配项目；目录分组不改变派单权限或任务归属。2.1.2 起，[Sidecar](../host/sidecar/sidecar.json)只注册右栏 `/`。从 **+ → 插件 → agy召唤符** 打开，或点击 [MCP](../host/server.cjs) 的 `open_summon_panel` 在对话中返回的 [agy召唤符](sidecar://summon-hud/panel/) 链接。右栏用宿主提供的会话 ID 核对会话索引。多根工作区没有宿主给定的 `cwd` 时，手动派单需要选定本次工作目录。仅打开面板或普通会话不会建立历史；第一笔任务或资料与父会话由 SQLite 一次提交。

@@ -13,10 +13,6 @@ async function handle(input, {call,dir} = {}) {
     return {};
   }
   if (input.hookEventName !== 'PreToolUse') return {};
-  // App 自己加载 HTML 不经过模型的 read_resource；阻止模型把界面专用能力当作文本读取。
-  const c=input.toolCall;
-  if(c?.name==='read_resource' && /^summon[-_]hud_desk$/.test(c.args?.ServerName) && c.args?.Uri==='ui://summon-hud/desk.html')
-    return {decision:'deny',reason:'这是仅供agy召唤符显示的界面资源；请使用 open_summon_panel。'};
   const target = targetOf(input.toolCall);
   if (!target) return {decision:'allow'};
   if (target.name !== PANEL && !Object.hasOwn(AGENT_TOOLS,target.name)) return {decision:'allow'};

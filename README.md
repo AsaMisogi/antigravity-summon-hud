@@ -1,7 +1,7 @@
 # agy召唤符（Antigravity Summon HUD）
 
 <p>
-  <img alt="Version 2.1.1" src="https://img.shields.io/badge/version-2.1.1-5B63D3">
+  <img alt="Version 2.1.2" src="https://img.shields.io/badge/version-2.1.2-5B63D3">
   <a href="LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/license-MIT-2E7D5A"></a>
   <img alt="Node.js &gt;=22" src="https://img.shields.io/badge/Node.js-%3E%3D22-3C873A">
   <img alt="Antigravity Plugin" src="https://img.shields.io/badge/Antigravity-Plugin-444C67">
@@ -9,15 +9,15 @@
 
 **以此符召唤来自codex的灵体们，为你而战**
 
-在 Antigravity 对话里把工作交给本机 Codex。左边开整页统筹多条任务，右边开侧栏跟进当前聊天；任务跑起来后，不必让模型反复问「做完了吗」。
+在 Antigravity 对话里把工作交给本机 Codex。在对话右栏派单、跟进任务和查看历史；任务跑起来后，不必让模型反复问「做完了吗」。
 
-[![深色整页工作台：左边是项目、会话与任务；右边是任务结论与可折叠的执行时间线。](docs/screenshots/workspace-wide.png)](docs/screenshots/workspace-wide.png)
+[![右栏展开后：历史目录与任务时间线并排。](docs/screenshots/workspace-wide.png)](docs/screenshots/workspace-wide.png)
 
-*整页工作台：多项目任务与执行时间线一屏可见，额度和更新提示留在顶栏。文中截图使用虚构项目、任务、额度和更新数据，点击可看原图。*
+*宽右栏可并排查看历史目录与任务时间线。文中截图使用虚构项目、任务、额度和更新数据，点击可看原图。*
 
 ## 快速开始
 
-需要 **Windows**、支持左右栏 Sidecar 的 **Antigravity 桌面版**、已登录的本机 **Codex**，以及 **Node.js 22.13 或更新版本**。聊天启动卡还需要宿主支持 MCP Apps。用 Git 获取源码或使用面板增量更新时，命令行需能找到 **Git**。
+需要 **Windows**、支持右栏 Sidecar 的 **Antigravity 桌面版**、已登录的本机 **Codex**，以及 **Node.js 22.13 或更新版本**。用 Git 获取源码或使用面板增量更新时，命令行需能找到 **Git**。
 
 1. 用 PowerShell 克隆仓库并安装：
 
@@ -27,16 +27,16 @@
    npm run install:local
    ```
 
-   已下载 ZIP 时只需在解压后的项目根目录运行最后一行。仓库附带宿主运行包，安装前无需运行 `npm install`。**从 2.1.0 或更早版本升级到 2.1.1**：先等任务结束并退出 Antigravity，再用 2.1.1 源码运行 `npm run install:local`。2.1.0 的更新器仍要求旧版的重复入口清单，不能验收新清单；本地安装会保留任务历史、设置和协作资料。
+   已下载 ZIP 时只需在解压后的项目根目录运行最后一行。仓库附带宿主运行包，安装前无需运行 `npm install`。**从 2.1.1 或更早版本升级到 2.1.2**：先等任务结束并退出 Antigravity，再用 2.1.2 源码运行 `npm run install:local`。旧更新器仍要求已移除的入口文件，请用本地安装；任务历史、设置和协作资料会保留。
 
-2. 重新打开 Antigravity。在左栏「插件」下点击 **agy召唤符**，即可打开整页工作台。
+2. 重新打开 Antigravity，在对话右侧选择 **+ → 插件 → agy召唤符**。也可以在对话里说「打开 agy召唤符」，再点击回复里的 **agy召唤符** 链接。
 3. 打开一个项目对话，直接说：
 
    > 用 agy召唤符让 Codex 只读分析当前项目：找出启动时最耗时的一步，给我依据和一个改进建议。
 
 ## 派出去，再接着聊
 
-- **左栏整页统筹，右栏贴着对话。** 左栏工作台按「项目 → Antigravity 会话 → Codex 任务」组织。右栏从 **+ → 插件 → agy召唤符** 打开，或在对话里说「打开 agy召唤符」后点击启动卡。新对话可在右栏点击「派发第一单」；只有成功派单或发布资料后，这条对话才进入历史目录。关掉面板不会取消任务。
+- **右栏同时看当前对话和历史。** 历史按「项目 → Antigravity 会话 → Codex 任务」组织。新对话可点击「派发第一单」；成功派单或发布资料后，这条对话才进入历史目录。关掉面板不会取消任务。
 - **零 Token 后台等待。** 派单后由本机事件通知 Antigravity；任务完成、需要追问或审批时再接着处理。后台等候本身不消耗模型 Token，Codex 执行任务仍使用账户额度。默认 10 分钟兜底报告一次状态，到点不停止、不重派。
 - **让任务接力，不用手动搬结果。** 比如请 Codex「先梳理导出字段并发布到协作资料板，再让另一个任务引用这份资料写校验测试」。有依赖的任务等前置结果，独立任务可以并行；资料只在同一个 Antigravity 会话内共享。
 - **进度、结论和额度分开看。** 顶栏显示账户剩余额度，点开可看重置时间；任务详情保留结构化时间线，折叠工具步骤，把任务指令、进展和结论留在阅读区。打开「运行信息」可查看本轮的模型和上下文占用。
@@ -53,6 +53,8 @@
 ## 更新、卸载与本地数据
 
 **更新。** 插件启动后默认静默检查项目 GitHub 仓库的 `main` 分支，用本地 Git 缓存增量下载新内容。检查不会启动 Codex，也不会自动安装。顶栏出现「有更新」时，点击它，或进入 **设置 → 协作与关于 → 版本与更新**。确认版本与提交后点「立即增量更新」。任务还在执行、待答或排队时，等它们结束再更新；安装完成后重启或重载 Antigravity。
+
+如果旧对话恢复了两个同名右栏标签，关闭旧启动卡，保留能显示任务目录的标签。新版不会创建启动卡，也不会改写 Antigravity 已保存的标签。
 
 网络不可用或 Git 无权访问时，可以先继续使用现有版本。若从含本地修改的源码安装，插件不会覆盖这些改动；请改用干净的发布源码，再运行 `npm run install:local`。
 

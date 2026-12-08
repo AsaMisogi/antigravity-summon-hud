@@ -35,8 +35,8 @@ function fixture(t,{home:customHome}={}) {
   const home = customHome || path.join(dir,'data');
   const work = path.join(dir,'source'), remote = path.join(dir,'remote.git'), config = path.join(dir,'config');
   fs.mkdirSync(work);
-  const files = ['package.json','LICENSE','src','ui','host/package.json','host/plugin','host/sidecar','host/dist','host/launcher.html',
-    ...['server','binding','hook','resource','ui-actions','wait'].map(n=>'host/'+n+'.cjs')];
+  const files = ['package.json','LICENSE','src','ui','host/package.json','host/plugin','host/sidecar','host/dist',
+    ...['server','binding','hook','ui-actions','wait'].map(n=>'host/'+n+'.cjs')];
   fs.mkdirSync(path.join(work,'host'));
   for (const name of files) fs.cpSync(path.join(source,name),path.join(work,name),{recursive:true});
   git('init','--initial-branch=main',work);
@@ -161,7 +161,7 @@ test('引用缺失、远端离线、HTTP 鉴权失败、超时和 Git 缺失分�
 test('真实首拉与后续增量 fetch，安装绑定 SHA、留旧版与用户数据；新进程确认重载',{timeout:25000},async t=>{
   const f=fixture(t,{home:ipcHome}); await f.startup();
   const installedBefore=JSON.parse(fs.readFileSync(path.join(f.root,'.install-meta.json')));
-  assert.deepEqual({...installedBefore,installedAt:null},{format,version:'2.1.1',commit:f.base,
+  assert.deepEqual({...installedBefore,installedAt:null},{format,version:'2.1.2',commit:f.base,
     ref:'refs/heads/main',remote:f.remote,dirty:false,installedAt:null});
   assert.equal((await update(f).checkForUpdates()).status,'up_to_date');
   const argsSeen=[];
@@ -174,10 +174,10 @@ test('真实首拉与后续增量 fetch，安装绑定 SHA、留旧版与用户�
       await assert.rejects(call('health',{},{start:false}),e=>['ENOENT','ECONNREFUSED'].includes(e.code));
       await assert.rejects(call('waitDefaults'),{code:'BUSY'});
     }});
-  const first=f.advance('2.1.2','release one');
+  const first=f.advance('2.1.3','release one');
   const found=await u.checkForUpdates({force:true});
   assert.equal(found.status,'update_available');
-  assert.deepEqual(found.candidate,{version:'2.1.2',commit:first,shortCommit:first.slice(0,8),title:'release one',relation:'fast_forward'});
+  assert.deepEqual(found.candidate,{version:'2.1.3',commit:first,shortCommit:first.slice(0,8),title:'release one',relation:'fast_forward'});
   assert.equal(git('--git-dir='+repo,'rev-parse','--is-bare-repository'),'true');
 
   const target=f.advance('2.2.0','release two');
@@ -233,7 +233,7 @@ test('Windows：从安装根目录和子目录启动的 MCP 与 Sidecar 保持�
   {skip:process.platform!=='win32',timeout:25000},async t=>{
     const f=fixture(t); await f.startup();
     const u=createUpdater({root:f.root,home:f.home,env:f.env});
-    const first=f.advance('2.1.2','first fetch');
+    const first=f.advance('2.1.3','first fetch');
     assert.equal((await u.checkForUpdates()).candidate?.commit,first);
 
     const env={...process.env,...f.env,SUMMON_HUD_HOME:f.home};
@@ -247,7 +247,7 @@ test('Windows：从安装根目录和子目录启动的 MCP 与 Sidecar 保持�
       return message.result;
     };
     const init=await request(1,'initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'update-test',version:'1.0'}});
-    assert.equal(init.serverInfo.version,'2.1.1');
+    assert.equal(init.serverInfo.version,'2.1.2');
     mcp.child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
 
     // 仅代替 Antigravity 提供的 SDK；cwd 切换和 HTTP 路由走安装包的真实入口。
@@ -256,7 +256,7 @@ test('Windows：从安装根目录和子目录启动的 MCP 与 Sidecar 保持�
     write(sdk,'index.js',`
       exports.SidecarApp=class {
         async run() {
-          const server=require('node:http').createServer((_req,res)=>res.end());
+          const server=require('node:http').createServer((_req,res)=>res.writeHead(404).end());
           server.listen(0,'127.0.0.1');
           await require('node:events').once(server,'listening');
           console.log(server.address().port);
@@ -277,8 +277,8 @@ test('Windows：从安装根目录和子目录启动的 MCP 与 Sidecar 保持�
       return reply.text();
     };
     const original=await readPanel();
-    assert.match(original,/__SUMMON_PANEL_META__=\{"version":"2\.1\.1"/);
-    assert.equal(await readPanel('/workspace'),original);
+    assert.match(original,/__SUMMON_PANEL_META__=\{"version":"2\.1\.2"/);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/workspace`,{signal:t.signal})).status,404);
 
     const target=f.advance('2.2.0','incremental update while hosts are online');
     const found=await u.checkForUpdates({force:true});
@@ -338,7 +338,7 @@ test('残缺候选验包失败不停止 daemon；提交失败逆序恢复整套�
   let stopped=0;
   const u=update(f,{idle:()=>{},stop:()=>{stopped++;}});
   const component=path.join(f.work,'ui/components.js'), bytes=fs.readFileSync(component);
-  const bad=f.advance('2.1.2','missing component',()=>fs.unlinkSync(component));
+  const bad=f.advance('2.1.3','missing component',()=>fs.unlinkSync(component));
   await u.checkForUpdates();
   const failed=await u.applyUpdate(bad);
   assert.equal(failed.status,'error');

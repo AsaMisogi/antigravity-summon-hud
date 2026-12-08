@@ -3,7 +3,7 @@
   "args": ["main.mjs"],
   "restart_policy": "always",
   "display_name": "agy召唤符",
-  "description": "在对话右栏派发任务，在左栏工作台查看跨会话历史。",
+  "description": "在对话右栏派发任务、跟进进度并查看跨会话历史。",
   "has_web_ui": true,
   "ui_config": {
     "display_name": "agy召唤符",
@@ -11,11 +11,6 @@
       {
         "path": "/",
         "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
-        "title": "agy召唤符"
-      },
-      {
-        "path": "/workspace",
-        "entrypoint": "SIDECAR_UI_ENTRYPOINT_SIDEBAR",
         "title": "agy召唤符"
       }
     ]

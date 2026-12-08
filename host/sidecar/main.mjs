@@ -1,4 +1,4 @@
-// 两个 Sidecar 视图共用同一份固定白名单资源；业务请求只在真实 HTTP 入口认证一次。
+// 右栏 Sidecar 使用固定白名单资源；业务请求只在真实 HTTP 入口认证一次。
 // 更新动作在宿主进程内完成，静态图片和版本状态都不依赖 daemon。
 import { readFile } from 'node:fs/promises';
 import { timingSafeEqual } from 'node:crypto';
@@ -39,7 +39,6 @@ export function isLocalHostRequest(req) {
 
 const assets = new Map([
   ['/', ['index.html', 'text/html']],
-  ['/workspace', ['index.html', 'text/html']],
   ['/style.css', ['style.css', 'text/css']],
   ['/bridge.js', [null, 'application/javascript']],
   ['/components.js', ['components.js', 'application/javascript']],
@@ -97,8 +96,7 @@ function sidecarRoutes({call=ipcCall,uiDir=uiRoot,bridgePath=bridgeFile,pin=fals
     } catch (err) { return json(err.code === 'ENOENT' ? 404 : 500,{error:'无法读取面板资源。'}); }
   }
   // 运行中的旧面板继续使用本进程启动时的 UI，避免换版后桥接和脚本跨版本混装。
-  const pinned = pin ? new Map([...assets.keys()].filter(key => key !== '/workspace').map(key => [key,readAsset(key)])) : null;
-  if (pinned) pinned.set('/workspace',pinned.get('/'));
+  const pinned = pin ? new Map([...assets.keys()].map(key => [key,readAsset(key)])) : null;
   return async (req,pathname) => {
     if (assets.has(pathname)) {
       if (req.method !== 'GET') return json(405, {error:'不支持此请求方法。'});

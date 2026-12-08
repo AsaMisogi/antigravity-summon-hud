@@ -20,67 +20,218 @@ const captureDir = () => {
   return dir;
 };
 
-test('聊天启动卡：真实 MCP Apps 握手、随宿主切主题，只在点击时打开 Sidecar',browserOptions,async t=>{
-  const {renderResource,SIDECAR_URI}=require('../host/resource.cjs');
-  const server=http.createServer((req,res)=>{
-    res.setHeader('content-type','text/html; charset=utf-8');
-    if(req.url==='/card') return res.end(renderResource().text);
-    res.end(`<!doctype html><style>body{margin:0} iframe{border:0;width:100%;height:100vh}</style>
-      <script>
-        window.requests=[];
-        window.outcome='ok';
-        addEventListener('message',({source,data:m})=>{
-          if(m?.jsonrpc!=='2.0') return;
-          const reply=o=>source.postMessage({jsonrpc:'2.0',id:m.id,...o},'*');
-          if(m.method==='ui/initialize') reply({result:{protocolVersion:m.params.protocolVersion,
-            hostInfo:{name:'fixture',version:'1'},hostCapabilities:{},
-            hostContext:{theme:'light',styles:{variables:{'--color-background-secondary':'#f5f7fb'}}}}});
-          if(m.method==='ui/notifications/initialized') source.postMessage({jsonrpc:'2.0',
-            method:'ui/notifications/tool-result',params:{content:[],structuredContent:{parentId:'old'}}},'*');
-          if(m.method==='com.google.antigravity/toggle-aux-pane') {
-            requests.push(m.params);
-            if(outcome==='unsupported') reply({error:{code:-32601,message:'Method not found'}});
-            else reply({result:outcome==='denied'?{isError:true}:{}});
-          }
-        });
-      </script><iframe title="启动卡" src="/card"></iframe>`);
+async function serveSidecar(t, options) {
+  const {createSidecarHandlers}=await import('../host/sidecar/main.mjs');
+  const handle=createSidecarHandlers(options);
+  const server=http.createServer(async(req,res)=>{
+    // Playwright 注入固定色板，宿主的 SDK 预加载由测试显式模拟。
+    if(req.url==='/preload.js'){res.setHeader('content-type','application/javascript');return res.end('');}
+    const r=await handle(req);
+    res.writeHead(r.status,{'content-type':r.contentType,...r.headers});res.end(r.body);
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   t.after(()=>server.close());
-  const browser=await chromium.launch({headless:true,executablePath:process.env.UI_CHROMIUM_PATH});
-  t.after(()=>browser.close());
-  const page=await browser.newPage({viewport:{width:530,height:180},colorScheme:'dark'});
-  const errors=[];
-  page.on('pageerror',e=>errors.push(e.message));
-  await page.goto('http://127.0.0.1:'+server.address().port);
-  const frame=page.frameLocator('iframe');
-  await frame.locator('html[data-theme=light]').waitFor({state:'attached'});
-  const button=frame.getByRole('button',{name:'打开 agy召唤符'}), status=frame.getByRole('status');
-  assert.equal(await frame.locator('main').evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(245, 247, 251)');
-  assert.deepEqual(await page.evaluate(()=>requests),[],'旧工具结果重放不打开面板');
-  await frame.locator('main').screenshot({path:path.join(captureDir(),'launcher-light.png')});
-  await button.focus();
-  await page.keyboard.press('Enter');
-  await button.waitFor();
-  assert.deepEqual(await page.evaluate(()=>requests),[{tabType:'sidecarView',uri:SIDECAR_URI}]);
-  assert(await status.isHidden());
-  await page.evaluate(()=>document.querySelector('iframe').contentWindow.postMessage({jsonrpc:'2.0',
-    method:'ui/notifications/host-context-changed',params:{theme:'dark',styles:{variables:{'--color-background-secondary':'#212733'}}}},'*'));
-  await frame.locator('html[data-theme=dark]').waitFor({state:'attached'});
-  await page.setViewportSize({width:280,height:210});
-  for (const outcome of ['denied','unsupported']) {
-    await page.evaluate(value=>{window.outcome=value;},outcome);
-    await button.click();
-    await status.getByText('无法从这里打开右栏。请在对话右侧选择「+ → 插件 → agy召唤符」。').waitFor();
-    assert(await button.isEnabled());
-  }
-  assert(await frame.locator('html').evaluate(el=>el.scrollWidth<=innerWidth));
-  await frame.locator('main').screenshot({path:path.join(captureDir(),'launcher-dark-narrow.png')});
-  assert.deepEqual(errors,[]);
-});
+  return 'http://127.0.0.1:'+server.address().port;
+}
 
-test('真实 Sidecar 页面：新对话首单进入正确项目，左栏只展示历史',browserOptions,async t=>{
-  const {createSidecarHandlers}=await import('../host/sidecar/main.mjs');
+// Antigravity 2.38.0 Onyx 的 20 个基础变量。--muted 是半透明填色，不是灰字。
+function onyxTokens(dark) {
+  const translucent = (a, b) => dark ? `rgb(255 255 255 / ${a})` : `rgb(10 10 12 / ${b})`;
+  const background = dark ? '#070708' : '#FFFFFF', primary = dark ? '#2F71E3' : '#2F75C3';
+  return {
+    '--background': background,
+    '--content': background,
+    '--foreground': dark ? '#FFFFFF' : '#0A0A0C',
+    '--primary': primary,
+    '--accent': primary,
+    '--primary-foreground': '#FFFFFF',
+    '--secondary': translucent(0.075, 0.06),
+    '--secondary-foreground': dark ? '#BCBDC6' : '#3F3F46',
+    '--muted': translucent(0.042, 0.038),
+    '--muted-foreground': dark ? '#87888F' : '#71717A',
+    '--placeholder': dark ? '#636470' : '#8E8E95',
+    '--sidebar': dark ? '#111114' : '#FAFAFA',
+    '--sidebar-secondary': translucent(0.09, 0.075),
+    '--sidebar-muted': translucent(0.048, 0.042),
+    '--card': dark ? '#131317' : '#FFFFFF',
+    '--card-border': translucent(0.08, 0.07),
+    '--border': translucent(0.06, 0.06),
+    '--code-foreground': 'color-mix(in oklab, var(--secondary-foreground) 65%, var(--primary))',
+    '--error': dark ? '#DE5555' : '#F05151',
+    '--editor-font-family': '"Google Sans Code", ui-monospace, monospace',
+  };
+}
+
+// 让浏览器按绘制顺序叠加计算色（包括 color-mix、rgba），再读出 sRGB 像素算相对亮度。
+async function measureContrast(page, checks) {
+  return page.evaluate((checks) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const backdrops = (el) => {
+      const colors = [];
+      for (let node = el; node; node = node.parentElement)
+        colors.unshift(getComputedStyle(node).backgroundColor);
+      return colors;
+    };
+    const luminance = (colors) => {
+      ctx.clearRect(0, 0, 1, 1);
+      for (const color of colors) {
+        ctx.fillStyle = color;
+        ctx.fillRect(0, 0, 1, 1);
+      }
+      const pixel = ctx.getImageData(0, 0, 1, 1).data;
+      if (pixel[3] !== 255) throw Error('测试色板必须有不透明的画布底色');
+      return [.2126, .7152, .0722].reduce((sum, weight, index) => {
+        const s = pixel[index] / 255;
+        return sum + weight * (s <= .04045 ? s / 12.92 : ((s + .055) / 1.055) ** 2.4);
+      }, 0);
+    };
+    return checks.flatMap(([label, selector, property = 'color', pseudo = null, outside = false, underlay]) => {
+      const nodes = [...document.querySelectorAll(selector)].filter(n => n.checkVisibility());
+      if (!nodes.length) throw Error('找不到可见的对比度检查对象：' + selector);
+      return nodes.map(el => {
+        const style = getComputedStyle(el, pseudo), fg = style[property];
+        if (property === 'outlineColor' && (style.outlineStyle === 'none' || !el.matches(':focus-visible')))
+          throw Error('没有可见的键盘焦点：' + selector);
+        if (property === 'borderTopColor' && (style.borderTopStyle === 'none' || style.borderTopWidth === '0px'))
+          throw Error('控件没有边界：' + selector);
+        const bg = backdrops(outside ? el.parentElement : el);
+        // 分段条的选中色是一块位于按钮下方的滑块，不是按钮的祖先。
+        if (underlay) bg.splice(-1, 0, getComputedStyle(el.parentElement.querySelector(underlay)).backgroundColor);
+        if (pseudo === '::placeholder' && style.opacity !== '1') throw Error('浏览器降低了占位字的不透明度');
+        const a = luminance(bg), b = luminance([...bg, fg]);
+        const threshold = property === 'color' ? 4.5 : 3;
+        return { label, threshold, ratio: (Math.max(a, b) + .05) / (Math.min(a, b) + .05) };
+      });
+    });
+  }, checks);
+}
+
+async function checkHostThemes(t, browser, fixture) {
+  for (const [name, pattern] of [
+    ['style.css', /(--[\w-]+)\s*:/g],
+    ['app.js', /\.style\.setProperty\(['"](--[\w-]+)/g],
+    ['components.js', /\.style\.setProperty\(['"](--[\w-]+)/g],
+  ]) {
+    for (const [, token] of fs.readFileSync(path.join(root, name), 'utf8').matchAll(pattern))
+      assert.match(token, /^--hud-/, `HUD 不能写宿主变量：${name} ${token}`);
+  }
+  const state = structuredClone(fixture);
+  state.tasks[0].contextIds = ['fixture-note'];
+  state.uiPrefs = { fontScale: 'lg' };
+  state.revision = 1;
+  const update = { status: 'update_available', checkedAt: '2026-12-07T08:00:00.000Z',
+    candidate: { version: '2.2.0', commit: '0123abcd'.repeat(5), title: '改进任务时间线的可读性' } };
+  let finishCheck, checkStarted;
+  const base = await serveSidecar(t, { updater: {
+    getUpdateStatus: () => update,
+    checkForUpdates: () => new Promise(resolve => {
+      finishCheck = () => resolve(update);
+      checkStarted();
+    }),
+  }, call: async (action, payload) => {
+    if (action === 'snapshot') {
+      const detailTaskId = payload.taskId || state.detailTaskId;
+      return { ...state, detailTaskId, tasks: state.tasks.map(({ events, ...task }) =>
+        task.id === detailTaskId ? { ...task, events } : task) };
+    }
+    if (action === 'uiPrefs') return Object.assign(state.uiPrefs, payload);
+    throw Error('未预期的色板测试操作：' + action);
+  } });
+  const page = await browser.newPage({ colorScheme: 'light', reducedMotion: 'reduce' });
+  t.after(async () => { finishCheck?.(); await page.close(); });
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.goto(base);
+  await page.getByRole('heading', { name: state.tasks[0].title }).waitFor();
+  for (const theme of ['dark', 'light']) {
+    const dark = theme === 'dark';
+    await page.setViewportSize({ width: 940, height: 760 });
+    // 模拟实际 preload：根节点内联变量 + body 内联画布、前景和字体。
+    await page.evaluate(tokens => {
+      for (const [key, value] of Object.entries(tokens)) document.documentElement.style.setProperty(key, value);
+      Object.assign(document.body.style, {
+        margin: '0', padding: '0', background: 'var(--background, #fafafa)', color: 'var(--foreground, #333)',
+        fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+      });
+    }, onyxTokens(dark));
+    await page.locator(`html[data-theme=${theme}]`).waitFor({state:'attached'});
+    assert.deepEqual(await page.locator('.hud-shell').evaluate(n => {
+      const hud = getComputedStyle(n), host = getComputedStyle(document.body);
+      return [hud.backgroundColor, hud.color, hud.fontSize, hud.fontFamily !== host.fontFamily];
+    }), [dark ? 'rgb(7, 7, 8)' : 'rgb(255, 255, 255)', dark ? 'rgb(255, 255, 255)' : 'rgb(10, 10, 12)', '16px', true]);
+    const values = [];
+    const measure = async checks => values.push(...await measureContrast(page, checks));
+    const shot = name => page.screenshot({path:path.join(captureDir(), `onyx-${theme}-${name}.png`), animations:'disabled'});
+    await measure([
+      ['已连接', '#connection.online'], ['会话计数', '.count'],
+      ['已完成', '.status-tag.state-completed'], ['步骤摘要', '.step-summary'], ['步骤计时', '.step-stat'],
+      ['搜索占位字', 'input[type=search]', 'color', '::placeholder'],
+      ['资料标签', '.context-tag:not(.context-board-btn)'], ['蓝底资料按钮', '.context-board-btn'],
+      ['搜索图标', '.search .ico', 'stroke'], ['搜索边框', '.search', 'borderTopColor', null, true],
+      ['筛选箭头', '.select-trigger .select-arrow', 'stroke'],
+      ['下拉边框', '.select-trigger', 'borderTopColor', null, true],
+      ['计量条', '#limits .meter-track i', 'backgroundColor', null, true],
+    ]);
+    await shot('board');
+    const search = page.getByRole('searchbox');
+    await search.fill('分析应用');
+    await measure([['搜索文字', 'input[type=search]'], ['搜索键盘焦点', '#search', 'outlineColor']]);
+    await search.clear();
+    await page.setViewportSize({ width: 520, height: 830 });
+    await page.getByRole('button', { name:'调度设置' }).click();
+    await page.getByRole('tab', { name:'Codex', exact:true }).click();
+    await measure([
+      ['返回工作台', '#settings-back'], ['辅助提示', '#settings-view .hint'], ['辅助说明', '#settings-view .subtext'],
+      ['表单边框', '#settings-view input[type=number]', 'borderTopColor', null, true],
+      ['主按钮', '#settings-view button.primary'],
+    ]);
+    await shot('settings');
+    await page.getByRole('tab', { name:'界面与目录' }).click();
+    const toggle = page.getByRole('switch', { name:'默认折叠过程步骤' });
+    for (const checked of [true, false]) {
+      if (await toggle.getAttribute('aria-checked') !== String(checked)) await toggle.click();
+      const s = `.toggle-switch[aria-checked=${JSON.stringify(String(checked))}]`;
+      await measure([
+        [`开关描边 ${checked}`, s, 'borderTopColor', null, true],
+        [`开关滑块 ${checked}`, s, 'backgroundColor', '::before'],
+      ]);
+    }
+    await toggle.click(); // 还原默认折叠，下一张工作台截图保持同样的内容。
+    await shot('interface');
+    await page.getByRole('tab', { name:'协作与关于' }).click();
+    const reward = page.getByAltText('朝禊ASOGI 微信赞赏码');
+    await reward.evaluate(n => n.decode());
+    assert.deepEqual(await reward.evaluate(n => [
+      getComputedStyle(n.parentElement).backgroundColor, getComputedStyle(n).filter,
+    ]), ['rgb(255, 255, 255)', 'none']);
+    await measure([
+      ['关于链接', '.about-link'], ['更新说明', '.update-candidate .subtext'], ['赞赏说明', '.reward-card .subtext'],
+      ['选中设置页签', '#settings-view [role=tab][aria-selected=true]', 'color', null, false, 'i'],
+    ]);
+    await shot('about');
+    const started = new Promise(resolve => { checkStarted = resolve; });
+    await page.getByRole('button', { name:'检查更新', exact:true }).click();
+    await started;
+    const disabled = page.getByRole('button', { name:'立即增量更新' });
+    assert(await disabled.isDisabled());
+    assert.equal(await disabled.evaluate(n => getComputedStyle(n).opacity), '1');
+    await measure([['禁用主按钮', '#version-update button.primary:disabled']]);
+    finishCheck();
+    finishCheck = undefined;
+    await page.getByRole('button', { name:'检查更新', exact:true }).waitFor();
+    await page.getByRole('button', { name:'返回工作台' }).click();
+    for (const {label, ratio, threshold} of values)
+      assert(ratio >= threshold, `${theme} ${label}: ${ratio.toFixed(2)}:1 < ${threshold}:1`);
+    const minima = Object.fromEntries([...new Set(values.map(v => v.label))].map(label =>
+      [label, Math.min(...values.filter(v => v.label === label).map(v => v.ratio)).toFixed(2)]));
+    t.diagnostic(`Onyx ${theme} 对比度（同类元素最低值）：${JSON.stringify(minima)}`);
+  }
+  assert.deepEqual(errors, []);
+}
+
+test('真实 Sidecar 页面：新对话首单进入正确项目，右栏仍可浏览跨会话历史',browserOptions,async t=>{
   const {Desk}=require('../src/desk.cjs'), {Store}=require('../src/store.cjs');
   const {EventEmitter}=require('node:events'), {randomUUID}=require('node:crypto');
   const {pathToFileURL}=require('node:url');
@@ -99,16 +250,9 @@ test('真实 Sidecar 页面：新对话首单进入正确项目，左栏只展�
   await desk.call('registerParent',{id:'note-only',cwd:dir,title:'仅有资料的旧对话'});
   await desk.call('publishContext',{parentId:'note-only',title:'旧资料',content:'保留我'});
   const requests=[];
-  const handle=createSidecarHandlers({updater:{getUpdateStatus:()=>({status:'up_to_date'})},call:(action,payload)=>{
+  const base=await serveSidecar(t,{updater:{getUpdateStatus:()=>({status:'up_to_date'})},call:(action,payload)=>{
     requests.push([action,payload]);return desk.call(action,payload);
   }});
-  const server=http.createServer(async(req,res)=>{
-    if(req.url==='/preload.js'){res.setHeader('content-type','application/javascript');return res.end('');}
-    const r=await handle(req);
-    res.writeHead(r.status,{'content-type':r.contentType,...r.headers});res.end(r.body);
-  });
-  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  t.after(()=>server.close());
   const browser=await chromium.launch({headless:true,executablePath:process.env.UI_CHROMIUM_PATH});
   t.after(()=>browser.close());
   const page=await browser.newPage({viewport:{width:365,height:650},colorScheme:'light'});
@@ -121,7 +265,6 @@ test('真实 Sidecar 页面：新对话首单进入正确项目，左栏只展�
       return p.has('wait') ? new Promise(resolve=>{window.sendWorkspace=()=>resolve(roots);}) : Promise.resolve(roots);
     }};
   },roots.map(dir=>pathToFileURL(dir).href));
-  const base='http://127.0.0.1:'+server.address().port;
   const current=page.locator('#current-conversation');
   for (const [i,id] of ids.entries()) {
     await page.goto(`${base}/?conv=${id}&root=${i}${i===0?'&wait':''}`);
@@ -158,12 +301,12 @@ test('真实 Sidecar 页面：新对话首单进入正确项目，左栏只展�
   assert(await page.locator('#dispatch-current').isHidden());
   assert.equal(await page.locator('#task-actions').getByText('同会话派发').count(),0);
   await page.setViewportSize({width:1040,height:650});
-  await page.goto(`${base}/workspace?conv=${ids[0]}`);
+  await page.goto(`${base}/?conv=${ids[0]}&root=0`);
   await page.locator('#tree').getByText('仅有资料的旧对话',{exact:true}).waitFor();
   assert.equal(await page.locator('#tree').getByText('旧的空会话').count(),0);
   for (const i of [1,2]) await page.locator('#tree').getByText('新对话 '+i,{exact:true}).waitFor();
-  assert(await current.isHidden());
-  assert.equal(requests.findLast(([action])=>action==='snapshot')[1].conversation,undefined);
+  assert.equal(requests.findLast(([action])=>action==='snapshot')[1].conversation.id,ids[0]);
+  assert.equal((await page.request.get(base+'/workspace')).status(),404);
   assert.deepEqual(errors,[]);
 });
 
@@ -320,7 +463,7 @@ test(
     await page.addInitScript((s) => {
       window.fixture = s;
       window.calls = [];
-      window.__SUMMON_PANEL_META__ = { version: '2.1.1', commit: '62ee39c8', rewardSrc: '/assets/wechat-reward.jpg' };
+      window.__SUMMON_PANEL_META__ = { version: '2.1.2', commit: '62ee39c8', rewardSrc: '/assets/wechat-reward.jpg' };
       window.updateStatus = { status: 'not_checked', checkedAt: null, candidate: null };
       let on;
       const snap = () => {
@@ -499,7 +642,7 @@ test(
         }
       }
       await notice.click();
-      assert.match(await about.innerText(), /agy召唤符[\s\S]*v2\.1\.1[\s\S]*62ee39c8[\s\S]*以此符召唤来自codex的灵体们，为你而战/);
+      assert.match(await about.innerText(), /agy召唤符[\s\S]*v2\.1\.2[\s\S]*62ee39c8[\s\S]*以此符召唤来自codex的灵体们，为你而战/);
       const author = about.getByRole('link', { name: '朝禊ASOGI' });
       const repo = about.getByRole('link', { name: 'GitHub 仓库' });
       assert.equal(await author.getAttribute('href'), 'https://space.bilibili.com/315312');
@@ -550,30 +693,8 @@ test(
       await status('up_to_date');
       assert(await notice.isHidden());
     });
-    await ctx.test('Sidecar 与 MCP App 宿主变量分别覆盖本地配色', async () => {
-      const actual = await page.evaluate(() => {
-        const tokens = document.documentElement.style;
-        const read = () => [
-          getComputedStyle(document.body).backgroundColor,
-          getComputedStyle(document.querySelector('.topbar')).backgroundColor,
-          getComputedStyle(document.body).color,
-        ];
-        for (const [key, value] of Object.entries({
-          '--background': '#19232f', '--card': '#233043', '--foreground': '#ede7df',
-        })) tokens.setProperty(key, value);
-        const sidecar = read();
-        for (const [key, value] of Object.entries({
-          '--color-background-primary': '#2c2018', '--color-background-secondary': '#3a2b21',
-          '--color-text-primary': '#dfd7ce',
-        })) tokens.setProperty(key, value);
-        const mcp = read();
-        for (const key of [...tokens]) tokens.removeProperty(key);
-        return { sidecar, mcp };
-      });
-      assert.deepEqual(actual, {
-        sidecar: ['rgb(25, 35, 47)', 'rgb(35, 48, 67)', 'rgb(237, 231, 223)'],
-        mcp: ['rgb(44, 32, 24)', 'rgb(58, 43, 33)', 'rgb(223, 215, 206)'],
-      });
+    await ctx.test('真实 Sidecar：Antigravity 2.38.0 深浅主题对比度和字号隔离', {timeout:15000}, async (themeTest) => {
+      await checkHostThemes(themeTest,browser,fixture);
     });
     await ctx.test('剩余窗口原位更新，支持单周套餐和手动刷新', async () => {
       // 检查两个窗口的数值和缩放，再用真实节点引用证明流式推送没有重建控件。
@@ -1200,7 +1321,7 @@ test(
       assert(
         await page
           .locator('#quota-btn')
-          .evaluate((n) => n.matches(':focus-visible') && getComputedStyle(n).boxShadow !== 'none'),
+          .evaluate((n) => n.matches(':focus-visible') && getComputedStyle(n).outlineStyle === 'solid'),
       );
     });
     await ctx.test('365px：长命令与任务说明只在块内滚动，追加输出不打断复制和阅读', async () => {

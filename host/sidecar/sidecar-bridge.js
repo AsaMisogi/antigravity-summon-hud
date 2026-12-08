@@ -7,8 +7,8 @@
   let taskId = null, revision = null, latest = null, connected = null;
   let timer, request = null, failures = 0, again = false, generation = 0;
   const host = window.sidecar;
-  // 全局工作台即使拿到宿主注入，也不继承任何对话。右栏无 ID 时明确传 null。
-  const conversation = /\/workspace\/?$/.test(location.pathname) ? null : {id:host?.conversationId || null,
+  // 右栏还没拿到会话 ID 时明确传 null，仍可浏览已有历史。
+  const conversation = {id:host?.conversationId || null,
     ...(!host?.getWorkspaceUris && !host?.onWorkspaceChange ? {workspaceUris:[]} : {})};
   function updateWorkspace(uris) {
     if (!Array.isArray(uris)) return;
@@ -17,7 +17,7 @@
     conversation.workspaceUris = paths;
     invalidate();
   }
-  if (conversation?.id) {
+  if (conversation.id) {
     // 工作区推送可能比第一张快照晚，不阻塞 UI。SDK 支持时订阅后续变化。
     if (host.onWorkspaceChange) host.onWorkspaceChange(updateWorkspace);
     else if (host.getWorkspaceUris) void Promise.resolve(host.getWorkspaceUris()).then(updateWorkspace,()=>{});
@@ -77,7 +77,7 @@
     try {
       const state = await post('/api/snapshot',{
         ...(!latest ? {panelOpened:true} : {}), ...(taskId ? {taskId} : {}),
-        ...(conversation ? {conversation} : {}),
+        conversation,
         ...(revision == null ? {} : {since:revision,...(latest.currentKey ? {currentKey:latest.currentKey} : {})})
       },current.signal);
       if (request !== current || version !== generation) return;
@@ -130,7 +130,7 @@
     async action(name,payload={}) {
       if (name === 'dispatch' && payload.useCurrentConversation) {
         const {useCurrentConversation:unused,...rest} = payload;
-        if (!conversation?.id || rest.parentId !== conversation.id) throw Error('当前对话已切换，请重新打开派发窗口。');
+        if (!conversation.id || rest.parentId !== conversation.id) throw Error('当前对话已切换，请重新打开派发窗口。');
         payload = {...rest,conversation};
       }
       const data = await post('/api/action',{action:name,payload});

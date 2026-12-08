@@ -69,116 +69,118 @@
         <rect x="105" y="36" width="18" height="16" rx="4" />
         <path fill="none" d="m95 12 2 2-2 2m15 26 2 2-2 2" /></svg
     ></template>
-    <header class="topbar">
-      <div class="signature">
-        <svg class="mark" aria-hidden="true" viewBox="0 0 32 32" fill="none">
-          <rect width="32" height="32" rx="10" fill="currentColor" />
-          <path d="m7 21 9-15 9 15-9-5-9 5Z" fill="white" />
-          <path d="m10 24 6-3 6 3" stroke="white" stroke-width="1.8" stroke-linecap="round" />
-        </svg>
-        <strong>agy召唤符</strong>
-        <button id="connection" class="connection offline" type="button" aria-controls="settings-view">重连中</button>
-      </div>
-      <button id="quota-btn" aria-label="账户额度" popovertarget="quota-pop">
-        <span id="limits"></span>
-      </button>
-      <button id="update-notice" type="button" aria-controls="settings-view" hidden><span></span></button>
-      <button id="settings" class="icon-btn" aria-label="调度设置" title="调度设置"></button>
-    </header>
-    <!-- 原生 popover 负责 Esc、外部点击和触发器焦点恢复。 -->
-    <section popover id="quota-pop" aria-labelledby="quota-title">
-      <header>
-        <h2 id="quota-title">账户额度</h2>
-        <small id="quota-at"></small><button id="refresh">刷新</button>
-      </header>
-      <div id="meters"></div>
-      <!-- 说明与权益独立于窗口读数；没有附加信息时不占空间。 -->
-      <footer id="quota-foot" hidden>
-        <p id="quota-note">
-          <span class="plan-tag" id="plan-tag"></span><span id="plan-note"></span>
-        </p>
-        <span id="credits"></span>
-      </footer>
-    </section>
-    <div class="layout directory-open" id="layout">
-      <aside class="directory" aria-label="会话目录">
-        <section id="current-conversation" class="current-conversation" aria-labelledby="current-conversation-title" hidden>
-          <h2 id="current-conversation-title">当前对话</h2>
-          <p id="current-conversation-description"></p>
-          <button id="dispatch-current" class="primary" type="button" hidden></button>
-        </section>
-        <div class="side-head">
-          <h1>历史目录</h1>
-          <span id="parent-count"></span>
+    <div class="hud-shell" id="hud-shell">
+      <header class="topbar">
+        <div class="signature">
+          <svg class="mark" aria-hidden="true" viewBox="0 0 32 32" fill="none">
+            <rect width="32" height="32" rx="10" fill="currentColor" />
+            <path d="m7 21 9-15 9 15-9-5-9 5Z" fill="white" />
+            <path d="m10 24 6-3 6 3" stroke="white" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+          <strong>agy召唤符</strong>
+          <button id="connection" class="connection offline" type="button" aria-controls="settings-view">重连中</button>
         </div>
-        <!-- 搜索独立；视图分段和两个等宽下拉各占一行，窄栏不压缩选项文字。 -->
-        <div class="tools" id="directory-tools">
-          <div class="toolbar">
-            <div class="search" id="search-label">
-              <input
-                type="search"
-                id="search"
-                placeholder="搜索项目、会话或任务"
-                aria-label="搜索项目、会话或任务"
-              /><button id="clear-q" aria-label="清空搜索">×</button>
-            </div>
-            <button id="fold-all"></button>
+        <button id="quota-btn" aria-label="账户额度" popovertarget="quota-pop">
+          <span id="limits"></span>
+        </button>
+        <button id="update-notice" type="button" aria-controls="settings-view" hidden><span></span></button>
+        <button id="settings" class="icon-btn" aria-label="调度设置" title="调度设置"></button>
+      </header>
+      <!-- 原生 popover 负责 Esc、外部点击和触发器焦点恢复。 -->
+      <section popover id="quota-pop" aria-labelledby="quota-title">
+        <header>
+          <h2 id="quota-title">账户额度</h2>
+          <small id="quota-at"></small><button id="refresh">刷新</button>
+        </header>
+        <div id="meters"></div>
+        <!-- 说明与权益独立于窗口读数；没有附加信息时不占空间。 -->
+        <footer id="quota-foot" hidden>
+          <p id="quota-note">
+            <span class="plan-tag" id="plan-tag"></span><span id="plan-note"></span>
+          </p>
+          <span id="credits"></span>
+        </footer>
+      </section>
+      <div class="layout directory-open" id="layout">
+        <aside class="directory" aria-label="会话目录">
+          <section id="current-conversation" class="current-conversation" aria-labelledby="current-conversation-title" hidden>
+            <h2 id="current-conversation-title">当前对话</h2>
+            <p id="current-conversation-description"></p>
+            <button id="dispatch-current" class="primary" type="button" hidden></button>
+          </section>
+          <div class="side-head">
+            <h1>历史目录</h1>
+            <span id="parent-count"></span>
           </div>
-          <div class="toolbar">
-            <div class="segmented" aria-label="视图筛选">
-              <i></i><button data-tab="all">全部</button><button data-tab="active">活跃</button
-              ><button data-tab="waiting">待处理 <b id="todo">0</b></button>
+          <!-- 搜索独立；视图分段和两个等宽下拉各占一行，窄栏不压缩选项文字。 -->
+          <div class="tools" id="directory-tools">
+            <div class="toolbar">
+              <div class="search" id="search-label">
+                <input
+                  type="search"
+                  id="search"
+                  placeholder="搜索项目、会话或任务"
+                  aria-label="搜索项目、会话或任务"
+                /><button id="clear-q" aria-label="清空搜索">×</button>
+              </div>
+              <button id="fold-all"></button>
             </div>
-          </div>
-          <div class="filter-selects"></div>
-          <div id="range" class="fold">
-            <div>
-              <div class="toolbar">
-                <input id="dateFrom" type="date" aria-label="开始日期" /><span>至</span
-                ><input id="dateTo" type="date" aria-label="结束日期" /><button id="reset-date">
-                  清除
-                </button>
+            <div class="toolbar">
+              <div class="segmented" aria-label="视图筛选">
+                <i></i><button data-tab="all">全部</button><button data-tab="active">活跃</button
+                ><button data-tab="waiting">待处理 <b id="todo">0</b></button>
+              </div>
+            </div>
+            <div class="filter-selects"></div>
+            <div id="range" class="fold">
+              <div>
+                <div class="toolbar">
+                  <input id="dateFrom" type="date" aria-label="开始日期" /><span>至</span
+                  ><input id="dateTo" type="date" aria-label="结束日期" /><button id="reset-date">
+                    清除
+                  </button>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-        <nav id="tree" aria-label="项目与会话"></nav>
-      </aside>
-      <!-- 两个滚动容器始终独立；返回目录不会重建搜索栏或重置列表位置。 -->
-      <main id="stage">
-        <nav class="crumb">
-          <button id="back" aria-label="返回会话目录">返回目录</button><span id="crumb-text"></span>
-          <div id="task-actions"></div>
-        </nav>
-        <div id="content" tabindex="-1"></div>
-        <!-- 跳转胶囊固定在阅读区右下角，不随时间线滚动。 -->
-        <div class="bottom-dock"><button id="bottom" hidden>↓ 回到底部</button></div>
-        <div id="composer"></div>
-      </main>
-    </div>
-    <!-- 设置与工作台保留各自的 DOM；返回时目录和详情仍停在原处。 -->
-    <main id="settings-view" hidden aria-labelledby="settings-title">
-      <div class="settings-shell">
-        <header class="settings-head">
-          <button id="settings-back" class="bare" type="button">返回工作台</button>
-          <h1 id="settings-title">设置中心</h1>
-        </header>
-        <div class="settings-subnav-bar segmented" role="tablist" aria-label="设置分类"><i aria-hidden="true"></i></div>
-        <div id="settings-content"></div>
+          <nav id="tree" aria-label="项目与会话"></nav>
+        </aside>
+        <!-- 两个滚动容器始终独立；返回目录不会重建搜索栏或重置列表位置。 -->
+        <main id="stage">
+          <nav class="crumb">
+            <button id="back" aria-label="返回会话目录">返回目录</button><span id="crumb-text"></span>
+            <div id="task-actions"></div>
+          </nav>
+          <div id="content" tabindex="-1"></div>
+          <!-- 跳转胶囊固定在阅读区右下角，不随时间线滚动。 -->
+          <div class="bottom-dock"><button id="bottom" hidden>↓ 回到底部</button></div>
+          <div id="composer"></div>
+        </main>
       </div>
-    </main>
-    <dialog id="dialog" aria-labelledby="dialog-title">
-      <header class="dialog-head">
-        <h2 id="dialog-title"></h2>
-        <button id="close" class="icon-btn" aria-label="关闭"></button>
-      </header>
-      <div id="dialog-body"></div>
-    </dialog>
-    <!-- 只有需要保护的操作才二次确认，不占用派发与资料板的编辑位置。 -->
-    <dialog id="confirm-dialog" aria-labelledby="confirm-title">
-      <header class="dialog-head"><h2 id="confirm-title"></h2></header>
-      <div id="confirm-body"></div>
-    </dialog>
-    <div id="toast" role="status" hidden></div>
+      <!-- 设置与工作台保留各自的 DOM；返回时目录和详情仍停在原处。 -->
+      <main id="settings-view" hidden aria-labelledby="settings-title">
+        <div class="settings-shell">
+          <header class="settings-head">
+            <button id="settings-back" class="bare" type="button">返回工作台</button>
+            <h1 id="settings-title">设置中心</h1>
+          </header>
+          <div class="settings-subnav-bar segmented" role="tablist" aria-label="设置分类"><i aria-hidden="true"></i></div>
+          <div id="settings-content"></div>
+        </div>
+      </main>
+      <dialog id="dialog" aria-labelledby="dialog-title">
+        <header class="dialog-head">
+          <h2 id="dialog-title"></h2>
+          <button id="close" class="icon-btn" aria-label="关闭"></button>
+        </header>
+        <div id="dialog-body"></div>
+      </dialog>
+      <!-- 只有需要保护的操作才二次确认，不占用派发与资料板的编辑位置。 -->
+      <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+        <header class="dialog-head"><h2 id="confirm-title"></h2></header>
+        <div id="confirm-body"></div>
+      </dialog>
+      <div id="toast" role="status" hidden></div>
+    </div>
   </body>
 </html>

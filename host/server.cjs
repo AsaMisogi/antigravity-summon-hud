@@ -1,13 +1,13 @@
 'use strict';
-// MCP 提供代理工具和聊天启动卡；左右栏与面板动作由 Sidecar 独占。
+// MCP 只提供代理工具与聊天链接；界面由右栏 Sidecar 独占。
 const path = require('node:path');
 const {AGENT_TOOLS,PANEL,registration,verify,withoutBinding} = require('./binding.cjs');
 const {isSubagent,SUBAGENT} = require('../src/antigravity-conversations.cjs');
-const {URI,MIME,SIDECAR_URI,renderResource} = require('./resource.cjs');
 const {version} = require('../package.json');
 const {createUpdater} = require('../src/updater.cjs');
 const {leaveInstallCwd} = require('../src/paths.cjs');
 const sdk = require('./dist/sdk.cjs');
+const panelText = '已就绪，点击在右栏打开 [agy召唤符](sidecar://summon-hud/panel/)。';
 const str={type:'string'},int={type:'integer',minimum:0};
 const strings={type:'array',items:str}, bool={type:'boolean'};
 const waitMaxMs=60000;
@@ -15,7 +15,7 @@ const binding={type:'string',description:'由 Antigravity Hook 注入，请省�
 const obj=(properties,required=[])=>({type:'object',properties,required,additionalProperties:false});
 const id={taskId:str}, bound=(props,req)=>obj({...props,hostBinding:binding},req);
 const toolDefs=[
-  {name:PANEL,title:'agy召唤符',description:'显示启动卡，点击后在右栏查看和派发任务。',inputSchema:bound({}),_meta:{ui:{resourceUri:URI}}},
+  {name:PANEL,title:'agy召唤符',description:'提供打开右栏 agy召唤符 的链接。',inputSchema:bound({})},
   {name:'codex_dispatch',description:'向当前父会话派单，可指定依赖与协作资料；立即返回 taskId 和后台等待命令。常规开发、构建、测试任务请省略 permission，自动继承用户在设置中选定的默认权限（例如「完整权限」）；仅在纯只读分析或审计时显式传 permission: "read-only"。不要传 workspace-write 把常规任务降权，以免触发不必要的审批。',inputSchema:bound(
     {prompt:str,title:str,model:str,effort:str,permission:{enum:['read-only','workspace-write','danger-full-access'],type:'string'},
       dependsOn:strings,contextIds:strings,fromTaskIds:strings,publishKey:str,sharedContextEnabled:bool},['prompt'])},
@@ -59,16 +59,14 @@ function watchCommand(taskId,parentId) {
   return `node ${quote(path.join(__dirname,'wait.cjs'))} --task ${arg(taskId)} --parent ${arg(parentId)}`;
 }
 
-function createServer({call=(...args)=>require('../src/client.cjs').call(...args),dir,root}={}) {
-  const server=new sdk.Server({name:'summon-hud',title:'agy召唤符',version},{capabilities:{tools:{},resources:{}}});
-  const resource=renderResource(root);
-  const supportsUI=()=>Boolean(server.getClientCapabilities()?.extensions?.['io.modelcontextprotocol/ui']);
+function createServer({call=(...args)=>require('../src/client.cjs').call(...args),dir}={}) {
+  const server=new sdk.Server({name:'summon-hud',title:'agy召唤符',version},{capabilities:{tools:{}}});
   const spent=new Map();
   async function invoke(name,args) {
     if(name===PANEL) {
       const parentId = args.hostBinding ? verify(name,args,dir).parent.id : null;
-      // 启动卡不访问 daemon；宿主在打开 Sidecar 时提供当前对话，而不是从旧工具结果恢复。
-      return {content:[{type:'text',text:`从右栏打开 [agy召唤符](${SIDECAR_URI})。`}],
+      // 复制链接不登记会话；真正打开右栏时由宿主提供当前对话。
+      return {content:[{type:'text',text:panelText}],
         ...(parentId ? {structuredContent:{parentId}} : {})};
     }
     if(!Object.hasOwn(AGENT_TOOLS,name))throw Error('未知工具。');
@@ -107,11 +105,6 @@ function createServer({call=(...args)=>require('../src/client.cjs').call(...args
   server.setRequestHandler(sdk.CallToolRequestSchema,async({params})=>{
     try {return await invoke(params.name,params.arguments||{});}
     catch(e){return {isError:true,content:[{type:'text',text:e.message||'调度失败。'}]};}
-  });
-  server.setRequestHandler(sdk.ListResourcesRequestSchema,async()=>({resources:supportsUI()?[{name:'agy召唤符',uri:URI,mimeType:MIME}]:[]}));
-  server.setRequestHandler(sdk.ReadResourceRequestSchema,async({params})=>{
-    if(!supportsUI()||params.uri!==URI)throw Error('未知界面资源。');
-    return {contents:[resource]};
   });
   return {server,invoke};
 }

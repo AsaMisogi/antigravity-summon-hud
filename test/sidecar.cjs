@@ -44,11 +44,11 @@ test('静态资源缺件返回 404，赞赏码返回 JPEG 原始字节，入口�
     assert.ok(res.contentType.startsWith(type));
     if(url==='/') {
       const meta=JSON.parse(res.body.match(/window\.__SUMMON_PANEL_META__=(.*?);<\/script>/)[1]);
-      assert.deepEqual(meta,{version:'2.1.1',commit:null,rewardSrc:'/assets/wechat-reward.jpg'});
+      assert.deepEqual(meta,{version:'2.1.2',commit:null,rewardSrc:'/assets/wechat-reward.jpg'});
       assert.match(res.body,/<script src="\/preload\.js"><\/script>/);
     } else assert.equal(res.body,content);
   }
-  assert.equal((await handle(request('/workspace'))).body,(await handle(request('/'))).body);
+  assert.equal((await handle(request('/workspace'))).status,404);
   assert.equal((await handle(request('/components.js'))).status,404);
   assert.equal((await handle(request('/assets/wechat-reward.jpg'))).status,404);
   fs.mkdirSync(path.join(dir,'assets'));
@@ -115,7 +115,10 @@ test('SDK HTTP 入口保留 preload，业务请求必须通过宿主令牌和真
   let server;
   class SidecarApp{
     async run(){
-      server=http.createServer((req,res)=>res.end(req.url==='/preload.js'?'host preload':'sdk route'));
+      server=http.createServer((req,res)=>{
+        if(req.url==='/preload.js') return res.end('host preload');
+        res.writeHead(404).end();
+      });
       server.listen(0,'127.0.0.1');
       await once(server,'listening');
       return server;
@@ -137,7 +140,8 @@ test('SDK HTTP 入口保留 preload，业务请求必须通过宿主令牌和真
   const base='http://127.0.0.1:'+server.address().port;
   const options={method:'POST',headers:{'Content-Type':'application/json'},body:'{}'};
   assert.equal(await (await fetch(base+'/preload.js')).text(),'host preload');
-  assert.equal(await (await fetch(base+'/workspace')).text(),await (await fetch(base+'/')).text());
+  assert.equal((await fetch(base+'/')).status,200);
+  assert.equal((await fetch(base+'/workspace')).status,404);
   const reward=await fetch(base+'/assets/wechat-reward.jpg');
   assert.equal(reward.headers.get('content-type'),'image/jpeg');
   assert.deepEqual(Buffer.from(await reward.arrayBuffer()),fs.readFileSync(path.join(__dirname,'../ui/assets/wechat-reward.jpg')));
@@ -172,7 +176,7 @@ test('浏览器桥接：快照调度、重连、宿主主题和安全外链',asy
     timers.delete(id);await entry.fn();
   };
   const source=fs.readFileSync(path.join(__dirname,'../host/sidecar/sidecar-bridge.js'),'utf8');
-  vm.runInNewContext(source,{window,document:doc,location:{pathname:'/workspace'},AbortController,URL,
+  vm.runInNewContext(source,{window,document:doc,AbortController,URL,
     MutationObserver:class{constructor(cb){events.mutation=cb;}observe(node,opts){assert.equal(node,root);assert.equal(opts.attributeFilter[0],'style');}},
     setTimeout:(fn,ms)=>{const id=Symbol();timers.set(id,{fn,ms});return id;},clearTimeout:id=>timers.delete(id)});
   const bridge=window.summonBridge;
@@ -193,14 +197,15 @@ test('浏览器桥接：快照调度、重连、宿主主题和安全外链',asy
   const stop=bridge.subscribe(state=>states.push(state.revision),on=>links.push(on));
   queue.push({revision:1,tasks:[{id:'a',status:'running'}]});
   await run(0);
-  assert.deepEqual(seen.at(-1).slice(0,2),['/api/snapshot',{panelOpened:true}]);
+  const conversation={id:null,workspaceUris:[]};
+  assert.deepEqual(seen.at(-1).slice(0,2),['/api/snapshot',{panelOpened:true,conversation}]);
   queue.push({unchanged:true,revision:1});
   await run(750);
-  assert.deepEqual(seen.at(-1)[1],{since:1});assert.deepEqual(states,[1]);
+  assert.deepEqual(seen.at(-1)[1],{since:1,conversation});assert.deepEqual(states,[1]);
   bridge.selectTask('a');
   queue.push({revision:2,tasks:[{id:'a',status:'completed'}]});
   await run(0);
-  assert.deepEqual(seen.at(-1)[1],{taskId:'a'});assert.deepEqual(states,[1,2]);
+  assert.deepEqual(seen.at(-1)[1],{taskId:'a',conversation});assert.deepEqual(states,[1,2]);
   queue.push(Error('掉线'),Error('仍然离线'),Error('再次失败'),Error('继续退避'));
   await run(2200);await run(1500);await run(3000);await run(4000);
   doc.hidden=true;events.visibilitychange();
@@ -219,6 +224,6 @@ test('浏览器桥接：快照调度、重连、宿主主题和安全外链',asy
   assert.deepEqual(seen.at(-1).slice(0,2),['/api/action',{action:'cancel',payload:{taskId:'a'}}]);
   queue.push({revision:5,tasks:[]});await run(0);
   queue.push({revision:6,tasks:[]});await bridge.reconnect();
-  assert.deepEqual(seen.at(-1)[1],{taskId:'a'});assert.deepEqual(states,[1,2,3,4,5,6]);
+  assert.deepEqual(seen.at(-1)[1],{taskId:'a',conversation});assert.deepEqual(states,[1,2,3,4,5,6]);
   stop();assert.equal(timers.size,0);
 });
