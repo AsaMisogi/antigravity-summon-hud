@@ -10,8 +10,10 @@ function localIdentity() {
     return result.status === 0 ? result.stdout.trim() : null;
   };
   const commit = git('rev-parse','--verify','HEAD');
+  const status = git('status','--porcelain','--untracked-files=all');
+  // ZIP 没有 Git 元数据；有 HEAD 但读不到状态时，仍保守地视为有改动。
   return {commit,ref:git('symbolic-ref','-q','HEAD'),remote:git('remote','get-url','origin'),
-    dirty:git('status','--porcelain','--untracked-files=all') !== ''};
+    dirty:(commit !== null || status !== null) && status !== ''};
 }
 function install(options = {}) {
   return installSource({...options,identity:options.identity ?? (options.uninstall ? {} : localIdentity())});

@@ -637,7 +637,14 @@ class Desk extends EventEmitter {
     if (e.type === 'delta') {
       let s = this.streams.get(t.id);
       if (!s) {
-        s = { parts: new Map(), timer: setTimeout(() => this.flush(t), 150) };
+        s = { parts: new Map(), timer: setTimeout(() => {
+          try { this.flush(t); }
+          catch (err) {
+            // 丢弃本次未提交的增量，后续输出可以重新建批，不让异常逃出定时器。
+            this.clearBuffer(t);
+            console.error('流式输出刷盘失败：',err.message);
+          }
+        }, 150) };
         this.streams.set(t.id, s);
       }
       const id = String(e.itemId);
@@ -1029,13 +1036,19 @@ class Desk extends EventEmitter {
     this.quotaGen++;
     // 先禁收新事件并刷盘；等待子进程释放管道后再关库，超时也能退出。
     this.shutdown = (async () => {
-      let timer;
       try {
         for (const t of this.tasks.values()) this.flush(t);
-        await Promise.race([this.codex.close(), new Promise(resolve => {
-          timer = setTimeout(resolve, 3500);
-        })]);
-      } finally { clearTimeout(timer); this.store.close(); }
+      } finally {
+        // 刷盘失败也取消剩余定时器、关闭 Codex，再关库，避免留下子进程。
+        for (const s of this.streams.values()) clearTimeout(s.timer);
+        this.streams.clear();
+        let timer;
+        try {
+          await Promise.race([this.codex.close(), new Promise(resolve => {
+            timer = setTimeout(resolve, 3500);
+          })]);
+        } finally { clearTimeout(timer); this.store.close(); }
+      }
     })();
     return this.shutdown;
   }

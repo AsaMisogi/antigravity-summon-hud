@@ -3,10 +3,12 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const {randomUUID}=require('node:crypto');
 const {spawn,spawnSync}=require('node:child_process'),{createInterface}=require('node:readline');
-const {handle}=require('../host/hook.cjs');
+const {handle,readInput}=require('../host/hook.cjs');
 const {issue,verify,PANEL}=require('../host/binding.cjs');
 const {createServer,report,toolDefs}=require('../host/server.cjs');
 const {install,verifyStage}=require('../scripts/install.cjs');
+// 握手和安装元数据以发布清单为准。
+const {version}=require('../package.json');
 const oldResourceUri='ui://summon-hud/desk.html';
 const panelText='已就绪，点击在右栏打开 [agy召唤符](sidecar://summon-hud/panel/)。';
 const id=randomUUID();
@@ -88,6 +90,19 @@ test('实际 SessionStart 不启动 daemon；子代理不发提示，也不能�
     assert.equal((await invoke(PANEL,overwrite)).structuredContent.parentId,id);
   }
 });
+test('Hook 合并 stdin 字节，保留跨块的中文和 Emoji',async t=>{
+  const dir=tmp(t),args={prompt:'中文🙂继续'}, expected=pre(direct('codex_dispatch'),args);
+  const bytes=Buffer.from(JSON.stringify(expected));
+  // 强制在三字节汉字和四字节 Emoji 内部分块，避免依赖管道的实际分块时机。
+  const zh=bytes.indexOf('中'), emoji=bytes.indexOf('🙂');
+  const input=await readInput([
+    bytes.subarray(0,zh).toString('utf8'),bytes.subarray(zh,zh+1),
+    bytes.subarray(zh+1,emoji+2),bytes.subarray(emoji+2)
+  ]);
+  assert.deepEqual(input,expected);
+  const {overwrite}=await handle(input,{dir});
+  assert.equal(verify('codex_dispatch',{...args,...overwrite},dir).parent.id,id);
+});
 test('lazy 包装只识别本插件；其他工具保持原宿主权限',async t=>{
   const dir=tmp(t),payload={taskId:'abc'};
   const lazy=(server,tool)=>pre('call_mcp_tool',{ServerName:server,ToolName:tool,Arguments:JSON.stringify(payload)});
@@ -154,6 +169,21 @@ test('长 Codex 结果可按事件续读，不仅保留首段',()=>{
   const brief=report(task,{});const page=report(task,brief.events[0].moreText);
   assert.equal(page.nextOffset,null);assert.equal(brief.events[0].text+page.text,all);
 });
+test('预览和分页都不会拆开 Emoji，游标可无损拼回原文',()=>{
+  // 在第 6000 和续读后第 18000 个码元处各放一个 Emoji 的高代理项。
+  const prefix='候'.repeat(5999), body='🙂'+'字'.repeat(17997), tail='🚀结束';
+  const task={id:'t',events:[{id:'e',kind:'message',text:prefix+body+tail}]};
+  const [brief]=report(task,{}).events;
+  assert.equal(brief.text,prefix);
+  assert.equal(brief.moreText.offset,5999);
+  const page=report(task,brief.moreText);
+  assert.equal(page.text,body);
+  assert.equal(page.nextOffset,23998);
+  const last=report(task,{eventId:page.eventId,offset:page.nextOffset});
+  assert.equal(last.text,tail);
+  assert.equal(last.nextOffset,null);
+  assert.equal(brief.text+page.text+last.text,task.events[0].text);
+});
 
 // 通过真实 stdin/stdout 握手，验证支持 MCP Apps 的宿主也不会发现旧资源。
 async function session(t,capabilities) {
@@ -170,7 +200,7 @@ async function session(t,capabilities) {
   }
   const init=await request('initialize',{protocolVersion:'2025-11-25',capabilities,clientInfo:{name:'contract-test',version:'1.0'}});
   assert.equal(init.serverInfo.name,'summon-hud');
-  assert.equal(init.serverInfo.version,'2.1.2');
+  assert.equal(init.serverInfo.version,version);
   child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
   return Object.assign(request,{home,init});
 }
@@ -234,7 +264,7 @@ test('离线暂存安装能加载发布产物；缺少 Sidecar 或残留外部�
     assert.equal(fs.existsSync(file(excluded)),false,excluded);
   assert.deepEqual(fs.readdirSync(stage,{recursive:true}).filter(name=>/\.md$/i.test(name))
     .map(name=>name.split(path.sep).join('/')),['skills/summon-codex/SKILL.md']);
-  assert.equal(JSON.parse(fs.readFileSync(file('.install-meta.json'))).version,'2.1.2');
+  assert.equal(JSON.parse(fs.readFileSync(file('.install-meta.json'))).version,version);
   assert.equal(JSON.parse(fs.readFileSync(file('sidecars/panel/sidecar.json'),'utf8')).command,process.execPath);
   // 从安装后的两层目录导入，验证 client、白名单和 UI 路径不是只在源码布局有效。
   const {createSidecarHandlers}=await import(require('node:url').pathToFileURL(file('sidecars/panel/main.mjs')).href);

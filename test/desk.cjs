@@ -69,8 +69,9 @@ function harness(ctx, options = {}) {
   }
   open();
   ctx.after(async () => {
-    await desk.close();
-    rmSync(dir, { recursive: true, force: true });
+    // 主动关闭的用例自己等待结果；清理不重复抛出已断言的关闭错误。
+    try { if (!desk.closing) await desk.close(); }
+    finally { rmSync(dir, { recursive: true, force: true }); }
   });
   return {
     dir,
@@ -848,6 +849,26 @@ test('事务失败不发布任务、续聊、答复或设置，也不释放运�
   store.save=save;
 });
 
+test('定时刷盘失败只丢弃未提交批次，后续增量仍能落盘', async ctx => {
+  const h=harness(ctx); await h.setup(1,'p');
+  const id=await h.dispatch('p','流式刷盘'); await pump();
+  const turn=h.wire.turns[0], store=h.desk.store;
+  const log=ctx.mock.method(console,'error',()=>{});
+  const fault=ctx.mock.method(store,'putEvent',()=>{throw Error('模拟磁盘写入失败');});
+  ctx.mock.timers.enable({apis:['setTimeout']});
+  // 在真实事务提交前注入一次故障，再推进真实的定时刷盘回调。
+  h.wire.event(turn,{type:'delta',itemId:'stream',text:'未落盘'});
+  ctx.mock.timers.tick(150);
+  assert.deepEqual(log.mock.calls[0].arguments,['流式输出刷盘失败：','模拟磁盘写入失败']);
+  assert.equal(h.desk.streams.has(id),false);
+  assert.equal(store.event(id,'stream'),undefined);
+  assert.equal((await h.get(id)).status,'running');
+  fault.mock.restore();
+  h.wire.event(turn,{type:'delta',itemId:'stream',text:'恢复落盘'});
+  ctx.mock.timers.tick(150);
+  assert.equal(store.event(id,'stream').text,'恢复落盘');
+});
+
 // 用可控的两个启动关口分别覆盖「已有线程无轮次」和「已有轮次未收到确认」。
 test('停止立即可见、重复停止幂等；未发起轮次时主动退订', async ctx => {
   const h=harness(ctx); await h.setup(1,'p');
@@ -963,3 +984,23 @@ test('关闭先刷最后一段输出，等待 Codex 退出后才关 SQLite',asyn
   gate.resolve();await closing;
   assert.throws(()=>h.desk.store.tasks());
 });
+
+for (const failAt of ['刷盘','关库']) {
+  test(`关闭时${failAt}失败仍会关闭 Codex`,async ctx=>{
+    const h=harness(ctx); await h.setup(1,'p');
+    const id=await h.dispatch('p','关闭故障'); await pump();
+    const store=h.desk.store, stop=ctx.mock.method(h.wire,'close');
+    const error=Error('模拟'+failAt+'失败');
+    h.wire.event(h.wire.turns[0],{type:'delta',itemId:'tail',text:'待刷盘'});
+    // 单独验证两条异常路径，关库故障注入时仍释放真实的测试数据库。
+    if (failAt==='刷盘') ctx.mock.method(store,'putEvent',()=>{throw error;});
+    else {
+      const closeStore=store.close.bind(store);
+      ctx.mock.method(store,'close',()=>{closeStore(); throw error;});
+    }
+    await assert.rejects(h.desk.close(),err=>err===error);
+    assert.equal(stop.mock.callCount(),1);
+    assert.equal(h.desk.streams.has(id),false);
+    assert.throws(()=>store.tasks());
+  });
+}

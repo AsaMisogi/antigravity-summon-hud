@@ -167,6 +167,41 @@ test('续聊等待退订结束；仅首次注册反问工具，权限与强度�
   await assert.rejects(client.open({cwd:'.',permission:'bad'}),/权限/);
 });
 
+test('turn/start 明确拒绝会退订该线程，不影响其他线程', async () => {
+  const {client,output} = wire();
+  client.contextHandlers.set('a',()=>[]);
+  const turn = client.turn('a','运行任务');
+  // 走实际 RPC 应答分支，与超时等本地错误区分。
+  client._receive({id:output[0].id,error:{code:-32602,message:'启动被拒绝'}});
+  await assert.rejects(turn,/启动被拒绝/);
+  assert.equal(client.starting.has('a'),false);
+  assert.deepEqual([...client.owned],['b']);
+  assert.equal(client.contextHandlers.has('a'),false);
+  const {id,method,params} = output.at(-1);
+  assert.deepEqual({method,params},{method:'thread/unsubscribe',params:{threadId:'a'}});
+  client._receive({id,result:{}});
+  await client.releasing.get('a');
+});
+
+test('turn/start 超时不会退订，迟到的完成事件仍能释放线程', async ctx => {
+  const {client,output,events,server} = wire();
+  ctx.mock.timers.enable({apis:['setTimeout']});
+  const turn = client.turn('a','运行任务');
+  // 已收到启动通知，但 RPC 应答丢失：本地超时不等于服务端没接单。
+  server('turn/started',{threadId:'a',turn:{id:'t'}});
+  ctx.mock.timers.tick(90000);
+  await assert.rejects(turn,/请求超时/);
+  assert.equal(client.starting.has('a'),false);
+  assert.equal(client.owned.has('a'),true);
+  assert.equal(output.length,1);
+  server('turn/completed',{threadId:'a',turn:{id:'t',status:'completed'}});
+  assert.equal(events.at(-1).type,'done');
+  assert.equal(client.owned.has('a'),false);
+  assert.equal(output.at(-1).method,'thread/unsubscribe');
+  client._receive({id:output.at(-1).id,result:{}});
+  await client.releasing.get('a');
+});
+
 // 显式环境覆盖优先，但不存在的旧安装路径不能挡住调用方指定的后备入口。
 test('二进制覆盖与路径诊断对应实际安装文件', async t=>{
   const {findBinary,binaryDetails}=require('../src/codex.cjs');
@@ -212,7 +247,7 @@ test('协作工具仅按需注册，立即应答并沿用线程归属；原始�
 });
 
 // 对端仅用内存管道，真实握手、探活与重连仍由 CodexClient 执行。
-function mockProcess({ failFirst = false } = {}) {
+function mockProcess({ failFirst = false, hangFirst = false } = {}) {
   const {PassThrough} = require('node:stream');
   const {EventEmitter} = require('node:events');
   const children = [], requests = [];
@@ -226,8 +261,10 @@ function mockProcess({ failFirst = false } = {}) {
       exitScheduled = true;
       queueMicrotask(() => { child.exitCode = code; child.stdout.end(); child.stderr.end(); child.emit('close',code,null); });
     };
-    child.kill = () => { child.killed = true; exit(1); };
-    child.stdin.on('finish',() => exit(0));
+    // 假死对端连收到信号也不发 close，用来验证重连不会无限等待。
+    const hangs = hangFirst && child.pid === 1000;
+    child.kill = () => { child.killed = true; if (!hangs) exit(1); };
+    child.stdin.on('finish',() => { if (!hangs) exit(0); });
     child.stdin.on('data',chunk => {
       input += chunk.toString();
       for (let n = input.indexOf('\n'); n >= 0; n = input.indexOf('\n')) {
@@ -272,6 +309,28 @@ test('连接状态覆盖握手、无损探活、子进程退出及优雅强制�
   assert.equal(client.statusSnapshot().status,'disconnected');
   assert.match(client.statusSnapshot().lastError,/已断开/);
   assert.equal((await client.reconnect()).pid,1002);
+});
+
+test('强制重连最多等旧进程 5 秒，强杀后不再等待 close', {timeout:5000}, async ctx => {
+  const mock = mockProcess({hangFirst:true});
+  const client = new CodexClient({binary:process.execPath,spawnProcess:mock.spawnProcess});
+  ctx.after(() => client.close());
+  await client.connect();
+  const [old] = mock.children;
+  const kill = ctx.mock.method(old,'kill');
+  ctx.mock.timers.enable({apis:['setTimeout']});
+  const restarting = client.reconnect({force:true});
+  await Promise.resolve();
+  ctx.mock.timers.tick(4999);
+  assert.equal(mock.children.length,1);
+  assert.equal(kill.mock.callCount(),1);
+  ctx.mock.timers.tick(1);
+  assert.equal((await restarting).pid,1001);
+  assert.deepEqual(kill.mock.calls.map(call=>call.arguments),[[],['SIGKILL']]);
+  assert.ok(old.stdout.destroyed);
+  // 旧进程迟到的 close 不会断开已经握手的新连接。
+  old.emit('close',null,'SIGKILL');
+  assert.equal(client.statusSnapshot().status,'connected');
 });
 
 test('握手错误可见且可重连；Windows 无包身份有中文提示，不自动提权', async ctx => {

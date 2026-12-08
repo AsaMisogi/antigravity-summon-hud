@@ -884,6 +884,139 @@ test(
         window.tick();
       });
     });
+
+    await ctx.test('Markdown：真实排版与原文复制，流式前缀保留选区、焦点和内滚动', async (sub) => {
+      sub.after(async () => {
+        await page.setViewportSize({ width: 1100, height: 750 });
+        await page.emulateMedia({ colorScheme: 'dark' });
+        await page.evaluate(() => {
+          window.fixture.tasks = window.beforeMarkdown;
+          window.fixture.uiPrefs = window.beforeMarkdownPrefs;
+          getSelection().removeAllRanges();
+          window.tick();
+        });
+      });
+      const fence = '\x60'.repeat(3);
+      const prompt = [
+        '# **验证任务**', '', '> 保留 **原文**', '', '7) 第一项', '   - [x] 已核对', '   - [ ] 等确认',
+      ].join('\r\n');
+      const code = Array.from({ length: 34 }, (_, i) => 'const route' + i + ' = "' + 'start/'.repeat(24) + '";').join('\n');
+      const table = [
+        '| 模块与启动路径 | 该项涉及的配置 | 初始化先后顺序 | 首屏执行情况 | 延后初始化建议 |',
+        '| :--- | --- | :---: | ---: | --- |',
+        '| \x60read|parse\x60 | 路由 | 1 | 运行 | 保留 |',
+      ].join('\n');
+      const reply = [
+        '## 结论', '可选择的 **稳定正文**，继续查看代码与表格。', '', table, '',
+        fence + 'javascript', code, fence, '',
+        '[说明](https://example.test/docs) · [诊断](http://example.test/status) · [邮件](mailto:help@example.test)',
+        '[本地文件](file:///C:/A%20B/entry.js) · [非法](javascript:alert(1)) · [数据](data:text/html,bad) · [脚本](vbscript:bad)',
+        '![不加载的图](https://example.test/private.png) <img src=x onerror=alert(1)>',
+        '', '还在写',
+      ].join('\n');
+      const answer = JSON.stringify({ format: ['**列表**'], locale: [] });
+      await page.evaluate(({ prompt, reply, answer }) => {
+        window.beforeMarkdown = structuredClone(window.fixture.tasks);
+        window.beforeMarkdownPrefs = window.fixture.uiPrefs;
+        const [task, other] = window.fixture.tasks;
+        Object.assign(task, { title: '# **Markdown 说明**', summary: '',
+          events: [
+            { id: 'md-prompt', kind: 'user', title: '任务说明', text: prompt },
+            { id: 'md-answer', kind: 'user', title: '你的答复', text: answer },
+            { id: 'md-reply', kind: 'message', text: reply },
+          ],
+        });
+        other.summary = '**当前进度** ## 1. 完成';
+        window.tick();
+      }, { prompt, reply, answer });
+      const brief = page.locator('.kind-user').first(),
+        history = page.locator('.kind-user').last(),
+        message = page.locator('.kind-message'),
+        body = message.locator('.prose'),
+        pre = body.locator('pre'),
+        grid = body.locator('.table-scroll');
+      assert.equal(await page.locator('#task-head h1').textContent(), 'Markdown 说明');
+      assert.match(await page.locator('#result p').textContent(), /^结论 可选择的 稳定正文/);
+      assert.match(await page.locator('.task-row').filter({ hasText: '检查配置示例' }).locator('small').textContent(), /^当前进度 1\. 完成$/);
+      assert.equal(await brief.locator('.prompt-text h1 strong').textContent(), '验证任务');
+      await brief.locator('.prompt-toggle').click();
+      assert.equal(await brief.locator('ol').getAttribute('start'), '7');
+      assert.deepEqual(await brief.locator('.md-check').evaluateAll((boxes) => boxes.map((n) => [n.checked, n.disabled])),
+        [[true, true], [false, true]]);
+      await brief.getByRole('button', { name: '复制任务说明' }).click();
+      assert.equal(await page.evaluate(() => window.copied), prompt);
+      assert.deepEqual(await history.locator('dt').allTextContents(), ['format', 'locale']);
+      assert.equal(await history.locator('dd strong').textContent(), '列表');
+      assert.match(await history.locator('dd').last().textContent(), /未填写/);
+      await history.getByRole('button', { name: '复制任务说明' }).click();
+      assert.equal(await page.evaluate(() => window.copied), answer);
+
+      assert.deepEqual(await body.locator('a').evaluateAll((links) => links.map((a) => [a.getAttribute('href'), a.rel])), [
+        ['https://example.test/docs', 'noopener noreferrer'], ['http://example.test/status', 'noopener noreferrer'],
+        ['mailto:help@example.test', 'noopener noreferrer'],
+      ]);
+      for (const [label, url] of [['说明', 'https://example.test/docs'], ['诊断', 'http://example.test/status'],
+        ['邮件', 'mailto:help@example.test']]) {
+        const link = body.getByRole('link', { name: label, exact: true });
+        assert.equal(await link.getAttribute('title'), url);
+        await link.click();
+        assert.deepEqual(await page.evaluate(() => window.calls.at(-1)), ['openLink', url]);
+      }
+      assert.match(await body.textContent(), /非法.*数据.*脚本/);
+      assert.equal(await body.locator('img').count(), 0);
+      assert.match(await body.locator('.md-image-ref').textContent(), /图片：不加载的图/);
+      await body.getByRole('button', { name: /复制路径/ }).click();
+      assert.equal(await page.evaluate(() => window.copied), 'C:\\A B\\entry.js');
+      assert.equal(await pre.getAttribute('aria-label'), 'JavaScript代码');
+      assert.equal(await pre.getAttribute('tabindex'), '0');
+      assert.equal(await grid.getAttribute('aria-label'), '数据表格');
+      assert.equal(await grid.getAttribute('tabindex'), '0');
+      assert.equal(await grid.locator('tbody td code').textContent(), 'read|parse');
+      assert.equal(await grid.locator('thead th').nth(2).evaluate((n) => getComputedStyle(n).textAlign), 'center');
+      await body.getByRole('button', { name: '复制代码' }).click();
+      assert.equal(await page.evaluate(() => window.copied), code);
+      await message.getByRole('button', { name: '复制回复内容' }).click();
+      assert.equal(await page.evaluate(() => window.copied), reply);
+      await message.locator('.event-title').scrollIntoViewIfNeeded();
+      await page.screenshot({ path: path.join(artifacts, 'markdown-wide-dark.png'), animations: 'disabled' });
+
+      await page.setViewportSize({ width: 365, height: 700 });
+      await page.emulateMedia({ colorScheme: 'light' });
+      if (!(await body.isVisible())) await page.locator('.task-row').filter({ hasText: 'Markdown 说明' }).click();
+      const standardSize = await pre.evaluate((n) => parseFloat(getComputedStyle(n).fontSize));
+      await page.evaluate(() => { window.fixture.uiPrefs = { ...window.fixture.uiPrefs, fontScale: 'lg' }; window.tick(); });
+      assert((await pre.evaluate((n) => parseFloat(getComputedStyle(n).fontSize))) > standardSize);
+      assert(await body.evaluate((n) => {
+        const box = n.getBoundingClientRect(), head = n.querySelector('.code-head'), button = head.querySelector('button');
+        return document.documentElement.scrollWidth <= innerWidth && n.scrollWidth <= n.clientWidth &&
+          button.getBoundingClientRect().right <= head.getBoundingClientRect().right &&
+          n.querySelector('.code-block').getBoundingClientRect().right <= box.right;
+      }));
+      await grid.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: path.join(artifacts, 'markdown-narrow-light.png'), animations: 'disabled' });
+      assert(await body.evaluate((n) => {
+        const [heading, paragraph, table, block] = n.children;
+        const pre = block.querySelector('pre');
+        pre.focus({ preventScroll: true });
+        pre.scrollLeft = 105;
+        pre.scrollTop = 42;
+        table.scrollLeft = 64;
+        const text = paragraph.querySelector('strong').firstChild;
+        const selection = getSelection();
+        selection.setBaseAndExtent(text, 0, text, text.length);
+        const oldTail = n.lastElementChild;
+        const event = window.fixture.tasks[0].events.at(-1);
+        event.text += '后半段。\n\n### 新增块';
+        window.tick();
+        return n.children[0] === heading && n.children[1] === paragraph && n.children[2] === table &&
+          n.children[3] === block && !oldTail.isConnected &&
+          selection.anchorNode === text && selection.toString() === '稳定正文' &&
+          document.activeElement === pre && pre.scrollLeft === 105 && pre.scrollTop === 42 && table.scrollLeft === 64 &&
+          n.lastElementChild.textContent === '新增块';
+      }));
+      await message.getByRole('button', { name: '复制回复内容' }).click();
+      assert.equal(await page.evaluate(() => window.copied), reply + '后半段。\n\n### 新增块');
+    });
     await ctx.test('过程组、目录与详情在同一次快照后持续走秒，切任务先看顶部', async (sub) => {
       await page.evaluate(() => {
         window.beforeTimer = structuredClone(window.fixture.tasks);
@@ -942,14 +1075,19 @@ test(
       await page.getByRole('button', { name: '新建资料' }).click();
       await page.getByLabel('资料标题').fill('<b>接口约定</b>');
       await page.getByLabel(/资料键/).fill('api-spec');
-      await page.getByLabel('资料正文').fill('<img src=x> 由路由层提供');
+      const contextRaw = '### 接口约定\n\n<img src=x> 由 **路由层** 提供';
+      await page.getByLabel('资料正文', { exact: true }).fill(contextRaw);
       await page.getByRole('button', { name: '保存资料' }).click();
       const item = page.locator('.context-item');
       await item.locator('summary').click();
       assert.match(await item.locator('.context-text').textContent(), /<img src=x>/);
       assert.equal(await item.locator('b,img').count(), 0);
+      assert.equal(await item.locator('.context-text .prose h3').textContent(), '接口约定');
+      assert.equal(await item.locator('.context-text strong').textContent(), '路由层');
+      await item.getByRole('button', { name: '复制资料正文' }).click();
+      assert.equal(await page.evaluate(() => window.copied), contextRaw);
       await item.getByRole('button', { name: '编辑' }).click();
-      await page.getByLabel('资料正文').fill('更新为统一路由');
+      await page.getByLabel('资料正文', { exact: true }).fill('更新为统一路由');
       await page.getByRole('button', { name: '保存资料' }).click();
       assert.equal(await page.evaluate(() => window.items[0].id), 'ctx-1');
       await page.locator('#close').click();
@@ -1167,13 +1305,15 @@ test(
       const q = {
         kind: 'approval',
         requestId: 'r',
-        text: '允许在工作区外修改文件？',
+        text: '允许在 **工作区外** 修改文件？\n\n~~~pwsh\nGet-Location\n~~~',
         options: ['accept', 'decline'],
       };
       await page.evaluate((q) => {
         Object.assign(window.fixture.tasks[0], { status: 'waiting', pending: q });
         window.tick();
       }, q);
+      assert.equal(await page.locator('.approval .prose strong').textContent(), '工作区外');
+      assert.equal(await page.locator('.approval .prose pre').getAttribute('aria-label'), 'PowerShell代码');
       await page.getByRole('button', { name: '拒绝', exact: true }).click();
       assert.deepEqual(await page.evaluate(() => window.calls.at(-1)), [
         'reply',
@@ -1183,7 +1323,7 @@ test(
         window.fixture.tasks[0].pending = {
           kind: 'question',
           requestId: 'q',
-          text: '',
+          text: '### 连接器说明\n请先阅读 **导出设置**。\n选择输出格式\n选择语言',
           questions: [
             { id: 'tone', text: '选择输出格式', options: ['表格', '列表'] },
             { id: 'language', text: '选择语言', optional: true },
@@ -1191,6 +1331,9 @@ test(
         };
         window.tick();
       });
+      assert.equal(await page.locator('.pending-card .prose h3').textContent(), '连接器说明');
+      assert.equal(await page.locator('.pending-card .prose strong').textContent(), '导出设置');
+      assert(!((await page.locator('.pending-card .prose').textContent()).includes('选择输出格式')));
       await page.getByLabel('列表', { exact: true }).check();
       await page.evaluate(() => window.tick());
       await page.getByText('提交回复', { exact: true }).click();
@@ -1203,11 +1346,12 @@ test(
         window.fixture.tasks[0].pending = {
           kind: 'question',
           requestId: 'free',
-          text: '下一步？',
+          text: '> **下一步**？',
           options: ['继续检查'],
         };
         window.tick();
       });
+      assert.equal(await page.locator('.pending-card .prose blockquote strong').textContent(), '下一步');
       await page.getByRole('button', { name: '继续检查', exact: true }).click();
       await page.locator('#followup-text').press('End');
       await page.locator('#followup-text').pressSequentially('!');

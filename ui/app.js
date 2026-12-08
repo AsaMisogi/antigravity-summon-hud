@@ -3,6 +3,7 @@
 (() => {
   'use strict';
   const ui = window.summonUI;
+  const { patchMarkdown, renderMarkdown, stripMarkdown } = ui;
   const $ = (id) => document.getElementById(id);
   const el = (tag, cls, str) => {
     const n = document.createElement(tag);
@@ -126,6 +127,21 @@
       return ok;
     }
   }
+  async function openLink(url) {
+    const result = await b?.openLink?.(url);
+    if (result?.opened) return;
+    // 2.1.2 的桥仅处理 HTTPS；HTTP 和邮件链接仍可走浏览器的安全新窗口。
+    if (/^(?:http:|mailto:)/.test(url)) {
+      const opened = window.open(url, '_blank', 'noopener,noreferrer');
+      if (opened) return;
+    }
+    toast(await copy(url) ? '链接已复制，可在浏览器中粘贴打开' : '无法复制，请右键链接复制地址');
+  }
+  const markdownOptions = {
+    onLinkClick: openLink,
+    onCopyCode: async (raw) => toast(await copy(raw) ? '代码已复制' : '未能复制代码'),
+    onCopyPath: async (path) => toast(await copy(path) ? '路径已复制' : '未能复制路径'),
+  };
   function toggleDirectory(open) {
     $('layout').classList.toggle('directory-open', open);
   }
@@ -300,6 +316,14 @@
     return dayKey(d) === dayKey(new Date()) ? '今天 ' + at(t) : dayKey(d).slice(5);
   }
   const active = ui.isActiveTask;
+  const taskTitle = (t) => stripMarkdown(t.title || t.prompt) || t.id;
+  // 后端快照把摘要压成一行；有原事件的详情尽量在压平和截断之前解析。
+  function taskSummary(t) {
+    if (!t.summary) return '';
+    const source = t.events?.findLast((e) => ['message', 'progress', 'question', 'error'].includes(e.kind) &&
+      e.text?.trim().replace(/\s+/gu, ' ').slice(0, 140) === t.summary)?.text;
+    return stripMarkdown(source || t.summary, !source).slice(0, 140);
+  }
   const stopping = new Set();
   const taskState = (t) =>
     active(t) && (t.stopRequested || stopping.has(t.id))
@@ -616,8 +640,8 @@
               (b, t) => {
                 b.task = t;
                 const [name, tag, summary, time] = b.children;
-                put(name, t.title || t.prompt || t.id);
-                put(summary, t.summary || t.prompt || '');
+                put(name, taskTitle(t));
+                put(summary, taskSummary(t) || stripMarkdown(t.prompt).slice(0, 140));
                 summary.hidden = !summary.textContent;
                 const st = taskState(t);
                 tag.className = 'status-tag state-' + st;
@@ -817,109 +841,6 @@
       toast((await copy(term)) ? '定位词已复制，在反重力按 Ctrl+K 粘贴' : '未能复制定位词');
     };
   }
-  // 简单富文本只解析排版，不解释模型输出的 HTML、图片或可执行的链接。
-  function inline(n, str) {
-    for (const part of str.split(/(\x60[^\x60\n]+\x60|\*\*[^*\n]+\*\*)/g)) {
-      const tag =
-        part.startsWith('\x60') && part.endsWith('\x60') && part.length > 2
-          ? 'code'
-          : part.startsWith('**') && part.endsWith('**') && part.length > 4
-            ? 'strong'
-            : '';
-      n.append(
-        tag
-          ? el(tag, '', part.slice(tag === 'code' ? 1 : 2, tag === 'code' ? -1 : -2))
-          : el('span', '', part),
-      );
-    }
-  }
-
-  // Markdown 只产生受控元素。原始 HTML、地址和脚本都作为普通文字显示。
-  function prose(value) {
-    const box = el('div', 'prose'),
-      lines = String(value ?? '').split(/\r?\n/);
-    const cells = (s) =>
-      s
-        .trim()
-        .replace(/^\||\|$/g, '')
-        .split('|')
-        .map((v) => v.trim());
-    let para = [],
-      list = null;
-    const flush = () => {
-      if (para.length) {
-        const p = el('p');
-        inline(p, para.join('\n'));
-        box.append(p);
-        para = [];
-      }
-    };
-    for (let i = 0; i < lines.length; i++) {
-      const s = lines[i],
-        h = s.match(/^(#{1,6})\s+(.+)/),
-        li = s.match(/^\s*([-*]|\d+\.)\s+(.+)/);
-      if (/^\s*\x60{3}/.test(s)) {
-        flush();
-        list = null;
-        const code = [];
-        while (++i < lines.length && !/^\s*\x60{3}/.test(lines[i])) code.push(lines[i]);
-        const raw = code.join('\n'),
-          section = el('div', 'code-block');
-        section.append(
-          btn('复制代码', '', async () => toast((await copy(raw)) ? '代码已复制' : '未能复制代码')),
-          el('pre', '', raw),
-        );
-        box.append(section);
-      } else if (
-        s.includes('|') &&
-        lines[i + 1]?.includes('-') &&
-        cells(lines[i + 1]).every((c) => /^:?-{3,}:?$/.test(c))
-      ) {
-        flush();
-        list = null;
-        const wrap = el('div', 'table-scroll'),
-          table = el('table');
-        const row = (s, tag) => {
-          const tr = el('tr');
-          for (const v of cells(s)) {
-            const c = el(tag);
-            inline(c, v);
-            tr.append(c);
-          }
-          table.append(tr);
-        };
-        row(s, 'th');
-        i++;
-        while (lines[i + 1]?.includes('|')) row(lines[++i], 'td');
-        wrap.append(table);
-        box.append(wrap);
-      } else if (li) {
-        flush();
-        const tag = /\d/.test(li[1]) ? 'ol' : 'ul';
-        if (list?.localName !== tag) {
-          list = el(tag);
-          box.append(list);
-        }
-        const n = el('li');
-        inline(n, li[2]);
-        list.append(n);
-      } else if (h || /^>\s?/.test(s)) {
-        flush();
-        list = null;
-        const n = el(h ? 'h' + Math.max(2, Math.min(4, h[1].length)) : 'blockquote');
-        inline(n, h ? h[2] : s.replace(/^>\s?/, ''));
-        box.append(n);
-      } else if (!s.trim()) {
-        flush();
-        list = null;
-      } else {
-        list = null;
-        para.push(s);
-      }
-    }
-    flush();
-    return box;
-  }
   // 工具摘要只是阅读提示，不解析或执行命令。完整原文始终留给展开区和复制按钮。
   function summarizeToolTitle(rawTitle) {
     const title = String(rawTitle ?? '').trim();
@@ -1024,14 +945,14 @@
       }
     };
   }
-  // 超过三行或 120 字符才折叠；短文本在窄栏自动折成四行时也应出现开关。
+  // 按真实排版高度折叠：标题、表格和字体缩放不能用原文行数来估计。
   // 宽度变化后统一批量测量，不在每一个流式快照里强制读取布局。
   let promptMeasureFrame = 0;
   function measurePromptsSoon() {
     if (promptMeasureFrame) return;
     promptMeasureFrame = requestAnimationFrame(() => {
       promptMeasureFrame = 0;
-      const checks = [...document.querySelectorAll('.prompt-scroll[data-short]')].map((node) => [
+      const checks = [...document.querySelectorAll('.prompt-scroll')].map((node) => [
         node,
         node.clientWidth > 0 &&
           node.firstChild.getBoundingClientRect().height >
@@ -1040,13 +961,32 @@
       for (const [node, long] of checks) node.setLong(long);
     });
   }
+  // 只把人类答复事件里符合后端协议的「题目 ID → 字符串数组」转为问答列表。
+  function answerHistory(event, raw) {
+    if (!['你的答复', '反重力答复'].includes(event.title) || !raw.trimStart().startsWith('{')) return null;
+    let answers;
+    try { answers = Object.entries(JSON.parse(raw)); } catch { return null; }
+    if (!answers.length || !answers.every(([id, values]) => id.trim() &&
+      Array.isArray(values) && values.every((value) => typeof value === 'string'))) return null;
+    const list = el('dl', 'answer-history');
+    for (const [id, values] of answers) {
+      const answer = el('dd');
+      if (values.length) for (const value of values) answer.append(renderMarkdown(value, markdownOptions));
+      else answer.append(el('span', 'hint', '未填写'));
+      list.append(el('dt', '', id), answer);
+    }
+    return list;
+  }
   function buildPrompt(body, head, key) {
     const area = el('div', 'prompt-scroll'),
-      text = el('div', 'prompt-text');
+      text = el('div', 'prompt-text'),
+      markdown = el('div');
+    let lastRaw, lastTitle;
     area.id = 'event-region-' + ++eventRegionId;
     area.setAttribute('aria-label', '任务说明正文');
     area.append(text);
-    head.append(copyButton('任务说明', () => text.textContent));
+    text.append(markdown);
+    head.append(copyButton('任务说明', () => lastRaw));
     const caption = el('span'),
       toggle = btn(
         '',
@@ -1062,6 +1002,7 @@
       );
     toggle.append(caption);
     toggle.setAttribute('aria-controls', area.id);
+    toggle.hidden = true;
     body.append(area, toggle);
     function show(long) {
       const open = long && promptOpen.has(key);
@@ -1074,20 +1015,22 @@
       else area.removeAttribute('tabindex');
     }
     area.setLong = show;
-    let lastText;
     return (e, raw) => {
       // 任务说明、继续任务和人工答复保留各自事件标题；复制总是包含整段原文。
       put(
         head.querySelector('strong'),
         e.title && e.title !== '任务说明' ? '任务说明 · ' + e.title : '任务说明',
       );
-      if (raw === lastText) return;
-      streamText(text, raw);
-      lastText = raw;
-      const long = raw.length > 120 || raw.split(/\r\n?|\n/, 4).length > 3;
-      area.toggleAttribute('data-short', !long);
-      show(long);
-      if (!long) measurePromptsSoon();
+      if (raw === lastRaw && e.title === lastTitle) return;
+      const answers = answerHistory(e, raw);
+      if (answers) text.replaceChildren(answers);
+      else {
+        patchMarkdown(markdown, raw, markdownOptions);
+        if (text.firstChild !== markdown) text.replaceChildren(markdown);
+      }
+      lastRaw = raw;
+      lastTitle = e.title;
+      measurePromptsSoon();
     };
   }
   // 一个 taskId 下事件 ID 唯一。输出追加时沿用原 Text 节点，浏览器选区不会因替换 pre 而消失。
@@ -1109,6 +1052,16 @@
     const key = JSON.stringify([taskId, e.id]);
     if (tool) row.paintBody = buildTool(body, head, key);
     else if (e.kind === 'user') row.paintBody = buildPrompt(body, head, key);
+    else {
+      const markdown = el('div');
+      let lastRaw;
+      if (e.kind === 'message') head.append(copyButton('回复内容', () => lastRaw));
+      body.append(markdown);
+      row.paintMarkdown = (raw) => {
+        patchMarkdown(markdown, raw, markdownOptions);
+        lastRaw = raw;
+      };
+    }
     return row;
   }
   function paintEvent(n, e) {
@@ -1130,12 +1083,7 @@
     paintEventTime(n);
     const raw = String(e.text ?? '');
     if (n.paintBody) n.paintBody(e, raw);
-    else if (n.raw !== raw) {
-      const p = prose(raw);
-      if (body.children[1]) body.children[1].replaceWith(p);
-      else body.append(p);
-      n.raw = raw;
-    }
+    else n.paintMarkdown(raw);
   }
   function paintEventTime(node, now = Date.now()) {
     const e = node.event, { live, elapsed } = ui.eventClock(e, $('content').task, now);
@@ -1277,7 +1225,7 @@
     const head = $('task-head'),
       tag = head.querySelector('.status-tag'),
       st = taskState(t);
-    put(head.firstChild, t.title || t.prompt || t.id);
+    put(head.firstChild, taskTitle(t));
     put(tag, statuses[st] || st);
     tag.className = 'status-tag state-' + st;
     const stop = $('stop-task');
@@ -1318,13 +1266,8 @@
         }
       }
     }
-    const summary =
-      t.summary ||
-      (!active(t) &&
-        t.events
-          ?.findLast((e) => e.kind === 'message')
-          ?.text?.replace(/\s+/g, ' ')
-          .slice(0, 140));
+    const summary = !active(t) && (taskSummary(t) ||
+      stripMarkdown(t.events?.findLast((e) => e.kind === 'message')?.text).slice(0, 140));
     $('result').hidden = !summary || active(t);
     put($('result').lastChild, summary || '');
     paintContextTags(p, t);
@@ -1545,7 +1488,10 @@
   }
   function renderSettings() {
     document.documentElement.dataset.density = prefs.density;
-    document.documentElement.dataset.fontScale = prefs.fontScale;
+    if (document.documentElement.dataset.fontScale !== prefs.fontScale) {
+      document.documentElement.dataset.fontScale = prefs.fontScale;
+      measurePromptsSoon();
+    }
     if (settingsView.hidden) return;
     const activeTab = settingsTab();
     for (const [i, [id]] of settingsTabs.entries()) {
@@ -1828,10 +1774,9 @@
     const link = el('a', 'about-link', text);
     Object.assign(link, { href: url, target: '_blank', rel: 'noopener noreferrer' });
     link.append(ico('send'));
-    if (b?.openLink) link.addEventListener('click', async (e) => {
+    if (b?.openLink) link.addEventListener('click', (e) => {
       e.preventDefault();
-      const { opened } = await b.openLink(url);
-      if (!opened) toast(await copy(url) ? '链接已复制，可在浏览器中粘贴打开' : '无法复制，请右键链接复制地址');
+      void openLink(url);
     });
     return link;
   }
@@ -2062,7 +2007,7 @@
         const details = el('details', 'context-item'), title = el('summary', '', item.title),
           meta = el('p', 'hint', [contextKinds[item.kind], item.key && '键：' + item.key, dateTime(item.updatedAt)].filter(Boolean).join(' · ')),
           actions = el('div', 'form-actions');
-        actions.append(btn('编辑', '', () => edit(item)),
+        actions.append(copyButton('资料正文', () => item.content), btn('编辑', '', () => edit(item)),
           btn('删除', 'danger', () => confirmAction('删除这份资料？', item.title, '确认删除', async () => {
             const result = await act('deleteContext', { parentId: parent.id, id: item.id });
             items = items.filter((x) => x.id !== item.id);
@@ -2070,7 +2015,9 @@
             paint();
             toast(result.deleted ? '资料已删除' : '资料已不存在');
           })));
-        details.append(title, meta, el('div', 'context-text', item.content), actions);
+        const text = el('div', 'context-text');
+        text.append(renderMarkdown(item.content, markdownOptions));
+        details.append(title, meta, text, actions);
         return details;
       }));
       if (!items.length) list.append(el('p', 'aside-msg', '暂无资料。可把决定、说明或任务结论存到这里。'));
@@ -2179,7 +2126,7 @@
       form.append(pending);
       if (q.kind === 'approval') {
         pending.classList.add('approval');
-        pending.append(el('p', '', q.text || q.reason));
+        pending.append(renderMarkdown(q.text || q.reason, markdownOptions));
         if (q.command) pending.append(el('pre', 'raw', q.command));
         const choices = el('div', 'options');
         const translations = {
@@ -2196,6 +2143,11 @@
         }
         pending.append(choices);
       } else if (q.questions?.length) {
+        // 老版后端把题干附在说明末尾；题干已有 legend，避免在表单上重复朗读。
+        const questionsText = q.questions.map((item) => item.text).join('\n');
+        const intro = q.text === questionsText ? '' : q.text?.endsWith('\n' + questionsText)
+          ? q.text.slice(0, -questionsText.length - 1) : q.text;
+        if (intro?.trim()) pending.append(renderMarkdown(intro, markdownOptions));
         // 自由输入与单选值分别记录。后台暂时切走问题、随后恢复时也能接着填。
         const readers = [],
           answersDraft = drafts.get(draftKey + ':answers') || new Map();
@@ -2206,7 +2158,7 @@
             el(
               'legend',
               '',
-              (item.text || item.question || item.id) + (item.optional ? '（选填）' : ''),
+              stripMarkdown(item.text || item.question || item.id) + (item.optional ? '（选填）' : ''),
             ),
           );
           const input = el('input');
@@ -2255,7 +2207,7 @@
         read = () => ({ answers: Object.fromEntries(readers.map((fn) => fn())) });
         row.append(submit);
       } else {
-        pending.append(el('p', '', q.text));
+        pending.append(renderMarkdown(q.text, markdownOptions));
         if (q.options?.length) {
           const options = el('div', 'options');
           for (const o of q.options) {

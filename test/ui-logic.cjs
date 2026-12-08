@@ -3,9 +3,139 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { eventKey, groupTimeline, stepStats, taskDuration, eventDuration, eventClock, pageTimeline, clipPinned,
-  isActiveTask, isLiveTask, TIMELINE_PAGE, updateLabels, updateNotice, defaultSelection } = require('../ui/components.js');
+  isActiveTask, isLiveTask, TIMELINE_PAGE, updateLabels, updateNotice, defaultSelection,
+  parseMarkdown, stripMarkdown, markdownLinkTarget } = require('../ui/components.js');
 
 const event = (id, kind, extra = {}) => ({ id, kind, text: '正文', ...extra });
+
+
+test('Markdown：六级标题、尾部井号、软换行和三种分隔线', () => {
+  const blocks = parseMarkdown([
+    '# 一级 #', '## 二级 ##', '### 三级', '#### 四级', '##### 五级', '###### 六级', '',
+    '第一行', '第二行', '', '---', '* * *', '___', '', '#### 结尾\#', '####### 不是标题',
+  ].join('\r\n'));
+  assert.deepEqual(blocks.slice(0, 6).map(({ type, level, children }) => [type, level, children[0].text]),
+    ['一', '二', '三', '四', '五', '六'].map((name, i) => ['heading', i + 1, name + '级']));
+  assert.deepEqual(blocks[6], { type: 'paragraph', children: [{ type: 'text', text: '第一行\n第二行' }] });
+  assert.deepEqual(blocks.slice(7, 10), Array.from({ length: 3 }, () => ({ type: 'hr' })));
+  assert.equal(blocks[10].children[0].text, '结尾#');
+  assert.equal(blocks[11].type, 'paragraph');
+  assert.equal(parseMarkdown('# 没有空格的尾缀#')[0].children[0].text, '没有空格的尾缀#');
+});
+
+test('Markdown：两种编号、嵌套列表、任务状态和多段列表项', () => {
+  const [ordered, plus, star] = parseMarkdown([
+    '7) 开始', '   这里是续行', '   - [x] 已做', '     延续', '     3. 更深', '   - [ ] 未做', '',
+    '   另一个段落', '8) 收尾', '', '+ 加号', '', '* 星号',
+  ].join('\n'));
+  assert.deepEqual([ordered.ordered, ordered.start, ordered.items.length], [true, 7, 2]);
+  const [intro, nested, next] = ordered.items[0].children;
+  assert.equal(intro.children[0].text, '开始\n这里是续行');
+  assert.deepEqual(nested.items.map(({ checked }) => checked), [true, false]);
+  assert.equal(nested.items[0].children[0].children[0].text, '已做\n延续');
+  assert.equal(nested.items[0].children[1].start, 3);
+  assert.equal(next.children[0].text, '另一个段落');
+  assert.equal(ordered.items[1].children[0].children[0].text, '收尾');
+  assert.deepEqual([plus, star].map((l) => l.items[0].children[0].children[0].text), ['加号', '星号']);
+});
+
+test('Markdown：合并连续引用，递归支持多层、段落、列表和围栏', () => {
+  const [quote, outside] = parseMarkdown([
+    '> 第一行', '> 第二行', '>', '> 新段落', '> > 二级', '> > > 三级', '> - 引用列表',
+    '> ~~~ps1', '> Get-Location', '> ~~~', '', '引用外',
+  ].join('\n'));
+  assert.equal(quote.type, 'blockquote');
+  const [first, second, nested, list, code] = quote.children;
+  assert.equal(first.children[0].text, '第一行\n第二行');
+  assert.equal(second.children[0].text, '新段落');
+  assert.equal(nested.children[1].children[0].children[0].text, '三级');
+  assert.equal(list.items[0].children[0].children[0].text, '引用列表');
+  assert.deepEqual(code, { type: 'code', lang: 'ps1', text: 'Get-Location', closed: true });
+  assert.equal(outside.children[0].text, '引用外');
+});
+
+test('Markdown：长围栏容纳短围栏，关闭符同类且足够长，流式围栏可未关闭', () => {
+  const tick = '\x60';
+  const [wide, streaming] = parseMarkdown([
+    '  ' + tick.repeat(4) + 'js extra', '  ' + tick.repeat(3), '  ~~~~', '   保留一个空格',
+    tick.repeat(5), '~~~PowerShell', 'echo hello', '~~',
+  ].join('\n'));
+  assert.deepEqual(wide, { type: 'code', lang: 'js', text: tick.repeat(3) + '\n~~~~\n 保留一个空格', closed: true });
+  assert.deepEqual(streaming, { type: 'code', lang: 'PowerShell', text: 'echo hello\n~~', closed: false });
+  assert.equal(parseMarkdown('~~~')[0].text, '');
+});
+
+test('Markdown：表格只在有效管道处分列，保留对齐，后续文本单独成块', () => {
+  const t = '\x60';
+  const blocks = parseMarkdown([
+    '| 左 | 中 | 右 |', '| :--- | :---: | ---: |',
+    '| ' + t.repeat(2) + 'a ' + t + 'b|c' + t.repeat(2) + ' | a\\|b | ' + t + 'x\\|y' + t + ' |',
+    '这行只是代码 ' + t + 'x|y' + t,
+    '普通文本保留软换行 | 这不是三列表格',
+    '# 表格之后',
+  ].join('\n'));
+  const [table, after, heading] = blocks;
+  assert.deepEqual(table.align, ['left', 'center', 'right']);
+  assert.equal(table.head.length, 3);
+  assert.equal(table.rows.length, 1);
+  assert.deepEqual(table.rows[0].map((cell) => cell[0]), [
+    { type: 'inlineCode', text: 'a ' + t + 'b|c' }, { type: 'text', text: 'a|b' }, { type: 'inlineCode', text: 'x|y' },
+  ]);
+  assert.equal(after.type, 'paragraph');
+  assert.match(after.children[2].text, /普通文本/);
+  assert.equal(heading.type, 'heading');
+  assert.equal(parseMarkdown('a | b\n--- | ---\nx | y')[0].rows.length, 1);
+  assert.equal(parseMarkdown('a | b\n| --- |')[0].type, 'paragraph');
+  assert.equal(parseMarkdown('单栏 |\n---\n内容 |')[0].rows.length, 1);
+});
+
+test('Markdown：行内强调与代码/链接嵌套，下划线命名和多反引号保留', () => {
+  const t = '\x60';
+  const [para] = parseMarkdown('***粗斜 ' + t + 'a' + t + ' [链接](https://example.test/a(b))*** ' +
+    '**加粗 *内斜*** __另一种粗体__ _另一种斜体_ ~~删除~~ foo_bar_baz x__y__z ' +
+    t.repeat(2) + ' a ' + t + 'b' + t + ' c ' + t.repeat(2));
+  const content = para.children.filter((n) => n.type !== 'text');
+  assert.deepEqual(content.map((n) => n.type), ['em', 'strong', 'strong', 'em', 'del', 'inlineCode']);
+  assert.deepEqual(content[0].children[0].children.map((n) => n.type), ['text', 'inlineCode', 'text', 'link']);
+  assert.equal(content[0].children[0].children.at(-1).url, 'https://example.test/a(b)');
+  assert.equal(content[1].children[1].type, 'em');
+  assert.match(para.children.at(-2).text, /foo_bar_baz x__y__z/);
+  assert.equal(content.at(-1).text, 'a ' + t + 'b' + t + ' c');
+  assert.equal(parseMarkdown('未闭合 ' + t.repeat(2) + 'a ' + t)[0].children[0].text, '未闭合 ' + t.repeat(2) + 'a ' + t);
+  const brackets = '[未闭合'.repeat(1000);
+  assert.equal(parseMarkdown(brackets)[0].children[0].text, brackets);
+});
+
+test('Markdown：解析链接和图片，URL 白名单与路径不互换，原始 HTML 与转义留作文字', () => {
+  const [p] = parseMarkdown([
+    '[安全](HTTPS://example.test)', '<https://example.test/>', '[邮件](mailto:help@example.test)',
+    '[路径](file:///C:/A%20B/f.txt)', '[危险](javascript:alert(1))', '![**截图**](https://example.test/secret)',
+    '<img title="**字面量**" src=x>', '\\* \\_ \\\x60 \\[ \\] \\\\ \\| \\# \\~',
+  ].join('\n'));
+  const [https, auto, email, file, bad, image] = p.children.filter((n) => n.type !== 'text');
+  assert.deepEqual(markdownLinkTarget(https.url), { href: 'https://example.test/' });
+  assert.equal(auto.children[0].text, auto.url);
+  assert.deepEqual(markdownLinkTarget(email.url), { href: 'mailto:help@example.test' });
+  assert.deepEqual(markdownLinkTarget('http://example.test:1234/a'), { href: 'http://example.test:1234/a' });
+  assert.deepEqual(markdownLinkTarget(file.url), { path: 'C:\\A B\\f.txt' });
+  assert.deepEqual(markdownLinkTarget('file://server/archive/f.txt'), { path: '\\\\server\\archive\\f.txt' });
+  assert.deepEqual(markdownLinkTarget('file:///tmp/f.txt'), { path: '/tmp/f.txt' });
+  for (const url of [bad.url, 'data:text/html,bad', 'vbscript:bad', 'java\tscript:bad', '//host/file', '../file'])
+    assert.equal(markdownLinkTarget(url), null);
+  assert.equal(image.type, 'image');
+  assert.equal(image.children[0].type, 'strong');
+  assert.equal(p.children.at(-1).text, '\n<img title="**字面量**" src=x>\n* _ \x60 [ ] \\ | # ~');
+});
+
+test('Markdown：摘要只保留可读文案，代码取首行，压平的标题不残留井号', () => {
+  assert.equal(stripMarkdown([
+    '# **标题** ###', '', '> ***引用***', '> - [X] 行内 ' + '\x60' + 'code' + '\x60', '',
+    '~~旧版~~ [接口](https://example.test) ![截图](https://example.test/secret)', '',
+    '~~~js', '  run()', '  忽略下一行', '~~~', '', '----', '完成',
+  ].join('\n')), '标题 引用 行内 code 旧版 接口 截图 run() 完成');
+  assert.equal(stripMarkdown('**标题** ## 1. 进展，保留 \x60## 2.\x60 与 \\#', true), '标题 1. 进展，保留 ## 2. 与 #');
+  assert.equal(stripMarkdown(undefined), '');
+});
 test('右栏从不把最新历史当成空白或未验证的当前对话', () => {
   const history = {parents:[{id:'old'}],tasks:[{id:'t0',parentId:'old'}],detailTaskId:'t0'};
   assert.deepEqual(defaultSelection(history),{parentId:'old',taskId:'t0'});

@@ -10,6 +10,9 @@ const path = require('node:path');
 const { promisify } = require('node:util');
 const runFile = promisify(execFile);
 
+// 仅标记对端明确返回的 RPC 错误，与断线和本地超时区分。
+class RpcResponseError extends Error {}
+
 // JSON-RPC 只走子进程的管道。不要开放网络监听，也不要自行寻找或转发登录令牌。
 // 优先使用当前用户安装的桌面版二进制；商店更新会换目录，故不记录版本化路径。
 async function findBinary(given) {
@@ -369,9 +372,25 @@ class CodexClient extends EventEmitter {
       if (this.closed) return;
       if (this.child) {
         const child = this.child;
-        const exited = new Promise(resolve => child.once('close',resolve));
-        this._lost(child,'用户手动重连 Codex，原轮次已中断。',true);
-        await exited;
+        let timer, onClose;
+        const exited = new Promise(resolve => {
+          onClose = () => resolve(true);
+          child.once('close',onClose);
+          timer = setTimeout(() => resolve(false), 5000);
+        });
+        try {
+          this._lost(child,'用户手动重连 Codex，原轮次已中断。',true);
+          // 给旧进程优雅退出的时间；假死或管道迟迟不关时，不再阻塞队列。
+          if (!(await exited)) {
+            if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL');
+            child.stdin.destroy();
+            child.stdout.destroy();
+            child.stderr.destroy();
+          }
+        } finally {
+          clearTimeout(timer);
+          child.off('close',onClose);
+        }
       }
       await this._ensureConnection(true);
     }).catch(() => { /* 握手失败已写入状态，保留明确的错误给 HUD。 */ })
@@ -413,7 +432,7 @@ class CodexClient extends EventEmitter {
       if (frame.error) {
         const reason = frame.error.message || printable(frame.error);
         this._sandboxWarning(reason);
-        p.reject(new Error(reason));
+        p.reject(new RpcResponseError(reason));
       }
       else if (Object.hasOwn(frame,'result')) p.resolve(frame.result);
       else p.reject(Error('Codex RPC 响应缺少 result。'));
@@ -567,6 +586,7 @@ class CodexClient extends EventEmitter {
     if (!this.owned.has(threadId)) throw new Error('请先创建或恢复这个 Codex 会话。');
     if (typeof text !== 'string' || !text.trim()) throw new Error('任务内容不能为空。');
     if (this.starting.has(threadId)) throw new Error('上一轮请求仍在启动。');
+    const child = this.child;
     // turn/start 的应答只表示“收到”，可能早于真正的 turn/started；此时 Codex
     // 会拒绝立即中断。等到事件再交付 turnId，启动期间的停止就不会误伤或丢失。
     let timer;
@@ -583,6 +603,11 @@ class CodexClient extends EventEmitter {
         effort: effort || undefined, model: model || undefined, additionalContext }), started]);
       if (startedId !== r?.turn?.id) throw new Error('Codex 确认的轮次与启动事件不符。');
       return { turnId: r.turn.id };
+    } catch (err) {
+      // 只有明确拒绝才退订；应答超时可能已接单，留给后续通知或断线收尾。
+      if (err instanceof RpcResponseError && this.child === child && this.owned.has(threadId))
+        this.releaseThread(threadId);
+      throw err;
     } finally {
       clearTimeout(timer);
       this.starting.delete(threadId);

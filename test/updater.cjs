@@ -24,6 +24,11 @@ const {call,stopDaemon} = require('../src/client.cjs');
 const {endpoint,ticket} = require('../src/ipc.cjs');
 const {serveSocket} = require('../src/daemon.cjs');
 const {format,readInstalled} = require('../src/install-meta.cjs');
+// 候选版本相对当前发布包递增，发版后仍覆盖快进、分叉与降级。
+const {version} = require('../package.json');
+const [major,minor,patch] = version.split('.').map(Number);
+const patchRelease = `${major}.${minor}.${patch+1}`;
+const minorRelease = `${major}.${minor+1}.0`;
 const exec = promisify(execFile);
 const source = path.resolve(__dirname,'..');
 const git = (...args) => execFileSync('git',args,{encoding:'utf8',windowsHide:true,stdio:['ignore','pipe','pipe']}).trim();
@@ -38,15 +43,18 @@ function tree(root) {
     return [path.relative(root,file),e.isDirectory() ? null : fs.readFileSync(file)];
   }));
 }
+// Git 和 ZIP 安装测试共用一套当前发布文件，只有 Git 夹具会初始化仓库。
+function copyRelease(work) {
+  const files = ['package.json','LICENSE','src','ui','host/package.json','host/plugin','host/sidecar','host/dist',
+    ...['server','binding','hook','ui-actions','wait'].map(n=>'host/'+n+'.cjs')];
+  fs.mkdirSync(path.join(work,'host'),{recursive:true});
+  for (const name of files) fs.cpSync(path.join(source,name),path.join(work,name),{recursive:true});
+}
 function fixture(t,{home:customHome}={}) {
   const dir = fs.mkdtempSync(path.join(temp,'fixture-'));
   const home = customHome || path.join(dir,'data');
   const work = path.join(dir,'source'), remote = path.join(dir,'remote.git'), config = path.join(dir,'config');
-  fs.mkdirSync(work);
-  const files = ['package.json','LICENSE','src','ui','host/package.json','host/plugin','host/sidecar','host/dist',
-    ...['server','binding','hook','ui-actions','wait'].map(n=>'host/'+n+'.cjs')];
-  fs.mkdirSync(path.join(work,'host'));
-  for (const name of files) fs.cpSync(path.join(source,name),path.join(work,name),{recursive:true});
+  copyRelease(work);
   git('init','--initial-branch=main',work);
   git('-C',work,'config','user.email','fixture@example.invalid');
   git('-C',work,'config','user.name','Summon fixture');
@@ -103,6 +111,19 @@ function startFixtureProcess(t,entry,cwd,env) {
   }
   return {child,readLine};
 }
+
+test('无 Git 的 ZIP 解包目录经安装脚本生成干净的安装记录',async t=>{
+  const dir=fs.mkdtempSync(path.join(temp,'zip-'));
+  const unpacked=path.join(dir,'unpacked'), config=path.join(dir,'config');
+  copyRelease(unpacked);
+  // 从解包目录加载入口，让脚本对真实的无 .git 路径执行 Git 检测。
+  fs.mkdirSync(path.join(unpacked,'scripts'));
+  fs.copyFileSync(path.join(source,'scripts/install.cjs'),path.join(unpacked,'scripts/install.cjs'));
+  const installed=await require(path.join(unpacked,'scripts/install.cjs')).install({config,stop:missing});
+  const {commit,ref,remote,dirty}=JSON.parse(fs.readFileSync(path.join(installed.path,'.install-meta.json')));
+  assert.deepEqual({commit,ref,remote,dirty},{commit:null,ref:null,remote:null,dirty:false});
+  assert.deepEqual(readInstalled(installed.path),{version,commit:null,dirty:false});
+});
 
 test('启动检查静默、跨进程去重、成功缓存 10 分钟；手动检查跳过缓存',{timeout:25000},async t=>{
   const f=fixture(t); await f.startup();
@@ -169,7 +190,7 @@ test('引用缺失、远端离线、HTTP 鉴权失败、超时和 Git 缺失分�
 test('真实首拉与后续增量 fetch，安装绑定 SHA、留旧版与用户数据；新进程确认重载',{timeout:25000},async t=>{
   const f=fixture(t,{home:ipcHome}); await f.startup();
   const installedBefore=JSON.parse(fs.readFileSync(path.join(f.root,'.install-meta.json')));
-  assert.deepEqual({...installedBefore,installedAt:null},{format,version:'2.1.2',commit:f.base,
+  assert.deepEqual({...installedBefore,installedAt:null},{format,version,commit:f.base,
     ref:'refs/heads/main',remote:f.remote,dirty:false,installedAt:null});
   assert.equal((await update(f).checkForUpdates()).status,'up_to_date');
   const argsSeen=[];
@@ -182,13 +203,13 @@ test('真实首拉与后续增量 fetch，安装绑定 SHA、留旧版与用户�
       await assert.rejects(call('health',{},{start:false}),e=>['ENOENT','ECONNREFUSED'].includes(e.code));
       await assert.rejects(call('waitDefaults'),{code:'BUSY'});
     }});
-  const first=f.advance('2.1.3','release one');
+  const first=f.advance(patchRelease,'release one');
   const found=await u.checkForUpdates({force:true});
   assert.equal(found.status,'update_available');
-  assert.deepEqual(found.candidate,{version:'2.1.3',commit:first,shortCommit:first.slice(0,8),title:'release one',relation:'fast_forward'});
+  assert.deepEqual(found.candidate,{version:patchRelease,commit:first,shortCommit:first.slice(0,8),title:'release one',relation:'fast_forward'});
   assert.equal(git('--git-dir='+repo,'rev-parse','--is-bare-repository'),'true');
 
-  const target=f.advance('2.2.0','release two');
+  const target=f.advance(minorRelease,'release two');
   assert.equal((await u.checkForUpdates({force:true})).candidate.commit,target);
   assert.equal(git('--git-dir='+repo,'cat-file','-t',first),'commit');
   assert.equal(git('--git-dir='+repo,'cat-file','-t',target),'commit');
@@ -197,7 +218,7 @@ test('真实首拉与后续增量 fetch，安装绑定 SHA、留旧版与用户�
   assert.ok(fetches[0].includes('--depth=20'));
   assert.ok(!fetches[1].some(arg=>arg.startsWith('--depth')));
   assert.equal(argsSeen.filter(a=>a[0]==='init').length,1);
-  const later=f.advance('2.3.0','not yet checked');
+  const later=f.advance(`${major}.${minor+2}.0`,'not yet checked');
   assert.equal((await u.applyUpdate(later)).status,'error');
   assert.equal(stopCalls,0);
 
@@ -241,7 +262,7 @@ test('Windows：从安装根目录和子目录启动的 MCP 与 Sidecar 保持�
   {skip:process.platform!=='win32',timeout:25000},async t=>{
     const f=fixture(t); await f.startup();
     const u=createUpdater({root:f.root,home:f.home,env:f.env});
-    const first=f.advance('2.1.3','first fetch');
+    const first=f.advance(patchRelease,'first fetch');
     assert.equal((await u.checkForUpdates()).candidate?.commit,first);
 
     const env={...process.env,...f.env,SUMMON_HUD_HOME:f.home};
@@ -255,7 +276,7 @@ test('Windows：从安装根目录和子目录启动的 MCP 与 Sidecar 保持�
       return message.result;
     };
     const init=await request(1,'initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'update-test',version:'1.0'}});
-    assert.equal(init.serverInfo.version,'2.1.2');
+    assert.equal(init.serverInfo.version,version);
     mcp.child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
 
     // 仅代替 Antigravity 提供的 SDK；cwd 切换和 HTTP 路由走安装包的真实入口。
@@ -285,15 +306,16 @@ test('Windows：从安装根目录和子目录启动的 MCP 与 Sidecar 保持�
       return reply.text();
     };
     const original=await readPanel();
-    assert.match(original,/__SUMMON_PANEL_META__=\{"version":"2\.1\.2"/);
+    const panelMeta=JSON.parse(original.match(/window\.__SUMMON_PANEL_META__=(.*?);<\/script>/)[1]);
+    assert.equal(panelMeta.version,version);
     assert.equal((await fetch(`http://127.0.0.1:${port}/workspace`,{signal:t.signal})).status,404);
 
-    const target=f.advance('2.2.0','incremental update while hosts are online');
+    const target=f.advance(minorRelease,'incremental update while hosts are online');
     const found=await u.checkForUpdates({force:true});
     assert.equal(found.candidate?.commit,target,found.message);
     const result=await u.applyUpdate(target);
     assert.equal(result.status,'updated_pending_reload',result.message);
-    assert.equal(readInstalled(f.root).version,'2.2.0');
+    assert.equal(readInstalled(f.root).version,minorRelease);
     assert.equal(readInstalled(f.root).commit,target);
     assert.deepEqual(await request(2,'ping'),{});
     assert.equal(await readPanel(),original);
@@ -308,7 +330,7 @@ test('Git 更新遇顶层 EBUSY 时原位替换，写完运行文件后才提交
   fs.mkdirSync(path.join(f.root,'src/replaced.cjs'));
   write(f.root,'src/replaced.cjs/old','directory becomes file');
   const original=tree(f.root);
-  const target=f.advance('2.2.0','in-place release',()=>write(f.work,'src/replaced.cjs','// new runtime file\n'));
+  const target=f.advance(minorRelease,'in-place release',()=>write(f.work,'src/replaced.cjs','// new runtime file\n'));
   let stopped=false;
   const u=update(f,{idle:()=>{},stop:async()=>{await delay(1);stopped=true;}});
   assert.equal((await u.checkForUpdates()).candidate.commit,target);
@@ -387,7 +409,7 @@ test('原位替换写入或清理失败时恢复旧文件、目录、版本，�
   write(f.root,'sidecars','file becomes directory');
   const original=tree(f.root);
   const added='src/000-new.cjs', replacement='replacement license for test\n';
-  const target=f.advance('2.2.0','rollback fixture',()=>{
+  const target=f.advance(minorRelease,'rollback fixture',()=>{
     write(f.work,added,'// new runtime file\n');
     write(f.work,'LICENSE',replacement);
   });
@@ -476,7 +498,7 @@ test('卸载遇 EBUSY 或 EPERM 时提示退出 Antigravity，不修改安装目
 
 test('真实 IPC 有 running/waiting/queued 时拒绝更新并保留原安装',{timeout:25000},async t=>{
   const f=fixture(t,{home:ipcHome}); await f.startup();
-  const candidate=f.advance('2.2.0','ready');
+  const candidate=f.advance(minorRelease,'ready');
   const u=createUpdater({root:f.root,home:f.home,env:f.env,stop:missing});
   assert.equal((await u.checkForUpdates()).status,'update_available');
   fs.mkdirSync(ipcHome,{recursive:true});
@@ -502,14 +524,14 @@ test('残缺候选验包失败不停止 daemon；提交失败逆序恢复整套�
   let stopped=0;
   const u=update(f,{idle:()=>{},stop:()=>{stopped++;}});
   const component=path.join(f.work,'ui/components.js'), bytes=fs.readFileSync(component);
-  const bad=f.advance('2.1.3','missing component',()=>fs.unlinkSync(component));
+  const bad=f.advance(patchRelease,'missing component',()=>fs.unlinkSync(component));
   await u.checkForUpdates();
   const failed=await u.applyUpdate(bad);
   assert.equal(failed.status,'error');
   assert.match(failed.message,/components\.js/);
   assert.equal(stopped,0);
   assert.equal(readInstalled(f.root).commit,f.base);
-  const good=f.advance('2.2.0','restore component',()=>fs.writeFileSync(component,bytes));
+  const good=f.advance(minorRelease,'restore component',()=>fs.writeFileSync(component,bytes));
   await u.checkForUpdates({force:true});
   const rename=fs.renameSync;
   const mock=t.mock.method(fs,'renameSync',(old,next)=>{
@@ -529,7 +551,7 @@ test('非快进、降级与本地脏安装均不能覆盖当前版本',{timeout:
   f.advance('2.0.0','older version');
   assert.equal((await u.checkForUpdates({force:true})).candidate.relation,'downgrade');
   git('-C',f.work,'checkout','--orphan','other');
-  const fork=f.advance.bind(null,'2.2.0','unrelated');
+  const fork=f.advance.bind(null,minorRelease,'unrelated');
   assert.throws(fork,/rejected|failed to push/i);
   f.push('--force');
   const unrelated=await u.checkForUpdates({force:true});
@@ -545,7 +567,7 @@ test('非快进、降级与本地脏安装均不能覆盖当前版本',{timeout:
   fs.writeFileSync(meta,JSON.stringify({...JSON.parse(fs.readFileSync(meta)),dirty:true}));
   const dirty=update(f);
   assert.equal((await dirty.checkForUpdates({force:true})).status,'error'); // 仍低于当前安装版本。
-  const valid=f.advance('2.2.0','valid forward');
+  const valid=f.advance(minorRelease,'valid forward');
   assert.notEqual(valid,target);
   assert.equal((await dirty.checkForUpdates({force:true})).status,'update_available');
   assert.match((await dirty.applyUpdate(valid)).message,/本地改动/);

@@ -8,6 +8,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 const {once} = require('node:events');
 const actions = require('../host/ui-actions.cjs');
+// 面板注入的版本必须来自当前发布包。
+const {version} = require('../package.json');
 const sidecar = import('../host/sidecar/main.mjs');
 const host = '127.0.0.1:8551';
 const request = (url, body, headers={}) => new Request('http://'+host+url,{
@@ -44,7 +46,7 @@ test('静态资源缺件返回 404，赞赏码返回 JPEG 原始字节，入口�
     assert.ok(res.contentType.startsWith(type));
     if(url==='/') {
       const meta=JSON.parse(res.body.match(/window\.__SUMMON_PANEL_META__=(.*?);<\/script>/)[1]);
-      assert.deepEqual(meta,{version:'2.1.2',commit:null,rewardSrc:'/assets/wechat-reward.jpg'});
+      assert.deepEqual(meta,{version,commit:null,rewardSrc:'/assets/wechat-reward.jpg'});
       assert.match(res.body,/<script src="\/preload\.js"><\/script>/);
     } else assert.equal(res.body,content);
   }

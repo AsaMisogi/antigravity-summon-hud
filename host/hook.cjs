@@ -24,10 +24,15 @@ async function handle(input, {call,dir} = {}) {
   } catch(e) { return {decision:'deny',reason:e.message}; }
 }
 
+async function readInput(stdin) {
+  // UTF-8 字符可能被拆到两个块，先拼字节，再解码整条输入。
+  const chunks=[];
+  for await(const chunk of stdin) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk,'utf8'));
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
 if (require.main === module) (async()=>{
-  let text='';
-  for await(const chunk of process.stdin) text+=chunk;
-  const input=JSON.parse(text);
+  const input=await readInput(process.stdin);
   try { process.stdout.write(JSON.stringify(await handle(input))); }
   catch(e) {
     // 提示失败不阻断正常聊天；派单时会再次使用宿主签名的父 ID。
@@ -35,4 +40,4 @@ if (require.main === module) (async()=>{
     process.stdout.write(JSON.stringify(input.hookEventName==='PreToolUse' ? {decision:'deny',reason:'agy召唤符不能验证当前会话。'} : {}));
   }
 })().catch(e=>{ process.stderr.write(e.message+'\n');process.exitCode=1; });
-module.exports={handle};
+module.exports={handle,readInput};

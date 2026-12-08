@@ -36,18 +36,29 @@ const toolDefs=[
   {name:'codex_context_list',description:'列出当前父会话资料；默认返回摘录，full 为 true 时读正文。',inputSchema:bound({ids:strings,key:str,full:bool})}
 ];
 
+// 游标按 UTF-16 码元计数；边界撞上代理对时，把完整字符留给下一页。
+function safeSlice(str,start,limit) {
+  let end=start+limit;
+  const high=str.charCodeAt(end-1), low=str.charCodeAt(end);
+  if(high>=0xD800&&high<=0xDBFF&&low>=0xDC00&&low<=0xDFFF)end--;
+  return str.slice(start,end);
+}
+
 // 让模型只读当前任务的近期进展；完整历史供面板检查，较长结果可按 eventId 续读。
 function report(t,args) {
   if(args.eventId) {
     const e=t.events?.find(e=>e.id===args.eventId);if(!e)throw Error('当前任务中没有这个事件。');
     const start=Number.isSafeInteger(args.offset)?Math.max(0,args.offset):0,raw=e.text||'';
-    return {taskId:t.id,eventId:e.id,title:e.title,offset:start,text:raw.slice(start,start+18000),nextOffset:raw.length>start+18000?start+18000:null};
+    const text=safeSlice(raw,start,18000), next=start+text.length;
+    return {taskId:t.id,eventId:e.id,title:e.title,offset:start,text,nextOffset:next<raw.length?next:null};
   }
   const rows=t.events||[], selected=rows.slice(-10);
   const last=rows.findLast(e=>e.kind==='message'); if(last&&!selected.includes(last)) selected.unshift(last);
   return {taskId:t.taskId||t.id,title:t.title,status:t.status,stopRequested:Boolean(t.stopRequested),revision:t.revision,pending:t.pending||null,
-    threadId:t.threadId||null,context:t.context||null,events:selected.map(e=>({...e,text:(e.text||'').slice(0,6000),
-      ...((e.text||'').length>6000?{moreText:{eventId:e.id,offset:6000}}:{})}))};
+    threadId:t.threadId||null,context:t.context||null,events:selected.map(e=>{
+      const raw=e.text||'', text=safeSlice(raw,0,6000);
+      return {...e,text,...(text.length<raw.length?{moreText:{eventId:e.id,offset:text.length}}:{})};
+    })};
 }
 const textResult=(obj)=>({content:[{type:'text',text:JSON.stringify(obj)}]});
 
