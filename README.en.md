@@ -22,17 +22,58 @@ Dispatch analysis, coding, refactoring, and verification tasks straight from you
 *Wide side pane showing the conversation directory alongside the live task timeline.*
 
 ---
+## Quick Start
 
-## What's New in v2.3.x
+### Requirements
+- **OS**: Windows (with Antigravity Desktop right-pane Sidecar support)
+- **Runtime**: **Node.js 22.13** or later
+- **Local CLI**: Installed and authenticated local **Codex**
+- **Optional**: **Git** (for cloning or using the built-in incremental updater)
 
-- **Native Multilingual UI (Chinese / English / Japanese)**: Automatically detects and follows your OS system language by default, with instant zero-reload language switching under **Settings → Interface → Display Language**. Original task prompts, commands, and Codex outputs are preserved untouched.
-- **Compact Single-Row Active Chat Strip**: Redesigned the top active-chat block from a tall 3-row card (~139 px) into a sleek ~42 px single-row strip, freeing nearly 100 px of vertical height and keeping the history tree comfortably scrollable even in narrow, short panes.
-- **Vibrant Semantic Timeline Icons**: Highlighted Codex **Progress** commentary milestones with a crisp emerald-teal accent (`--hud-progress`), clearly separated from reasoning notes, context compaction events, plans, questions, and errors across both light and dark themes.
-- **Swarm-Inspired Multi-Task Overview & Quick Controls** (inspired by Antigravity's native Swarm board):
-  - **Active Tasks Pulse Strip**: Appears automatically only when active or pending tasks exist, summarizing running, queued, waiting-on-dependencies, needs-you, and quiet counts — plus a one-click **Next Pending** jump button;
-  - **Live Shimmer & Gentle Quiet Hints**: Active tasks and running step groups feature subtle shimmer cues (fully respecting `prefers-reduced-motion`). Tasks with no new events for over 3 minutes show a gentle *Quiet Xm* notice without ever auto-cancelling them;
-  - **One-Click Dependency & Source Jumps + Batch Stop + Duplicate & Re-dispatch**: Click upstream dependency, referenced-task, or note-source badges to jump straight to the linked task; stop all active tasks in a conversation at once (with confirmation); duplicate parameters from finished tasks into a prefilled dispatch form cleanly separated from thread follow-ups.
-- **Production Hardening**: Fixed 11 verified edge-case bugs including SQLite transient write isolation & queue auto-recovery, startup-phase cancel races, thread follow-ups breaking satisfied DAG dependencies, Windows path case-alias dual-daemon splits, MCP wait cancellation propagation, auto-selected task detail stalls, and preference save retry drops.
+### Installation
+
+1. Open PowerShell, clone the repository, and install directly into your local Antigravity plugins directory:
+
+   ```powershell
+   git clone https://github.com/AsaMisogi/antigravity-summon-hud.git
+   cd antigravity-summon-hud
+   npm run install:local
+   ```
+
+   > **Note**: Prebuilt host dependencies (`host/dist/`) are bundled in the repo — **no `npm install` needed**. You can also download a GitHub Release / source ZIP, extract it, and run `npm run install:local` from the extracted root.
+   >
+   > **Upgrading from earlier versions**: Users on **v2.1.2 / v2.2.0 or later** can upgrade directly to v2.3.1 with one click via the in-panel updater (**Settings → Collab & About → Version & Updates**), preserving all task history, settings, and shared notes. Users on **v2.1.1 or earlier** should wait for active tasks to finish, quit Antigravity, and run `npm run install:local` from the latest source.
+
+2. Reopen Antigravity and open **+ → Plugins → agy召唤符** from the right side of any conversation (or simply say *"Open Summon HUD"* and click the returned sidecar link).
+
+3. Try your first summon prompt in any project chat:
+
+   > Use Summon HUD to dispatch a read-only Codex task: find the slowest startup step in this project, cite the code, and propose a fix.
+
+### Advanced Workflows
+- **Parallel + Chained Pipeline**:
+  > Use Summon HUD to run two tasks in parallel: Task 1 maps backend export fields and publishes them to the shared context board; Task 2 audits frontend form validation. Once Task 1 finishes, dispatch Task 3 referencing that note to write edge-case tests.
+- **Native Thread Follow-Up**: Need another iteration after a task completes? Just ask Antigravity to continue that Codex task — Summon HUD resumes the original Codex thread with full prior context.
+
+---
+
+## Updates, Uninstall & Local Data
+
+### Built-In Incremental Updates
+On startup, the panel silently checks `main` using lightweight Git metadata (never launching Codex or auto-installing). When the **Update** badge appears in the top bar, click it or open **Settings → Collab & About → Version & Updates**, inspect the commit summary, and click **Install Update**.
+- Wait until running, pending, or queued tasks finish before updating;
+- Restart or reload Antigravity after installation completes;
+- Installs from dirty local dev checkouts are protected from accidental overwrite.
+
+### Uninstall
+Wait for active tasks to finish, quit Antigravity, and run from the repository root:
+
+```powershell
+npm run uninstall:local
+```
+
+Uninstalling removes only the plugin runtime entrypoints and **preserves** all task history, preferences, and shared context notes.
+
 
 ---
 
@@ -103,57 +144,6 @@ flowchart LR
 
 ---
 
-## Quick Start
-
-### Requirements
-- **OS**: Windows (with Antigravity Desktop right-pane Sidecar support)
-- **Runtime**: **Node.js 22.13** or later
-- **Local CLI**: Installed and authenticated local **Codex**
-- **Optional**: **Git** (for cloning or using the built-in incremental updater)
-
-### Installation
-
-1. Open PowerShell, clone the repository, and install directly into your local Antigravity plugins directory:
-
-   ```powershell
-   git clone https://github.com/AsaMisogi/antigravity-summon-hud.git
-   cd antigravity-summon-hud
-   npm run install:local
-   ```
-
-   > **Note**: Prebuilt host dependencies (`host/dist/`) are bundled in the repo — **no `npm install` needed**. You can also download a GitHub Release / source ZIP, extract it, and run `npm run install:local` from the extracted root.
-   >
-   > **Upgrading from earlier versions**: Users on **v2.1.2 / v2.2.0 or later** can upgrade directly to v2.3.1 with one click via the in-panel updater (**Settings → Collab & About → Version & Updates**), preserving all task history, settings, and shared notes. Users on **v2.1.1 or earlier** should wait for active tasks to finish, quit Antigravity, and run `npm run install:local` from the latest source.
-
-2. Reopen Antigravity and open **+ → Plugins → agy召唤符** from the right side of any conversation (or simply say *"Open Summon HUD"* and click the returned sidecar link).
-
-3. Try your first summon prompt in any project chat:
-
-   > Use Summon HUD to dispatch a read-only Codex task: find the slowest startup step in this project, cite the code, and propose a fix.
-
-### Advanced Workflows
-- **Parallel + Chained Pipeline**:
-  > Use Summon HUD to run two tasks in parallel: Task 1 maps backend export fields and publishes them to the shared context board; Task 2 audits frontend form validation. Once Task 1 finishes, dispatch Task 3 referencing that note to write edge-case tests.
-- **Native Thread Follow-Up**: Need another iteration after a task completes? Just ask Antigravity to continue that Codex task — Summon HUD resumes the original Codex thread with full prior context.
-
----
-
-## Updates, Uninstall & Local Data
-
-### Built-In Incremental Updates
-On startup, the panel silently checks `main` using lightweight Git metadata (never launching Codex or auto-installing). When the **Update** badge appears in the top bar, click it or open **Settings → Collab & About → Version & Updates**, inspect the commit summary, and click **Install Update**.
-- Wait until running, pending, or queued tasks finish before updating;
-- Restart or reload Antigravity after installation completes;
-- Installs from dirty local dev checkouts are protected from accidental overwrite.
-
-### Uninstall
-Wait for active tasks to finish, quit Antigravity, and run from the repository root:
-
-```powershell
-npm run uninstall:local
-```
-
-Uninstalling removes only the plugin runtime entrypoints and **preserves** all task history, preferences, and shared context notes.
 
 ### Local Data Paths
 
