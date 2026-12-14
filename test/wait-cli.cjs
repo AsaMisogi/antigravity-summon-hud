@@ -36,6 +36,21 @@ test('单次 IPC 等待携带两个相同超时值；摘要只摘本轮最终回
     tasks:[{id:'a',title:'前端',status:'completed',revision:5,pending:null,summary:'最终 '+'字'.repeat(476)+'…',elapsedMs:60}]});
 });
 
+// 单任务与批量唤醒共用同一摘要投影，不应将「待验收」降成普通完成。
+test('review_required 保留轮号和阻塞来源，不计入验收等待时间',async()=>{
+  const item={id:'a',status:'review_pending',turnNumber:2,reviewStatus:'pending',waitingReason:null,
+    blockedByTaskIds:[],turnStartedAt:10,finishedAt:50};
+  for(const multi of [false,true]){
+    const r=await runWait(parse('--tasks',multi?'a,b':'a','--timeout','20'),{call:async()=>({
+      wakeReason:'review_required',timedOut:false,...(multi?{triggeredTaskId:'a',tasks:[item,
+        {id:'b',turnNumber:0,waitingReason:'dependency_review',blockedByTaskIds:['a']}]}:item)})});
+    assert.equal(r.wakeReason,'review_required');assert.equal(r.triggeredTaskId,'a');
+    assert.equal(r.tasks[0].turnNumber,2);assert.equal(r.tasks[0].reviewStatus,'pending');
+    assert.equal(r.tasks[0].elapsedMs,40);
+    if(multi){assert.equal(r.tasks[1].waitingReason,'dependency_review');assert.deepEqual(r.tasks[1].blockedByTaskIds,['a']);}
+  }
+});
+
 test('默认上限只读取一次；退回 600 秒，超时巡检保留全部监听任务',async()=>{
   for (const cap of [85,2000,undefined,'error']) {
     const calls=[];

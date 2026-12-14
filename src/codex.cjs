@@ -73,10 +73,33 @@ const STORE_WARNING = '商店版 Codex 缺少 Windows 包身份，无法使用�
 const DELEGATION_CONTEXT = {
   'antigravity-summon:workflow': {
     kind: 'application',
-    value: 'Antigravity supervises this delegated task. When work has a meaningful milestone or blocker, give a concise progress update. If a decision or fact from your supervisor is required, call summon_ask_parent and wait for its answer instead of ending your turn with a question. Never request credentials through this tool.'
+    value: 'Antigravity supervises this delegated task. When work has a meaningful milestone or blocker, give a concise progress update. Decide routine technical details yourself. Before changing the agreed architecture, expanding the scope of edits, or changing existing external behavior, call summon_ask_parent for approval. If a decision or fact from your supervisor is required, call summon_ask_parent and wait for its answer instead of ending your turn with a question. Never request credentials through this tool.'
   }
 };
 const PERMISSIONS = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+// thread/start 与 resume 接受短名称；turn/start 接受带类型的策略对象。
+// 不沿用上轮缓存的沙箱，否则同线程从写入切回只读时可能继续拥有写权限。
+function sandboxPolicyFor(permission, cwd) {
+  switch (permission) {
+    case 'read-only': return {type:'readOnly',networkAccess:false};
+    case 'workspace-write': return {type:'workspaceWrite',writableRoots:cwd ? [cwd] : [],
+      networkAccess:false,excludeTmpdirEnvVar:false,excludeSlashTmp:false};
+    case 'danger-full-access': return {type:'dangerFullAccess'};
+    default: throw Error('未知的 Codex 访问权限。');
+  }
+}
+function approvalPolicyFor(permission) {
+  if (!PERMISSIONS.has(permission)) throw Error('未知的 Codex 访问权限。');
+  return permission === 'workspace-write' ? 'on-request' : 'never';
+}
+const POLICY_LEVELS = new Map([['readOnly','read-only'],['workspaceWrite','workspace-write'],
+  ['dangerFullAccess','danger-full-access']]);
+function permissionFrom(policy) {
+  const type = policy?.type ?? policy;
+  if (PERMISSIONS.has(type)) return type;
+  // externalSandbox 等没有本地等价等级，不能把请求值冒充为实测值。
+  return POLICY_LEVELS.get(type) ?? null;
+}
 // 即使增量早于 item/started，也不能把命令、计划或思考摘要误当成最终回复。
 const DELTAS = new Map([['item/agentMessage/delta','message'],['item/plan/delta','plan'],
   ['item/commandExecution/outputDelta','tool'],['item/fileChange/outputDelta','tool'],['item/reasoning/summaryTextDelta','progress']]);
@@ -85,6 +108,23 @@ const uniq = values => [...new Set(values)].sort();
 const printable = value => typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value);
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const identifier = value => typeof value === 'string' && value.length > 0;
+// 不根据模型目录里的默认档位推断用户选择。省略/空串不发字段，而字符串
+// 'default' 是显式切回标准档的协议值，恢复旧线程时同样要原样传递。
+const speedOption = serviceTier => identifier(serviceTier) ? {serviceTier} : {};
+
+// UI 和派单一直使用可直接传给 thread/start 的 model 名称作为 id。
+// 保留旧 efforts 快捷列表，同时带回服务端顺序、说明和默认值；推理强度和
+// 速度档位独立演进，绝不按本地枚举过滤或把某个档位自动设为任务配置。
+function modelInfo(m) {
+  const id = m.model || m.id;
+  const effortDetails = (m.supportedReasoningEfforts ?? []).map(e =>
+    ({value:e.reasoningEffort,description:e.description ?? ''}));
+  return {id,name:m.displayName || id,description:m.description ?? '',isDefault:m.isDefault === true,
+    defaultEffort:m.defaultReasoningEffort ?? null,efforts:effortDetails.map(e => e.value),effortDetails,
+    defaultServiceTier:m.defaultServiceTier ?? null,
+    serviceTiers:(m.serviceTiers ?? []).map(t => ({id:t.id,name:t.name || t.id,description:t.description ?? ''})),
+    additionalSpeedTiers:m.additionalSpeedTiers ?? []};
+}
 const rpcId = value => typeof value === 'string' || Number.isSafeInteger(value);
 const listOf = (value,predicate) => Array.isArray(value) && value.every(predicate);
 const optionalList = (value,predicate) => value == null || listOf(value,predicate);
@@ -471,9 +511,53 @@ class CodexClient extends EventEmitter {
       this.starting.get(p.threadId)?.resolve(ids.turnId);
       if (method === 'turn/started') return;
     }
+    if (method === 'turn/diff/updated') {
+      if (!identifier(ids.turnId) || typeof p.diff !== 'string') return this._badFrame(method);
+      // 这里是整轮累计补丁，不是文本增量；不把大字段塞进时间线。
+      return this.event('diff',{...ids,diff:p.diff});
+    }
+    // 持久目标属于线程，更新的 turnId 可为 null，清除通知甚至只有 threadId。
+    // 既要接受这种线程级通知，也要拒绝内外线程不一致的帧，避免串到另一项任务。
+    if (method === 'thread/goal/updated') {
+      const goal = p.goal;
+      if (!record(goal) || (goal.threadId !== undefined && goal.threadId !== p.threadId) ||
+          typeof goal.objective !== 'string' || !identifier(goal.status) ||
+          !(goal.tokenBudget === null || Number.isFinite(goal.tokenBudget)) ||
+          ![goal.tokensUsed,goal.timeUsedSeconds,goal.createdAt,goal.updatedAt].every(Number.isFinite))
+        return this._badFrame(method);
+      return this.event('goal',{...ids,goal});
+    }
+    if (method === 'thread/goal/cleared') return this.event('goalCleared',ids);
+    if (method === 'thread/settings/updated') {
+      const s = p.threadSettings;
+      if (!record(s)) return this._badFrame(method);
+      // 只投影实际使用的字段，不转发整份环境配置。缺失与显式清空有不同语义。
+      return this.event('settings',{...ids,
+        ...(identifier(s.model) ? {actualModel:s.model} : {}),
+        ...(s.effort === null || identifier(s.effort) ? {actualEffort:s.effort} : {}),
+        ...(s.serviceTier !== undefined ? {actualServiceTier:s.serviceTier} : {}),
+        ...(s.sandboxPolicy ? {actualPermission:permissionFrom(s.sandboxPolicy)} : {}),
+        ...(s.approvalPolicy !== undefined ? {approvalPolicy:s.approvalPolicy} : {})});
+    }
+    if (method === 'model/rerouted') {
+      if (!identifier(ids.turnId) || !identifier(p.toModel)) return this._badFrame(method);
+      return this.event('settings',{...ids,actualModel:p.toModel});
+    }
     if (method === 'item/started' || method === 'item/completed') {
       if (!validItem(p.item)) return this._badFrame(method);
       const i = p.item, view = presentItem(i);
+      if (method === 'item/completed') {
+        // 纠偏在发 RPC 前已写入时间线。只按客户端 ID 确认，不靠文本猜测，
+        // 也不把服务端回显再当一条普通消息插入。
+        if (i.type === 'userMessage' && identifier(i.clientId))
+          return this.event('steerConfirmed',{...ids,clientId:i.clientId});
+        if (i.type === 'commandExecution') Object.assign(view,{subtype:i.type,
+          command:i.command,cwd:i.cwd,source:i.source,exitCode:i.exitCode ?? null,
+          aggregatedOutput:i.aggregatedOutput ?? null});
+        if (i.type === 'fileChange') Object.assign(view,{subtype:i.type,
+          changes:(i.changes || []).map(c => ({path:c.path,kind:c.kind?.type ?? c.kind ?? null,
+            movePath:c.kind?.move_path ?? c.move_path ?? c.movePath ?? null}))});
+      }
       if (view) this.event('item', { ...ids, itemId: i.id, ...view, phase: method === 'item/started' ? 'started' : 'completed',
         status: i.status, startedAt:i.startedAtMs, completedAt:i.completedAtMs,
         durationMs: i.durationMs ?? (i.completedAtMs != null && i.startedAtMs != null ? i.completedAtMs - i.startedAtMs : null) });
@@ -574,24 +658,29 @@ class CodexClient extends EventEmitter {
     return releasing;
   }
 
-  async open({ threadId, cwd, model, permission = 'danger-full-access', contextTool }) {
+  async open({ threadId, cwd, model, serviceTier, permission = 'danger-full-access', contextTool }) {
     if (!PERMISSIONS.has(permission)) throw new Error('未知的 Codex 访问权限。');
     await this.connect();
     if (threadId) await this.releasing.get(threadId);
-    const params = { cwd, model: model || undefined, sandbox: permission,
-      approvalPolicy: permission === 'workspace-write' ? 'on-request' : 'never' };
+    const params = { cwd, model: model || undefined, ...speedOption(serviceTier), sandbox: permission,
+      approvalPolicy: approvalPolicyFor(permission) };
     const result = threadId ? await this._rpc('thread/resume', { ...params, threadId, excludeTurns: true })
       : await this._rpc('thread/start', { ...params, dynamicTools: contextTool ? [ASK_TOOL,...CONTEXT_TOOLS] : [ASK_TOOL] });
     if (!identifier(result?.thread?.id)) throw Error('Codex 响应缺少会话 ID。');
     this.owned.add(result.thread.id);
     if (contextTool) this.contextHandlers.set(result.thread.id,contextTool);
-    return { threadId: result.thread.id, model: result.model };
+    return {threadId:result.thread.id,model:result.model,actualPermission:permissionFrom(result.sandbox),
+      approvalPolicy:result.approvalPolicy ?? null,reasoningEffort:result.reasoningEffort ?? null,
+      actualServiceTier:result.serviceTier ?? null,threadActive:result.thread.status?.type === 'active'};
   }
 
-  async turn(threadId, text, { effort, model, sharedContext } = {}) {
+  async turn(threadId, text, { effort, model, serviceTier, permission, cwd, sharedContext } = {}) {
     if (!this.owned.has(threadId)) throw new Error('请先创建或恢复这个 Codex 会话。');
     if (typeof text !== 'string' || !text.trim()) throw new Error('任务内容不能为空。');
     if (this.starting.has(threadId)) throw new Error('上一轮请求仍在启动。');
+    // 兼容不带 permission 的旧调用者；无效权限在创建启动门闩前直接拒绝。
+    const policies = permission === undefined ? {} :
+      {sandboxPolicy:sandboxPolicyFor(permission,cwd),approvalPolicy:approvalPolicyFor(permission)};
     const child = this.child;
     // 只有启动通知表示可以 interrupt。RPC 应答可能提前或丢失，不用它阻塞停止；
     // 也不能因应答超时释放名额，仍等通知、明确拒绝或断线。
@@ -602,7 +691,7 @@ class CodexClient extends EventEmitter {
       const additionalContext = sharedContext ? {...DELEGATION_CONTEXT,'antigravity-summon:shared-context':{
         kind:'application',value:sharedContext}} : DELEGATION_CONTEXT;
       void this._rpc('turn/start', { threadId, input: [{ type: 'text', text, text_elements: [] }],
-        effort: effort || undefined, model: model || undefined, additionalContext }).catch(err => {
+        effort: effort || undefined, model: model || undefined, ...speedOption(serviceTier), ...policies, additionalContext }).catch(err => {
         if (err.code === 'ETIMEDOUT' || err.code === 'EBADMSG') this.emit('diagnostic',err.message);
         else gate.reject(err);
       });
@@ -615,6 +704,16 @@ class CodexClient extends EventEmitter {
     } finally {
       if (this.starting.get(threadId) === gate) this.starting.delete(threadId);
     }
+  }
+
+  // 由服务端原子核对 expectedTurnId，避免上一轮的迟到纠偏误投到新一轮。
+  // 不重试，也不在这里吞掉 RpcResponseError，交给调度器区分拒绝和送达未知。
+  async steer(threadId, turnId, text, {clientUserMessageId} = {}) {
+    if (!this.owned.has(threadId) || !identifier(turnId)) throw Error('该轮任务没有在当前连接运行。');
+    if (typeof text !== 'string' || !text.trim()) throw Error('纠偏内容不能为空。');
+    // IPC 默认 60 秒超时，必须在它之前把「送达未知」交还调用方。
+    return this._rpc('turn/steer',{threadId,expectedTurnId:turnId,clientUserMessageId,
+      input:[{type:'text',text,text_elements:[]}]},20000);
   }
 
   async interrupt(threadId, turnId) {
@@ -681,7 +780,7 @@ class CodexClient extends EventEmitter {
     await this.connect();
     const names = ['models', 'skills', 'plugins', 'tools'];
     const results = await Promise.allSettled([
-      this._pages('model/list', {}).then(rows => rows.filter(m => !m.hidden).map(m => ({ id: m.model, name: m.displayName, efforts: m.supportedReasoningEfforts.map(e => e.reasoningEffort) }))),
+      this._pages('model/list', {}).then(rows => rows.filter(m => !m.hidden).map(modelInfo)),
       this._rpc('skills/list', { cwds: cwd ? [cwd] : [] }).then(r => uniq(r.data.flatMap(g => g.skills.filter(s => s.enabled).map(s => s.name)))),
       this._rpc('plugin/list', { cwds: cwd ? [cwd] : [] }).then(r => uniq(r.marketplaces.flatMap(g => g.plugins.filter(p => p.installed && p.enabled).map(p => p.name)))),
       this._pages('mcpServerStatus/list', { detail: 'toolsAndAuthOnly' }).then(rows => uniq(rows.flatMap(s => Object.keys(s.tools || {}).map(t => s.name + '/' + t))))
@@ -704,4 +803,4 @@ class CodexClient extends EventEmitter {
   }
 }
 
-module.exports = { CodexClient, findBinary, binaryDetails };
+module.exports = { CodexClient, findBinary, binaryDetails, RpcResponseError, sandboxPolicyFor, approvalPolicyFor };

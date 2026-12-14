@@ -24,7 +24,6 @@
   // 服务端状态只在展示层翻译；向宿主提交操作时始终使用协议值。
   const kinds = new Set(['user', 'message', 'tool', 'plan', 'progress', 'question', 'error']);
   const permissions = ['danger-full-access', 'workspace-write', 'read-only'];
-  const efforts = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
   const statusLabel = (status) => tr('status.' + status, null, status);
   const state = { parents: [], tasks: [], models: [], settings: {}, limits: {}, capabilities: {} };
   const b = window.summonBridge, panelMeta = window.__SUMMON_PANEL_META__;
@@ -43,6 +42,7 @@
     followLive = false,
     manualPick = false,
     importFocus = null,
+    toastIsReceipt = false,
     toastTimer;
   function val(x) {
     return typeof x === 'string'
@@ -54,11 +54,48 @@
       ? x
       : String(x?.label ?? x?.displayName ?? x?.name ?? x?.title ?? val(x));
   }
-  function toast(message) {
+  // 同一模型目录供列表、详情和三个配置入口使用。实际值优先；未知 ID 原样保留。
+  const modelById = (id) => state.models.find((m) => id ? m.id === id : m.isDefault);
+  const modelName = (id) => id ? label(modelById(id) || id) || id : tr('runtime.modelDefault');
+  const effortName = (id) => id ? tr('effort.' + id, null, id) : tr('composer.default');
+  const turnLabel = (number) => tr('runtime.turn', { number: num(number) });
+  function tierName(value, model) {
+    if (!value || value === 'default') return tr('tier.default');
+    const tier = model?.serviceTiers?.find((entry) => val(entry) === value);
+    const key = value === 'priority' ? 'fast' : value;
+    return tr('tier.' + key, null, tier ? label(tier) : value);
+  }
+  function runtime(t) {
+    const model = t.actualModel || t.model, effort = t.actualEffort || t.effort;
+    const tier = t.actualServiceTier ?? t.serviceTier;
+    return { model: modelName(model), effort, permission: t.actualPermission || t.permission,
+      speed: tier && tier !== 'default' ? tierName(tier, modelById(model)) : '' };
+  }
+  // 目录只给持久和加速加微标，普通任务保持一行。详情再补齐推理、权限和轮号。
+  function paintModel(node, t, detail = false) {
+    const { model, effort, permission, speed } = runtime(t);
+    const key = JSON.stringify([model, effort, speed, permission, t.turnNumber, i18n.getLocale()]);
+    if (node.dataset.key === key) return;
+    node.dataset.key = key;
+    const name = el('span', 'model-name', model);
+    name.title = model;
+    node.replaceChildren(name);
+    if (effort === 'persistent') node.append(el('span', 'mode-flag', effortName(effort)));
+    else if (detail) node.append(el('span', '', tr('runtime.effort', { value: effortName(effort) })));
+    if (speed) node.append(el('span', 'mode-flag acceleration', speed));
+    if (detail && permission) node.append(el('span', '', tr('permission.' + permission, null, permission)));
+    if (detail && t.turnNumber > 0) node.append(el('span', 'turn-number', turnLabel(t.turnNumber)));
+  }
+  function toast(message, { receipt = false } = {}) {
     clearTimeout(toastTimer);
+    toastIsReceipt = receipt;
     $('toast').textContent = message;
     $('toast').hidden = false;
     toastTimer = setTimeout(() => ($('toast').hidden = true), 5200);
+  }
+  // 只收起上次发送的成功回执；切换页面或再次提交时不要误清错误提示。
+  function dismissReceipt() {
+    if (toastIsReceipt) $('toast').hidden = true;
   }
   function fail(error) {
     return translateSystemError(error);
@@ -102,6 +139,7 @@
     onCopyPath: async (path) => toast(await copy(path) ? tr('md.pathCopied') : tr('md.pathCopyFailed')),
   };
   function toggleDirectory(open) {
+    dismissReceipt();
     $('layout').classList.toggle('directory-open', open);
   }
   function choose(pid, tid = null) {
@@ -291,16 +329,18 @@
   function taskSummary(t) {
     if (!t.summary) return '';
     const source = t.events?.findLast((e) => ['message', 'progress', 'question', 'error'].includes(e.kind) &&
-      e.text?.trim().replace(/\s+/gu, ' ').slice(0, 140) === t.summary)?.text;
-    return stripMarkdown(source || t.summary, !source).slice(0, 140);
+      e.text?.trim().replace(/\s+/gu, ' ').slice(0, 140) === t.summary);
+    if (source?.subtype === 'goal') return goalStatus(source.goalStatus || source.text);
+    return stripMarkdown(source?.text || t.summary, !source).slice(0, 140);
   }
   const stopping = new Set();
   const taskState = (t) =>
     active(t) && (t.stopRequested || stopping.has(t.id))
       ? 'stopping'
-      : ui.isPendingTask(t) && (t.status === 'approval' || t.pending?.kind === 'approval')
+      : ui.needsHumanInput(t) && (t.status === 'approval' || t.pending?.kind === 'approval')
         ? 'approval'
-        : ui.waitsForDeps(t, taskIndex) ? 'waitingDeps' : t.status;
+        : t.status === 'queued' && t.waitingReason ? t.waitingReason
+          : ui.waitsForDeps(t, taskIndex) ? 'waitingDeps' : t.status;
   // 列表采用稳定键，只移动排序确实变化的节点；收起时保留内容以完成网格过渡。
   function reconcile(container, items, keyOf, make, update) {
     const old = new Map([...container.children].map((n) => [n.dataset.key, n]));
@@ -445,7 +485,8 @@
   }
   const overview = $('overview'), overviewCounts = el('div', 'overview-counts');
   const waitingAction = btn('', 'overview-waiting', () => {
-    const pending = state.tasks.filter(ui.isPendingTask);
+    // 总览的人工待办跳转不混入主脑验收；目录「待处理」则包含两者。
+    const pending = state.tasks.filter(ui.needsHumanInput);
     if (!pending.length) return;
     const next = pending[(pending.findIndex((task) => task.id === taskId) + 1) % pending.length];
     choose(next.parentId, next.id);
@@ -611,7 +652,7 @@
         const extra = projectMore.get(g.id) || 0;
         const max = unpaged || !prefs.projectPageSize ? 0 : prefs.projectPageSize + extra;
         const pin = (p) => p.id === parentId || p.runningCount > 0 || p.waitingCount > 0 ||
-          p.kids.some(ui.isLiveTask);
+          p.reviewCount > 0 || p.kids.some((task) => ui.isLiveTask(task) || ui.isPendingTask(task));
         const page = ui.clipPinned(g.parents.sort(compare), max, pin, true);
         const base = ui.clipPinned(g.parents, prefs.projectPageSize, pin, true);
         pageControls(n.pager, page.hidden, !!max && extra > 0 && base.hidden > 0,
@@ -628,7 +669,7 @@
             const extraTasks = taskMore.get(p.id) || 0;
             const tasks = p.kids.sort((a, b) =>
               stamp(b.createdAt) - stamp(a.createdAt) || stamp(b.updatedAt) - stamp(a.updatedAt));
-            const pinTask = (t) => t.id === taskId || active(t);
+            const pinTask = (t) => t.id === taskId || active(t) || ui.isPendingTask(t);
             const page = ui.clipPinned(tasks, unpaged ? 0 : 6 + extraTasks, pinTask);
             pageControls(pn.pager, page.hidden, !unpaged && extraTasks > 0 &&
               ui.clipPinned(tasks, 6, pinTask).hidden > 0,
@@ -641,7 +682,8 @@
               (t) => t.id,
               (t) => {
                 const b = btn('', 'task-row', () => choose(b.task.parentId, b.task.id));
-                b.append(el('strong'), el('span'), el('small', 'task-row-summary'), el('time'), el('span', 'task-quiet'));
+                b.append(el('strong'), el('span'), el('small', 'task-row-summary'), el('time'),
+                  el('span', 'task-model'), el('span', 'task-quiet'));
                 menu.bind(b, () => {
                   const task = b.task;
                   return [
@@ -655,9 +697,11 @@
               },
               (b, t) => {
                 b.task = t;
-                const [name, tag, summary, time] = b.children;
+                const [name, tag, summary, time, model] = b.children;
+                paintModel(model, t);
+                tag.title = ui.needsReview(t) ? tr('review.banner') : t.waitingReason ? tr('waiting.' + t.waitingReason) : '';
                 put(name, taskTitle(t));
-                put(summary, taskSummary(t) || stripMarkdown(t.prompt).slice(0, 140));
+                put(summary, ui.needsReview(t) ? tr('review.banner') : taskSummary(t) || stripMarkdown(t.prompt).slice(0, 140));
                 summary.hidden = !summary.textContent;
                 summary.classList.toggle('animate-shimmer-text', t.status === 'running' && !t.stopRequested);
                 const st = taskState(t);
@@ -1045,7 +1089,8 @@
       // 任务说明、继续任务和人工答复保留各自事件标题；复制总是包含整段原文。
       put(
         head.querySelector('strong'),
-        i18n.isPromptEvent(e) ? tr('stage.promptLabel') : tr('eventTitle.promptWith', { title: translateEventTitle(e) }),
+        ['steer', 'review_rejected'].includes(e.subtype) ? translateEventTitle(e) :
+          i18n.isPromptEvent(e) ? tr('stage.promptLabel') : tr('eventTitle.promptWith', { title: translateEventTitle(e) }),
       );
       if (raw === lastRaw && e.title === lastTitle) return;
       const answers = answerHistory(e, raw);
@@ -1098,7 +1143,13 @@
         head.querySelector('strong'),
         translateEventTitle(e),
       );
-    const subtype = i18n.progressSubtype(e);
+    // 送达回执会原位变化；单独更新徽标，不重建用户输入正文。
+    const subtype = e.subtype === 'steer' || e.subtype === 'review_rejected' ? e.subtype : i18n.progressSubtype(e);
+    if (subtype === 'steer') {
+      const badge = head.querySelector('small');
+      badge.dataset.delivery = e.deliveryStatus || '';
+      put(badge, e.deliveryStatus ? tr('delivery.' + e.deliveryStatus, null, e.deliveryStatus) : '');
+    }
     if (n.subtype !== subtype) {
       if (n.subtype) n.classList.remove('subtype-' + n.subtype);
       if (subtype) n.classList.add('subtype-' + subtype);
@@ -1113,7 +1164,12 @@
           e.status ? statusLabel(e.status) : '');
     }
     paintEventTime(n);
-    const raw = e.kind === 'error' && e.text ? fail(e.text) : String(e.text ?? '');
+    let raw = String(e.text ?? '');
+    if (subtype === 'goal') raw = goalStatus(e.goalStatus || raw);
+    else if (e.kind === 'error' && raw) raw = fail(raw);
+    // 只翻译后端生成的固定验收句，保留主脑亲写的验收说明。
+    else if (subtype === 'review_approved' && raw === '第 ' + e.turnNumber + ' 轮已验收通过。')
+      raw = turnLabel(e.turnNumber) + ' · ' + tr('review.approved');
     if (n.paintBody) n.paintBody(e, raw);
     else n.paintMarkdown(raw);
   }
@@ -1192,6 +1248,189 @@
     const c = $('content');
     $('bottom').hidden = !taskId || !c.clientHeight || bottomGap(c) < 65;
   }
+  // 目标用量来自协议快照，不自己推算。未给预算时只显示已用量，不能画成 0%。
+  function goalStatus(value) {
+    const aliases = { complete: 'completed', budget_limited: 'budgetLimited', usage_limited: 'usageLimited',
+      budget_exhausted: 'budgetLimited', canceled: 'cancelled' };
+    return tr('goal.' + (aliases[value] || value), null, value || tr('common.unknown'));
+  }
+  function paintTaskInfo(head, t) {
+    const scope = head.querySelector('.write-scope'), notice = head.querySelector('.task-notice');
+    const paths = t.writePaths?.join(' · ');
+    scope.hidden = !paths;
+    put(scope, paths ? tr('runtime.scope') + ' · ' + paths : '');
+    scope.title = t.writePaths?.join('\n') || '';
+    const review = ui.needsReview(t);
+    notice.classList.toggle('review-banner', review);
+    const message = review ? tr('review.banner') : t.waitingReason ? tr('waiting.' + t.waitingReason, null, '') :
+      t.requireReview ? tr('review.' + (['approved','changes_requested'].includes(t.reviewStatus) ? t.reviewStatus : 'required')) : '';
+    notice.hidden = !message;
+    put(notice, message);
+    const card = head.querySelector('.goal-card'), goal = t.goal;
+    card.hidden = !goal;
+    if (!goal) return;
+    const key = JSON.stringify(goal);
+    if (card.dataset.key === key) return;
+    card.dataset.key = key;
+    const objective = el('p', '', goal.objective);
+    objective.title = goal.objective;
+    const used = tr(goal.tokenBudget == null ? 'goal.tokens' : 'goal.budget',
+      { value: num(goal.tokensUsed), budget: goal.tokenBudget == null ? '' : num(goal.tokenBudget) });
+    card.replaceChildren(el('strong', '', tr('eventTitle.goal')), el('span', 'goal-state', goalStatus(goal.status)),
+      objective, el('span', '', used), el('time', '', dur(goal.timeUsedSeconds * 1000)));
+    if (goal.tokenBudget > 0) {
+      const meter = el('progress');
+      meter.max = goal.tokenBudget;
+      meter.value = goal.tokensUsed;
+      meter.setAttribute('aria-label', used);
+      card.append(meter);
+    }
+  }
+
+  // 文件、命令、补丁都是外部内容。仅用 textContent 构建，不经 Markdown 解析器。
+  const diffSize = (bytes) => bytes < 1024 ? num(bytes) + ' B' : num(Math.round(bytes / 102.4) / 10) + ' KiB';
+  function evidenceStats(summary) {
+    const stats = el('span', 'evidence-stats');
+    if (!summary) return stats;
+    for (const key of ['fileCount','declinedFileCount','commandCount','failedCommandCount']) {
+      const count = summary[key] || 0;
+      const warn = count && (key === 'declinedFileCount' || key === 'failedCommandCount');
+      stats.append(el('span', warn ? 'evidence-warn' : '', tr('evidence.' + key, {count:num(count)})));
+    }
+    stats.append(el('span', '', 'Diff ' + diffSize(summary.diffBytes || 0) + (summary.diffTruncated ? '+' : '')));
+    if (summary.scopeDeviationCount) stats.append(el('span', 'evidence-warn',
+      tr('evidence.scopeDeviationCount', {count:num(summary.scopeDeviationCount)})));
+    return stats;
+  }
+  function evidenceBody(data) {
+    const body = el('div', 'evidence-body');
+    const group = (title, rows) => {
+      const list = el('ul');
+      body.append(el('h3', '', tr('evidence.' + title)), list);
+      if (!rows.length) list.append(el('li', 'hint', tr('evidence.empty')));
+      return list;
+    };
+    const deviations = data.scopeDeviations || [];
+    if (deviations.length) body.append(el('p', 'evidence-warn',
+      tr('evidence.scopeDeviationCount', {count:num(deviations.length)}) + ' · ' + deviations.join(' · ')));
+    const files = group('files', data.files || []);
+    for (const file of data.files || []) {
+      const row = el('li'), kind = file.movePath ? 'move' : file.kind;
+      const path = file.path + (file.movePath ? ' → ' + file.movePath : '');
+      row.append(el('code', '', path), el('span', file.status === 'applied' ? 'evidence-ok' : 'evidence-warn',
+        tr('evidence.' + kind, null, kind) + ' · ' + tr('evidence.' + file.status, null, file.status)));
+      files.append(row);
+    }
+    const commands = group('commands', data.commands || []);
+    for (const cmd of data.commands || []) {
+      const row = el('li');
+      const failed = cmd.status === 'failed' || (cmd.exitCode != null && cmd.exitCode !== 0);
+      const outcome = [cmd.status ? statusLabel(cmd.status) : '',
+        tr('evidence.exitCode', { value: cmd.exitCode ?? '—' }),
+        cmd.durationMs == null ? '' : cmd.durationMs < 1000 ? num(cmd.durationMs) + ' ms' : dur(cmd.durationMs)];
+      row.append(el('code', '', cmd.command), el('span', failed ? 'evidence-warn' : '', outcome.filter(Boolean).join(' · ')));
+      commands.append(row);
+    }
+    const title = tr('evidence.diff'), bar = el('div', 'evidence-toolbar');
+    bar.append(el('h3', '', title));
+    body.append(bar);
+    if (data.diffTruncated) body.append(el('p', 'evidence-warn',
+      tr('evidence.truncated', {size:diffSize(data.diffBytes)})));
+    if (data.diff) {
+      const frame = el('div', 'evidence-frame'), pre = el('pre', 'evidence-diff', data.diff);
+      pre.tabIndex = 0;
+      pre.setAttribute('aria-label', title);
+      bar.append(copyButton(title, () => pre.textContent));
+      frame.append(pre);
+      body.append(frame);
+    } else body.append(el('p', 'hint', tr('evidence.empty')));
+    body.append(el('p', 'hint', (data.legacy ? tr('evidence.legacy') + ' ' : '') + tr('evidence.coverage')));
+    return body;
+  }
+
+  // 关闭或切轮即失效旧请求。展开时按后端游标拼回所有已保存分片，复制不只取第一页。
+  function createEvidence() {
+    const panel = el('details', 'evidence'), summary = el('summary'), heading = el('strong');
+    const tools = el('div', 'evidence-toolbar'), content = el('div');
+    const turns = createSelect(tr('evidence.turn'), [], '', load, 'evidence-turn');
+    const stale = el('p', 'evidence-warn', tr('evidence.changed'));
+    stale.hidden = true;
+    tools.append(turns.el, btn(tr('common.refresh'), '', load, 'reload'));
+    summary.append(ico('evidence'), heading, ico('down'), evidenceStats());
+    panel.append(summary, tools, stale, content);
+    let generation = 0, lastTurn, task, signature;
+    function currentSignature() {
+      return JSON.stringify([task.status, task.artifactSummary]);
+    }
+    // 查看历史时，标题、统计和明细都指向同一轮；新快照不改写历史轮的统计。
+    function paintSummary(number, stats) {
+      const older = number !== task.turnNumber;
+      const queued = !task.artifactSummary && task.turnStartedAt == null && task.status !== 'completed';
+      put(heading, older || queued ? tr('evidence.history') + ' · ' + turnLabel(number) : tr('evidence.title'));
+      summary.lastChild.replaceWith(evidenceStats(stats));
+    }
+    async function load() {
+      if (!panel.open || !panel.isConnected) return;
+      const version = ++generation, number = Number(turns.value);
+      const valid = () => version === generation && panel.isConnected && panel.open;
+      const query = {taskId:task.id, turnNumber:number, includeDiff:true, diffLimit:64000, messageLimit:1};
+      const before = currentSignature();
+      paintSummary(number, number === task.turnNumber ? task.artifactSummary : null);
+      stale.hidden = true;
+      content.replaceChildren(el('p', 'hint', tr('evidence.loading')));
+      try {
+        const data = await act('inspect', query);
+        if (!valid()) return;
+        let offset = data.nextDiffOffset, diff = data.diff || '';
+        while (offset != null) {
+          const next = await act('inspect', {...query, diffOffset:offset});
+          if (!valid()) return;
+          // 运行中累计补丁可能被整体替换，不能把两个版本串成一份证据。
+          if (next.diffLength !== data.diffLength || next.diffOffset !== offset ||
+              (next.nextDiffOffset != null && next.nextDiffOffset <= offset) ||
+              (number === task.turnNumber && before !== currentSignature())) throw Error(tr('evidence.changed'));
+          diff += next.diff;
+          offset = next.nextDiffOffset;
+        }
+        paintSummary(number, data.artifactSummary);
+        content.replaceChildren(evidenceBody({...data,diff}));
+        stale.hidden = number !== task.turnNumber || before === currentSignature();
+      } catch (error) {
+        if (valid()) content.replaceChildren(el('p', 'error', fail(error)));
+      }
+    }
+    panel.ontoggle = () => {
+      if (panel.open) void load();
+      else {
+        generation++;
+        content.replaceChildren();
+        turns.setValue(String(task.turnNumber));
+        paintSummary(task.turnNumber, task.artifactSummary);
+      }
+    };
+    panel.paint = (next) => {
+      task = next;
+      const number = next.turnNumber || 0;
+      panel.hidden = !number;
+      if (!number) return;
+      if (lastTurn !== number) {
+        generation++;
+        panel.open = false;
+        lastTurn = number;
+        signature = null;
+        turns.setOptions(Array.from({length:number}, (_, i) =>
+          ({label:turnLabel(number - i), value:String(number - i)})), String(number));
+      }
+      const key = currentSignature();
+      if (signature !== key) {
+        signature = key;
+        if (!panel.open) paintSummary(number, next.artifactSummary);
+        else if (Number(turns.value) === number) stale.hidden = false;
+      }
+    };
+    return panel;
+  }
+
   function renderMain(p, t, fromSnapshot = false) {
     const c = $('content'),
       key = t ? 'task:' + t.id : 'idle:' + received + ':' + bridgeUnavailable + ':' + !!p,
@@ -1229,10 +1468,9 @@
       run.append(disclosure, el('div', 'context'));
       const collaboration = el('div', 'task-context-tags');
       collaboration.id = 'task-context-tags';
-      head.append(el('h1'), meta, run, collaboration);
+      head.append(el('h1'), meta, run, el('div', 'detail-model'), el('div', 'write-scope'),
+        collaboration, el('div', 'task-notice'), el('section', 'goal-card'));
       head.id = 'task-head';
-      const pending = el('div');
-      pending.id = 'pending-slot';
       const result = el('div', 'result-preview');
       result.id = 'result';
       result.append(el('h2', '', tr('stage.taskSummary')), el('p'));
@@ -1241,8 +1479,8 @@
       const empty = el('div', 'aside-msg');
       empty.id = 'event-empty';
       empty.append(el('p'), skeleton('stage.loadingTimeline', 2));
-      head.append(result);
-      inner.append(head, pending, section(tr('stage.timeline')), list, empty);
+      head.append(result, createEvidence());
+      inner.append(head, section(tr('stage.timeline')), list, empty);
       c.replaceChildren(inner);
       const stop = btn(tr('stage.stop'), 'danger', () => askCancel(state.tasks.find((x) => x.id === taskId)));
       stop.id = 'stop-task';
@@ -1271,41 +1509,37 @@
     $('redispatch-task').hidden = active(t);
     $('redispatch-task').disabled = !connected;
     put(stop, stop.disabled ? tr('stage.stopping') : tr('stage.stop'));
-    const context = head.querySelector('.context'),
-      ctx = [
-        t.actualModel || t.model,
-        tr('effort.' + t.effort, null, t.effort || ''),
-        tr('permission.' + t.permission, null, t.permission || ''),
-        t.context?.used,
-        t.context?.limit,
-      ];
-    if (context.dataset.key !== JSON.stringify(ctx)) {
-      context.dataset.key = JSON.stringify(ctx);
-      context.replaceChildren(
-        el('span', '', ctx.slice(0, 3).filter(Boolean).join(' · ') || tr('stage.noRuntimeParams')),
-      );
-      if (Number.isFinite(ctx[3])) {
-        context.append(
-          el(
-            'span',
-            '',
-            tr('stage.contextUsage', {
-              used: num(ctx[3]), limit: Number.isFinite(ctx[4]) ? num(ctx[4]) : tr('common.unknown'),
-            }),
-          ),
-        );
-        if (ctx[4] > 0) {
+    paintModel(head.querySelector('.detail-model'), t, true);
+    paintTaskInfo(head, t);
+    head.querySelector('.evidence').paint(t);
+    // 执行参数已常显；折叠区只保留目录与上下文占用，不重复列出模型。
+    const context = head.querySelector('.context'), used = t.context?.used, limit = t.context?.limit;
+    const ctxKey = JSON.stringify([t.cwd, used, limit]);
+    if (context.dataset.key !== ctxKey) {
+      context.dataset.key = ctxKey;
+      context.parentElement.hidden = !t.cwd && !Number.isFinite(used);
+      context.replaceChildren();
+      if (t.cwd) context.append(el('code', 'workdir', t.cwd));
+      if (Number.isFinite(used)) {
+        context.append(el('span', '', tr('stage.contextUsage', {
+          used: num(used), limit: Number.isFinite(limit) ? num(limit) : tr('common.unknown'),
+        })));
+        if (limit > 0) {
           const bar = el('progress');
-          bar.max = ctx[4];
-          bar.value = ctx[3];
+          bar.max = limit;
+          bar.value = used;
           bar.setAttribute('aria-label', tr('stage.contextUsageAria'));
           context.append(bar);
         }
       }
     }
+    // 只从当前轮兜底取回复，避免上轮成功内容混进新一轮失败摘要。
+    const eventsForSummary = t.events || [];
+    const last = !active(t) && eventsForSummary.findLast((e) => e.kind === 'message' ||
+      (e.kind === 'user' && ['任务说明', '继续任务'].includes(e.title)));
     const summary = !active(t) && (taskSummary(t) ||
-      stripMarkdown(t.events?.findLast((e) => e.kind === 'message')?.text).slice(0, 140));
-    $('result').hidden = !summary || active(t);
+      (last?.kind === 'message' ? stripMarkdown(last.text).slice(0, 140) : ''));
+    $('result').hidden = !summary;
     put($('result').lastChild, summary || '');
     paintContextTags(p, t);
     const events = t.events || [],
@@ -1384,56 +1618,117 @@
       Object.entries(values).map(([value, label]) => ({ value, label }));
     return ui.createCustomSelect({ id, label, prefix, options, value, onChange });
   }
-  // 新任务和偏好设置复用同一组字段；空模型/空强度交给 Codex 默认配置决定。
+  // 三个入口只从当前模型目录构造可选项；未来新增的协议 ID 无需前端发版。
+  const modelChoices = () => [{value:'', label:tr('settings.modelDefault')}, ...state.models.map((m) => ({
+    value:m.id, label:label(m), hint:m.id !== label(m) ? m.id : '',
+  }))];
+  function levelChoices(model) {
+    const effort = [{value:'', label:tr('settings.effortDefault')}];
+    for (const item of model?.efforts || []) {
+      const value = val(item);
+      effort.push({value, label:effortName(value), hint:value});
+    }
+    const serviceTier = [{value:'', label:tr('tier.default')}];
+    for (const tier of model?.serviceTiers || []) {
+      const value = val(tier);
+      if (value && value !== 'default') serviceTier.push({value, label:tierName(value, model), hint:value});
+    }
+    return {effort, serviceTier};
+  }
+  // setOptions 会关闭菜单；仅在目录变化时替换，避免轮询打断正在搜索的用户。
+  function syncChoices(control, choices, wanted = '') {
+    if (!choices.some((o) => o.value === wanted)) {
+      choices.push({value:wanted, label:tr('settings.customSet', {value:wanted})});
+    }
+    const key = JSON.stringify(choices);
+    if (key !== control.signature) {
+      control.signature = key;
+      control.setOptions(choices, wanted);
+    } else control.setValue(wanted);
+  }
   function config(form, initial, defaults, onEdit) {
     const permissionHint = (value) => tr('permission.help.' + value, null, '');
-    const model = createSelect(defaults ? tr('settings.defaultModel') : tr('settings.model'), [], initial.model, () => {
-        const previous = effort.value;
-        updateEff(previous, false);
-        onEdit?.('model', ...(effort.value !== previous ? ['effort'] : []));
-      }),
-      effort = createSelect(tr('settings.effort'), [], initial.effort, () => onEdit?.('effort')),
-      help = el('p', 'permission-note'),
-      permission = createSelect(tr('settings.permission'), permissions.map((value) => ({ value, label: tr('permission.' + value), hint: permissionHint(value) })), initial.permission,
-        (value) => { put(help, permissionHint(value)); onEdit?.('permission'); }),
-      row = el('div', 'fields-row');
-    let modelSignature, effortSignature;
-    function updateEff(wanted, preserveUnknown) {
-      const opts = state.models?.find((m) => m.id === model.value)?.efforts || efforts;
-      const choices = [{ value: '', label: tr('settings.effortDefault') }, ...opts.map((e) => ({
-        value: val(e), label: tr('effort.' + val(e), null, label(e)), hint: val(e),
-      }))];
-      if (wanted && !choices.some((e) => e.value === wanted)) {
-        if (preserveUnknown) choices.push({ value: wanted, label: tr('settings.customSet', { value: wanted }) });
-        else wanted = '';
+    const name = tr(defaults ? 'settings.defaultModel' : 'settings.model');
+    const model = createSelect(name, [], initial.model, () => {
+      const changed = ['model'];
+      // 显式切换模型时才重置已不支持的档位。单纯刷新目录保留旧库或自定义值。
+      for (const [key, choices] of Object.entries(levelChoices(modelById(model.value)))) {
+        const control = levels[key], supported = choices.some((o) => o.value === control.value);
+        if (!supported) changed.push(key);
+        syncChoices(control, choices, supported ? control.value : '');
       }
-      const signature = JSON.stringify(choices);
-      if (signature !== effortSignature) {
-        effortSignature = signature;
-        effort.setOptions(choices, wanted);
-      } else effort.setValue(wanted);
-    }
-    const read = () => ({ model: model.value, effort: effort.value, permission: permission.value });
+      onEdit?.(...changed);
+    });
+    const levels = {
+      effort:createSelect(tr('settings.effort'), [], initial.effort, () => onEdit?.('effort')),
+      serviceTier:createSelect(tr('settings.serviceTier'), [], initial.serviceTier, () => onEdit?.('serviceTier')),
+    };
+    const help = el('p', 'permission-note');
+    const permission = createSelect(tr('settings.permission'), permissions.map((value) =>
+      ({value, label:tr('permission.' + value), hint:permissionHint(value)})), initial.permission,
+      (value) => { put(help, permissionHint(value)); onEdit?.('permission'); });
     function paint(values) {
-      const choices = [{ value: '', label: tr('settings.modelDefault') }, ...state.models.map((m) => ({
-        value: m.id, label: m.name || m.id, hint: m.id !== m.name ? m.id : '',
-      }))];
-      if (values.model && !choices.some((o) => o.value === values.model))
-        choices.push({ value: values.model, label: tr('settings.customSet', { value: values.model }) });
-      const signature = JSON.stringify(choices);
-      if (signature !== modelSignature) {
-        modelSignature = signature;
-        model.setOptions(choices, values.model);
-      } else model.setValue(values.model);
-      updateEff(values.effort, true);
+      syncChoices(model, modelChoices(), values.model);
+      for (const [key, choices] of Object.entries(levelChoices(modelById(model.value)))) {
+        syncChoices(levels[key], choices, values[key]);
+      }
       permission.setValue(values.permission);
       put(help, permissionHint(permission.value));
     }
     paint(initial);
-    row.append(field(defaults ? tr('settings.defaultModel') : tr('settings.model'), model.el), field(tr('settings.effort'), effort.el));
-    form.append(row, field(tr('settings.permission'), permission.el), help);
-    return { paint, read };
+    const row = el('div', 'fields-row'), access = el('div', 'fields-row access-row');
+    row.append(field(name, model.el), field(tr('settings.effort'), levels.effort.el));
+    access.append(field(tr('settings.serviceTier'), levels.serviceTier.el),
+      field(tr('settings.permission'), permission.el));
+    form.append(row, access, help);
+    return {paint, read:() => ({model:model.value, effort:levels.effort.value,
+      serviceTier:levels.serviceTier.value, permission:permission.value})};
   }
+
+  // 续聊三个选择器均有独立「保持」值，未触碰的字段不能被序列化成清空指令。
+  function nextTurnBar(form, key) {
+    const bar = el('div', 'next-turn'), fields = {};
+    let draft = drafts.get(key) || {};
+    const keep = '\u0000keep';
+    const labels = {model:'settings.model', effort:'composer.effort', serviceTier:'composer.speed'};
+    bar.setAttribute('role', 'group');
+    bar.setAttribute('aria-label', tr('composer.next'));
+    bar.append(el('strong', '', tr('composer.next')));
+    const remember = (name, value) => {
+      if (value === keep) delete draft[name];
+      else draft[name] = value;
+      drafts.set(key, draft);
+    };
+    for (const [name, item] of Object.entries(labels)) {
+      const label = tr(item);
+      const field = fields[name] = createSelect(tr('composer.next') + ' · ' + label, [],
+        draft[name] ?? keep, (value) => {
+          remember(name, value);
+          paint(taskIndex.get(taskId), name === 'model');
+        }, 'next-' + name);
+      bar.append(field.el);
+    }
+    form.append(bar);
+    function paint(task, changedModel = false) {
+      const current = runtime(task);
+      const id = draft.model ?? (task.actualModel || task.model);
+      const hints = {model:current.model, effort:effortName(current.effort), serviceTier:current.speed || tr('tier.default')};
+      const options = {model:modelChoices(), ...levelChoices(modelById(id))};
+      for (const [name, choices] of Object.entries(options)) {
+        if (name !== 'serviceTier') choices[0].label = tr('composer.default');
+        if (changedModel && name !== 'model' && !choices.some((o) => o.value === draft[name])) remember(name, keep);
+        choices.unshift({value:keep, label:tr('composer.keep'), shortLabel:tr(labels[name]), hint:hints[name]});
+        fields[name].el.toggleAttribute('data-changed', name in draft);
+        syncChoices(fields[name], choices, draft[name] ?? keep);
+        if (!(name in draft)) fields[name].el.title = tr('composer.keep') + ' · ' + hints[name];
+      }
+    }
+    form.paintChoices = paint;
+    form.resetChoices = () => { draft = {}; paint(taskIndex.get(taskId)); };
+    paint(taskIndex.get(taskId));
+    return () => ({...draft});
+  }
+
   function submitForm(form, caption, perform, { modal = null, cancel } = {}) {
     const actions = el('div', 'form-actions'),
       ok = el('button', 'primary', caption);
@@ -1514,6 +1809,7 @@
     const changed = i18n.setLocale(prefs.locale);
     if (localeReady && !changed) return false;
     localeReady = true;
+    $('toast').hidden = true;
     restoreLocaleFocus = document.activeElement?.id === 'display-language';
     ui.closePopup(false);
     i18n.applyDom();
@@ -1531,6 +1827,7 @@
     else renderSettings();
   }
   function openSettings(id, opener) {
+    dismissReceipt();
     if (settingsView.hidden) settingsFocus = opener;
     if ($('quota-pop').matches(':popover-open')) $('quota-pop').hidePopover();
     $('layout').hidden = true;
@@ -1577,7 +1874,7 @@
   function codexPanel(root) {
     const form = el('form'), editable = el('fieldset', 'settings-fields'),
       defaults = settingGroup(tr('settings.defaultsGroup'), tr('settings.defaultsHint')),
-      current = () => ({ model: '', effort: '', permission: 'danger-full-access',
+      current = () => ({ model: '', effort: '', serviceTier: '', permission: 'danger-full-access',
         maxConcurrent: 3, defaultWaitCapSec: 600, ...state.settings }),
       s = { ...current(), ...Object.fromEntries(settingsDraft) }, fields = config(defaults, s, true, track),
       concurrency = numberInput(1, 12, s.maxConcurrent),
@@ -1632,7 +1929,7 @@
     return () => {
       const remote = current();
       const value = (key) => settingsDraft.has(key) ? settingsDraft.get(key) : remote[key];
-      fields.paint({ model: value('model'), effort: value('effort'), permission: value('permission') });
+      fields.paint({ model: value('model'), effort: value('effort'), serviceTier: value('serviceTier'), permission: value('permission') });
       if (!settingsDraft.has('maxConcurrent') && concurrency.valueAsNumber !== remote.maxConcurrent) concurrency.value = remote.maxConcurrent;
       if (!settingsDraft.has('defaultWaitCapSec') && wait.valueAsNumber !== remote.defaultWaitCapSec) wait.value = remote.defaultWaitCapSec;
       paintPresets();
@@ -1992,13 +2289,28 @@
       form.append(field(tr('dispatch.workspaceLabel'),workspace),selectedPath);
     }
     details.append(el('summary', '', tr('dispatch.taskSettings')));
+    // 新单默认由后端在提交时继承设置；仅用户手选权限才构成当轮显式授权。
+    const edited = new Set();
     const controls = config(details, original ? {
-      model: original.model ?? '', effort: original.effort ?? '', permission: original.permission ?? state.settings.permission,
-    } : state.settings, false);
+      model: original.model ?? '', effort: original.effort ?? '', serviceTier: original.serviceTier ?? '',
+      permission: original.permission ?? state.settings.permission,
+    } : state.settings, false, (...keys) => keys.forEach((key) => edited.add(key)));
+    const paths = el('textarea', 'write-paths'), review = el('input'), reviewRow = el('label', 'choice require-review');
+    paths.id = 'write-paths';
+    paths.rows = 2;
+    paths.placeholder = 'ui/\ntest/ui-browser.cjs';
+    paths.value = (original?.writePaths || []).join('\n');
+    review.type = 'checkbox';
+    review.id = 'require-review';
+    review.checked = !!original?.requireReview;
+    reviewRow.append(review, el('span', '', tr('dispatch.requireReview')));
+    details.append(field(tr('dispatch.writePaths'), paths, tr('dispatch.scopeHint')),
+      reviewRow, el('p', 'hint', tr('dispatch.reviewHint')));
     details.open = !!original;
     const siblings = state.tasks.filter((task) => task.parentId === parent.id);
-    const completed = siblings.filter((task) => task.status === 'completed' || task.completedOnce);
-    const eligible = siblings.filter((task) => active(task) || task.status === 'completed' || task.completedOnce);
+    // 来源冻结当前交付版本；前置可以继续等待执行中或尚待验收的任务。
+    const completed = siblings.filter(ui.isDeliverable);
+    const eligible = siblings.filter((task) => active(task) || ui.needsReview(task) || ui.isDeliverable(task));
     const byTitle = (item) => item.title || item.id;
     const from = choiceList(tr('dispatch.fromTasks'), completed, byTitle, tr('dispatch.noCompletedTasks')),
       dependencies = choiceList(tr('dispatch.dependsOn'), eligible, byTitle, tr('dispatch.noEligibleTasks')),
@@ -2025,10 +2337,13 @@
     form.append(details, collaboration);
     submitForm(form, tr('dispatch.submit'), async () => {
       if (current && state.currentParent?.id !== parent.id) throw Error(tr('dispatch.parentSwitched'));
+      const settings = Object.entries(controls.read()).filter(([key]) => original || edited.has(key));
+      const writePaths = paths.value.split(/\r?\n/).map((path) => path.trim()).filter(Boolean);
       const res = await act('dispatch', {
         parentId: parent.id, prompt: prompt.value, ...(title.value.trim() ? { title: title.value.trim() } : {}),
         ...(current ? {useCurrentConversation:true} : {}), ...(workspace ? {workspaceRoot:workspace.value} : {}),
-        ...controls.read(), contextIds: selected(), fromTaskIds: from.read(), dependsOn: dependencies.read(),
+        ...Object.fromEntries(settings), writePaths, requireReview:review.checked,
+        contextIds: selected(), fromTaskIds: from.read(), dependsOn: dependencies.read(),
         publishKey: publishKey.value.trim() || null,
       });
       drafts.delete(draftKey);
@@ -2217,24 +2532,47 @@
           tr('cancel.batchDone', { count: num(cancelledCount) }));
       });
   }
-  // 输入区只在任务状态或提问标识改变时替换；模型流式输出不会清空尚未发送的答复。
+  // 结构键只含影响提交契约的状态，不含 revision 和流式正文。切轮、换题或停止
+  // 都会作废旧表单；同一轮的纠偏草稿可以在执行与等待之间接续，但不能变成答案。
+  const submitting = new Set();
   function renderComposer(t) {
-    const q = t?.status === 'waiting' ? t.pending : null;
-    const box = q ? $('pending-slot') : $('composer'),
-      key = t ? [t.id, t.status, q?.requestId, JSON.stringify(q ?? null)].join(':') : '';
-    if (key === composerKey) return;
+    const box = $('composer'), q = ui.needsHumanInput(t) ? t.pending : null;
+    const mode = !t || t.status === 'queued' ? '' : ui.needsReview(t) ? 'review' :
+      q ? (q.kind === 'approval' ? 'approval' : 'answer') : ui.isLiveTask(t) ? 'steer' :
+        ['completed','cancelled','failed','interrupted'].includes(t.status) ? 'followup' : '';
+    const stopped = !!(t?.stopRequested || stopping.has(t?.id));
+    const key = JSON.stringify([t?.id, t?.turnNumber, t?.turnId, mode, q?.requestId, stopped]);
+    if (key === composerKey) {
+      box.querySelector('form')?.paintChoices?.(t);
+      return;
+    }
     composerKey = key;
-    $('composer').replaceChildren();
-    $('pending-slot')?.replaceChildren();
-    if (!t || (active(t) && !q)) return;
-    const form = el('form', 'compose'),
-      err = el('p', 'error');
+    box.replaceChildren();
+    box.dataset.mode = mode;
+    if (!mode) return;
+    if (mode === 'review') {
+      box.append(el('p', 'review-hint', tr('review.hint')));
+      return;
+    }
+    box.append(composeForm(t, mode, q, stopped));
+    if (q) {
+      // 纠偏单独提交，不携带 requestId，也绝不能把 Enter 路由给审批按钮。
+      const extra = el('details', 'extra-steer');
+      extra.append(el('summary', '', tr('composer.steerExtra')),
+        el('p', '', tr('composer.steerHint')), composeForm(t, 'steer', null, stopped));
+      box.append(extra);
+    }
+  }
+  function composeForm(t, mode, q, stopped) {
+    const steer = mode === 'steer', form = el('form', 'compose compose-' + mode);
+    const err = el('p', 'error');
     err.setAttribute('role', 'alert');
-    const draftKey = t.id + ':' + (q?.requestId ?? 'followup');
+    const draftKey = JSON.stringify([t.id, t.turnNumber ?? 0, mode, q?.requestId ?? null]);
+    const locked = steer && (!t.turnId || stopped);
     let read;
     const buttons = [],
       row = el('div', 'compose-actions'),
-      submit = el('button', 'primary', q ? tr('composer.submitReply') : tr('composer.continueTask'));
+      submit = el('button', 'primary', tr(steer ? 'composer.steerSend' : q ? 'composer.submitReply' : 'composer.continueTask'));
     submit.type = 'submit';
     submit.append(ico('send'));
     const text = el('textarea');
@@ -2242,7 +2580,7 @@
     text.maxLength = 150000;
     text.value = drafts.get(draftKey) || '';
     text.addEventListener('input', () => drafts.set(draftKey, text.value));
-    text.id = 'followup-text';
+    text.id = steer ? 'steer-text' : 'followup-text';
     text.required = true;
     const useText = (where, caption) => {
       const lab = el('label', '', caption);
@@ -2355,48 +2693,86 @@
         useText(pending, tr('composer.yourReply'));
         row.append(submit);
       }
+    } else if (steer) {
+      // 不能只靠占位文字或旧 CSS 隐藏的 hint 传达「纠偏」模式。
+      const bar = el('div', 'steer-mode');
+      bar.append(ico('steer'), el('strong', '', tr('composer.steer')));
+      if (locked) bar.append(el('span', '', tr(stopped ? 'composer.steerStopping' : 'composer.steerStarting')));
+      form.append(bar);
+      text.placeholder = tr('composer.steerPlaceholder');
+      useText(form, tr('composer.steer'));
+      row.append(submit);
     } else {
+      const config = nextTurnBar(form, draftKey + ':config');
       text.placeholder = tr('composer.followupPlaceholder');
       useText(form, tr('composer.followupLabel'));
+      read = () => ({text:text.value, ...config()});
       row.append(el('span', 'hint', tr('composer.ctrlEnterHint')), submit);
     }
     form.append(err, row);
-    box.append(form);
-    let busy = false;
     buttons.push(submit);
+    // 发送期间即使切走再切回，也不能重发或让迟到的成功回执清空另一轮的输入。
+    form.draftKey = draftKey;
+    form.syncBusy = () => {
+      const disabled = locked || submitting.has(draftKey);
+      text.disabled = disabled;
+      for (const button of buttons) button.disabled = disabled;
+      for (const control of form.querySelectorAll('input, .select-trigger, .options button')) control.disabled = disabled;
+    };
+    form.syncBusy();
     run = async (payload) => {
-      if (busy) return;
-      busy = true;
-      for (const v of buttons) v.disabled = true;
+      if (locked || submitting.has(draftKey) || !form.isConnected) return;
+      dismissReceipt();
+      submitting.add(draftKey);
+      form.syncBusy();
       err.textContent = '';
       try {
-        await act('reply', { taskId: t.id, ...(q ? { requestId: q.requestId } : {}), ...payload });
+        const result = await act(steer ? 'steer' : 'reply', {
+          taskId: t.id, ...(steer ? { turnId:t.turnId } : q ? { requestId:q.requestId } : {}), ...payload,
+        });
+        // unknown 不是明确拒绝：保留草稿供核对，不自动重试，也不提示「已接收」。
+        if (steer && result.deliveryStatus === 'unknown') {
+          const message = tr('delivery.unknown');
+          err.textContent = message;
+          if (!form.isConnected) toast(message);
+          return;
+        }
         drafts.delete(draftKey);
         drafts.delete(draftKey + ':answers');
-        text.value = '';
-        toast(tr('composer.submitted'));
+        drafts.delete(draftKey + ':config');
+        // 返回时可能已切到另一张表单，只有同一份草稿才可清空。
+        for (const current of $('composer').querySelectorAll('form')) {
+          if (current.draftKey !== draftKey) continue;
+          const input = current.querySelector('textarea');
+          if (input) input.value = '';
+          current.resetChoices?.();
+        }
+        toast(tr(steer ? 'delivery.' + result.deliveryStatus : 'composer.submitted'), { receipt: true });
       } catch (e) {
         err.textContent = fail(e);
+        if (!form.isConnected) toast(err.textContent);
       } finally {
-        busy = false;
-        for (const v of buttons) v.disabled = false;
+        submitting.delete(draftKey);
+        for (const current of $('composer').querySelectorAll('form')) current.syncBusy();
       }
     };
+    // 部分输入法结束候选词时只触发组合事件，不一定正确填入 KeyboardEvent.isComposing。
+    let composing = false;
+    form.addEventListener('compositionstart', () => { composing = true; });
+    form.addEventListener('compositionend', () => { composing = false; });
     form.addEventListener('submit', (e) => {
       e.preventDefault();
-      if (!read) return;
-      try {
-        run(read());
-      } catch (e) {
-        err.textContent = fail(e);
-      }
+      if (!read || composing || locked) return;
+      try { run(read()); }
+      catch (e) { err.textContent = fail(e); }
     });
     form.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.isComposing && (e.ctrlKey || e.metaKey) && read) {
+      if (e.key === 'Enter' && !composing && !e.isComposing && (e.ctrlKey || e.metaKey) && read) {
         e.preventDefault();
         form.requestSubmit();
       }
     });
+    return form;
   }
   $('settings').append(ico('settings'));
   $('settings').onclick = () => openSettings(null, $('settings'));

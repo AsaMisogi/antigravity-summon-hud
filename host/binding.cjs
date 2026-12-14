@@ -8,6 +8,9 @@ const {workspacePaths} = require('../src/projects.cjs');
 const {uuid,isSubagent,SUBAGENT} = require('../src/antigravity-conversations.cjs');
 
 const AGENT_TOOLS = Object.freeze({
+  // 代理动作统一经 Hook 验签；验收只映射到主脑专用入口。
+  codex_capabilities: 'capabilities', codex_steer: 'agentSteer',
+  codex_review: 'agentReview', codex_inspect: 'inspect',
   codex_dispatch: 'agentDispatch', codex_status: 'get', codex_wait: 'wait',
   codex_reply: 'agentReply', codex_cancel: 'cancel',
   codex_context_publish: 'publishContext', codex_context_list: 'listContext'

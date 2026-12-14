@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <img alt="Version 2.3.1" src="docs/badges/version.svg">
+  <img alt="Version 2.4.0" src="docs/badges/version.svg">
   <a href="LICENSE"><img alt="License MIT" src="docs/badges/license.svg"></a>
   <img alt="Node.js &gt;=22.13" src="docs/badges/node.svg">
   <img alt="Antigravity Plugin" src="docs/badges/platform.svg">
@@ -22,6 +22,7 @@ Dispatch analysis, coding, refactoring, and verification tasks straight from you
 *Wide side pane showing the conversation directory alongside the live task timeline.*
 
 ---
+
 ## Quick Start
 
 ### Requirements
@@ -42,7 +43,7 @@ Dispatch analysis, coding, refactoring, and verification tasks straight from you
 
    > **Note**: Prebuilt host dependencies (`host/dist/`) are bundled in the repo — **no `npm install` needed**. You can also download a GitHub Release / source ZIP, extract it, and run `npm run install:local` from the extracted root.
    >
-   > **Upgrading from earlier versions**: Users on **v2.1.2 / v2.2.0 or later** can upgrade directly to v2.3.1 with one click via the in-panel updater (**Settings → Collab & About → Version & Updates**), preserving all task history, settings, and shared notes. Users on **v2.1.1 or earlier** should wait for active tasks to finish, quit Antigravity, and run `npm run install:local` from the latest source.
+   > **Upgrading**: From **v2.1.2 / v2.2.0 / v2.3.x**, you can upgrade directly to **v2.4.0** with one click under **Settings → Collab & About → Version & Updates**. The incremental update keeps your task history, settings, and shared notes. On **v2.1.1 or earlier**, wait for active tasks to finish, quit Antigravity, and run `npm run install:local` from the latest source.
 
 2. Reopen Antigravity and open **+ → Plugins → agy召唤符** from the right side of any conversation (or simply say *"Open Summon HUD"* and click the returned sidecar link).
 
@@ -52,7 +53,7 @@ Dispatch analysis, coding, refactoring, and verification tasks straight from you
 
 ### Advanced Workflows
 - **Parallel + Chained Pipeline**:
-  > Use Summon HUD to run two tasks in parallel: Task 1 maps backend export fields and publishes them to the shared context board; Task 2 audits frontend form validation. Once Task 1 finishes, dispatch Task 3 referencing that note to write edge-case tests.
+  > Use Summon HUD to run two tasks in parallel. Limit one to `ui/` and the other to `docs/`. Declare each task's write scope and require independent review for both. Once both pass, run a read-only check that the UI matches the docs.
 - **Native Thread Follow-Up**: Need another iteration after a task completes? Just ask Antigravity to continue that Codex task — Summon HUD resumes the original Codex thread with full prior context.
 
 ---
@@ -74,6 +75,29 @@ npm run uninstall:local
 
 Uninstalling removes only the plugin runtime entrypoints and **preserves** all task history, preferences, and shared context notes.
 
+### Local Data Paths
+
+| Path | Purpose |
+| --- | --- |
+| `%USERPROFILE%\.gemini\config\plugins\summon-hud` | Plugin runtime files & installation metadata |
+| `%LOCALAPPDATA%\SummonHUD\history.sqlite` | Task history, per-turn evidence, preferences, and shared notes (SQLite WAL) |
+| `%LOCALAPPDATA%\SummonHUD\updater\` | Bare Git update cache & check state |
+
+### Privacy & Diagnostics
+- **Privacy**: The HUD stores history, evidence, and shared notes locally. It reads conversation titles, workspace paths, and parent/child relationships from the Antigravity index, not chat transcripts or Codex credential files. Keep secrets out of prompts, command output, diffs, and shared notes. Before backing up `history.sqlite`, finish active tasks, close Antigravity, and include the `-wal` and `-shm` files if present.
+- **Connection Diagnostics**: Open **Settings → Diagnostics** to inspect the panel bridge, local daemon, Codex service, and title sync status at a glance.
+
+---
+
+## What's New in v2.4.0
+
+- **Steer a running task.** Use **Live guidance** in the side pane or call `codex_steer` from the parent chat. There's no need to restart the task. The HUD never retries automatically if delivery is uncertain. Questions and approvals still require a separate response.
+- **Require independent review.** Set `requireReview: true` at dispatch. The lead agent checks the work, then calls `codex_review` with the verified `expectedTurnNumber` to approve it or request changes in the same thread. Stale turn numbers are rejected. Dependent tasks wait for approval.
+- **Inspect each turn.** Open **Turn evidence** or use `codex_inspect` to see file changes, the unified diff, commands, and exit codes. Shell commands can change files without producing a diff, so check the working tree and Git as well.
+- **Adjust permissions on follow-up.** The lead agent can set permissions for the next turn with `codex_reply`. The scheduler checks your limits when a task enters and leaves the queue, then again just before execution. Requests above the limit can't run.
+- **Choose a model for the job.** Query `codex_capabilities` for available models and options. The task list and detail view show model names. Use **Next turn** in the thread to change the model, reasoning effort, or speed.
+- **Choose persistence and speed independently.** On supported models, set `effort: "persistent"` to track progress toward a goal. Select a separate `serviceTier` for speeds such as Fast or Ultra Fast.
+- **Prevent conflicting writes.** Declare files or directories in `writePaths`. Tasks with disjoint scopes can run in parallel; overlapping writes wait. A writer locks the working directory by default. Read-only tasks take no write lock.
 
 ---
 
@@ -85,7 +109,7 @@ Typical Codex integrations rely on shell wrapper scripts or blocking MCP calls: 
 
 | Dimension | Shell Wrappers / Simple MCP | Antigravity Summon HUD |
 | --- | --- | --- |
-| **Long-Task Waiting Cost** | Parent model burns tokens polling status, or hits tool timeouts | **True Zero-Token Event Waiting**: Local IPC watcher sleeps silently and wakes the parent chat only on completion, questions, or approvals |
+| **Long-Task Waiting Cost** | Parent model spends tokens polling or hits tool timeouts | **Zero-token background waiting**: Local IPC wakes the parent chat for task outcomes, questions, permission requests, reviews, and stop requests |
 | **Visibility & Interaction** | Walls of plain text dumped into chat with no interactive control | **Native Right-Pane Sidecar Workbench**: Multilingual UI, compact directory, active pulse overview, streaming Markdown, collapsible tool logs & live quota |
 | **Multi-Task Orchestration** | Single-threaded serial runs or manual copy-paste context handoffs | **DAG Dependencies + Per-Chat Shared Context Board**: Parallel & chained tasks, clickable dependency/source links, batch stop & parameter duplication |
 | **Binding & Guardrails** | Manual workspace/session IDs; subagents risk accidental dispatches | **HMAC-SHA256 Hook Auto-Binding**: Zero manual path/session wiring, replay protection, subagent dispatch guard & human-only approval gate |
@@ -98,7 +122,7 @@ Typical Codex integrations rely on shell wrapper scripts or blocking MCP calls: 
 
 ### 1. Zero-Token Event-Driven Background Waiting
 Dispatching a task returns a lightweight local wait command (`host/wait.cjs`) connected over a local named pipe to the scheduler daemon:
-- **Zero model tokens consumed while waiting**: Antigravity's native background-task notification wakes the parent chat as soon as Codex finishes, asks a question, or needs approval;
+- **No polling tokens**: Antigravity wakes the parent chat when a task finishes, asks a question, needs permission or independent review, or receives a stop request;
 - **Multi-task aggregation**: Watch multiple parallel Codex tasks in a single command and wake immediately when any task becomes actionable;
 - **Instant cancellation propagation**: Cancelling an MCP wait or CLI watcher immediately closes the IPC socket and releases daemon listeners;
 - **Safe check-in cap**: Defaults to a configurable 10-minute check-in that only reports progress — never killing or re-dispatching live runs.
@@ -111,13 +135,14 @@ Registered exclusively to Antigravity's right `AUX_PANE` so it stays docked besi
 - **`--hud-*` Theme Isolation**: Inherits Antigravity's light/dark palette and font scale cleanly without leaking styles, paired with emerald-teal progress icons, shimmer activity cues, and an initial loading skeleton.
 
 ### 3. DAG Orchestration & Shared Session Context Board
-- **Parallel & Sequential Pipelines**: Independent tasks run concurrently (configurable concurrency cap). Declare upstream tasks via `dependsOn` with built-in cycle detection; blocked tasks never occupy concurrency slots, satisfied upstream outputs are snapshotted safely even if you later follow up on that thread, and upstream failures cascade-cancel downstream dependents;
-- **Shared Context Board**: Both Antigravity and Codex can publish structured notes (`note`, `decision`, `artifact`, `task_summary`, `file_ref`) or auto-publish via `publishKey`. Downstream tasks inject referenced notes (`contextIds` / `fromTaskIds`) via isolated `additionalContext` without mutating the original prompt.
+- **Pin a delivered version with `fromTaskIds`.** At dispatch, the HUD saves a reference to the source task's delivered turn and final reply. Later follow-ups don't change that reference.
+- **Wait for the latest delivery with `dependsOn`.** The scheduler checks for cycles. Waiting takes no concurrency slot. If an upstream task starts another turn or awaits review, queued dependents keep waiting. If it fails, is cancelled, or is interrupted, queued dependents are cancelled rather than released on an earlier success.
+- **Share notes.** Reference board entries with `contextIds`. Notes and task results travel in `additionalContext`, leaving the prompt intact. Set `publishKey` to publish the result on delivery. If review is required, publication waits for approval.
 
 ### 4. Standalone Local Daemon, SQLite WAL & HMAC Hook Binding
-- **On-Demand Daemon + SQLite WAL**: Persists task history, timeline events, preferences, and context notes locally. Normalizes Windows real paths and case aliases so one physical data directory never spawns duplicate daemons;
+- **On-Demand Daemon + SQLite WAL**: Persists task history, timeline events, per-turn evidence, preferences, and context notes locally. Normalizes Windows real paths and case aliases so one physical data directory never spawns duplicate daemons;
 - **`PreToolUse` HMAC Auto-Binding**: Automatically signs short-lived, replay-protected session bindings from Antigravity plugin hooks and blocks accidental subagent dispatches;
-- **Direct Local Codex `app-server` Protocol**: Speaks stdio JSON-RPC 2.0 directly to your logged-in local Codex — supporting native thread resumption, graceful interruption, reverse questions, and live quota queries with zero external relays.
+- **Direct Local Codex `app-server` Protocol**: Speaks stdio JSON-RPC 2.0 directly to your logged-in local Codex — supporting native thread resumption, live steering, graceful interruption, reverse questions, and live quota queries with zero external relays.
 
 ```mermaid
 flowchart LR
@@ -129,7 +154,7 @@ flowchart LR
 ```
 
 ### 5. Clear Permission Boundaries & Safety Guardrails
-- **Three-Tier Permission Model**: Configure **Read-Only**, **Workspace Write**, or **Full Access** (default) under `Settings → Codex`. Models may downgrade a single task (e.g., passing `read-only` for audits) but **can never escalate above your panel ceiling**;
+- **Three permission levels**: Choose **Read-Only**, **Workspace Write**, or **Full Access** (default) under **Settings → Codex**. The lead agent must stay within this ceiling for dispatches, follow-ups, and revisions. Use `read-only` for audits. `writePaths` coordinates writers and flags deviations; it does not enforce a sandbox.
 - **Human-Only Approvals**: Routine technical questions can be answered by either Antigravity or you in the side pane, while sensitive permission prompts are strictly gated for manual confirmation in the side pane;
 - **Incremental Updates & Windows Atomic Swap**: Silently checks `main` via a local bare Git cache without starting Codex; verifies staged packages, stops idle daemons, and falls back to per-file atomic in-place replacement with rollback and crash recovery when Windows holds directory locks.
 
@@ -141,21 +166,6 @@ flowchart LR
 | :---: | :---: |
 | <a href="docs/screenshots/sidepane-narrow.png"><img width="246" src="docs/screenshots/sidepane-narrow.png" alt="Narrow side pane showing pending questions, selectable options, and live progress."></a> | <a href="docs/screenshots/about-update.png"><img width="440" src="docs/screenshots/about-update.png" alt="Collab & About view showing current version, available update commit, and tip QR code."></a> |
 | Monitor live progress and answer Codex prompts without leaving chat. | Review version and commit details before applying incremental updates. |
-
----
-
-
-### Local Data Paths
-
-| Path | Purpose |
-| --- | --- |
-| `%USERPROFILE%\.gemini\config\plugins\summon-hud` | Plugin runtime files & installation metadata |
-| `%LOCALAPPDATA%\SummonHUD\history.sqlite` | Task history, preferences & shared context board (SQLite WAL) |
-| `%LOCALAPPDATA%\SummonHUD\updater\` | Bare Git update cache & check state |
-
-### Privacy & Diagnostics
-- **Privacy Boundary**: All history and context notes stay strictly local. The plugin reads only conversation titles, workspace paths, and parent/child relationships from Antigravity's index — **never chat transcripts or Codex credential files**. Avoid placing raw secrets in prompts or shared notes. Before backing up `history.sqlite`, stop active tasks, close Antigravity, and include companion `-wal` / `-shm` files if present.
-- **Connection Diagnostics**: Open **Settings → Diagnostics** to inspect the panel bridge, local daemon, Codex service, and title sync status at a glance.
 
 ---
 

@@ -70,7 +70,8 @@
   function nextDelay() {
     if (document.hidden) return 8000;
     if (failures) return Math.min(4000,1500 * 2 ** (failures-1));
-    return latest?.tasks.some(t => ['queued','running','waiting','approval'].includes(t.status)) ? 750 : 2200;
+    // 排队、执行和等待人工输入仍会变化；待主脑验收已释放执行槽，使用普通间隔。
+    return latest?.tasks.some(t => ['queued','running','waiting'].includes(t.status)) ? 750 : 2200;
   }
   async function refresh() {
     clearTimeout(timer);
@@ -139,7 +140,7 @@
       }
       const data = await post('/api/action',{action:name,payload});
       // 只读操作和独立更新引擎都不改变调度快照。
-      if (!['snapshot','locate','listContext','updateStatus','checkUpdate','applyUpdate'].includes(name)) invalidate();
+      if (!['snapshot','inspect','locate','listContext','updateStatus','checkUpdate','applyUpdate'].includes(name)) invalidate();
       return data;
     },
     openLink(url) {

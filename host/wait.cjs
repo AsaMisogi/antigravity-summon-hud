@@ -55,12 +55,16 @@ async function runWait({taskIds, mode, timeoutSec, since, parentId}, {call=ipcCa
   const result = await call('wait', {...target, mode, ...(since === undefined ? {} : {since}), timeoutMs, ...scope}, {timeoutMs});
   const finished = now();
   return {
+    // review_required 是一次独立唤醒，不能将待验收误报为完成。
     wakeReason:result.wakeReason,
     timedOut:result.timedOut,
     triggeredTaskId:result.timedOut ? null : result.triggeredTaskId ?? result.id ?? null,
     elapsedMs:Math.max(0, finished - started),
     tasks:(result.tasks || [result]).map(task => ({
       id:task.id, title:task.title, status:task.status, revision:task.revision,
+      // 老版 daemon 没有这些字段时保持原摘要形状，保留新版本合法的 0、null 和空数组。
+      ...Object.fromEntries(['turnNumber','reviewStatus','waitingReason','blockedByTaskIds']
+        .filter(key => task[key] !== undefined).map(key => [key,task[key]])),
       pending:task.pending ?? null, summary:task.waitSummary ?? task.summary ?? '',
       // 任务耗时累计实际轮次，不把排队与两轮之间的空闲算进去。
       elapsedMs:(task.priorDurationMs ?? 0) + (task.turnStartedAt == null ? 0 :

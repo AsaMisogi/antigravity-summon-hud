@@ -246,6 +246,95 @@
       'effort.max': '最高',
       'effort.ultra': '极高',
 
+      // 按轮协作：协议值只用于索引，不把翻译后的文字回传给后端。
+      'overview.review': '{count} 待验收',
+      'status.review_pending': '待验收',
+      'status.dependency_review': '等验收',
+      'status.scope_conflict': '等范围',
+      'status.concurrency': '等空位',
+      'status.dependency': '等依赖',
+      'waiting.dependency_review': '前置任务正在等待主脑验收。',
+      'waiting.scope_conflict': '其他任务正在修改同一范围，释放后自动启动。',
+      'waiting.concurrency': '并发已满，正在等待空位。',
+      'waiting.dependency': '等待前置任务交付最新结果。',
+      'review.banner': '等待主脑独立验收',
+      'review.hint': '主脑核验本轮结果后，将批准交付或在原线程打回返工。',
+      'review.approved': '验收通过',
+      'review.changes_requested': '返工',
+      'review.required': '需主脑验收',
+      'eventTitle.steer': '实时纠偏',
+      'eventTitle.review_approved': '主脑验收通过',
+      'eventTitle.review_rejected': '主脑打回返工',
+      'eventTitle.goal': '持久目标',
+      'delivery.sending': '发送中',
+      'delivery.accepted': '已接收',
+      'delivery.unknown': '送达状态未知，未自动重发',
+      'runtime.modelDefault': '默认模型',
+      'runtime.turn': '第 {number} 轮',
+      'runtime.scope': '写入范围',
+      'runtime.effort': '推理 · {value}',
+      'effort.persistent': '持久模式',
+      'tier.default': '标准',
+      'tier.fast': 'Fast',
+      'tier.ultrafast': 'Ultra Fast',
+      'settings.serviceTier': '速度档位',
+      'dispatch.writePaths': '写入范围（可选）',
+      'dispatch.scopeHint': '每行一个文件或目录。写任务留空时锁定整个工作目录。',
+      'dispatch.requireReview': '交付前由主脑独立验收',
+      'dispatch.reviewHint': '验收通过后才会发布结果并解锁下游任务。',
+      'goal.active': '进行中',
+      'goal.paused': '已暂停',
+      'goal.blocked': '受阻',
+      'goal.completed': '已达成',
+      'goal.cleared': '已清除',
+      'goal.failed': '未达成',
+      'goal.cancelled': '已取消',
+      'goal.budgetLimited': '预算已用尽',
+      'goal.usageLimited': '用量已达上限',
+      'goal.tokens': '已用 {value} Token',
+      'goal.budget': '{value} / {budget} Token',
+      'evidence.title': '本轮证据',
+      'evidence.history': '历史证据',
+      'evidence.turn': '查看轮次',
+      'evidence.files': '文件变更',
+      'evidence.commands': '执行命令',
+      'evidence.fileCount': '文件 {count}',
+      'evidence.declinedFileCount': '拒绝 {count}',
+      'evidence.commandCount': '命令 {count}',
+      'evidence.failedCommandCount': '失败 {count}',
+      'evidence.scopeDeviationCount': '范围偏离 {count}',
+      'evidence.diff': '统一 Diff',
+      'evidence.truncated': 'Diff 已截断，仅保留前 {size}。',
+      'evidence.coverage': '仅含 Codex 上报的记录。命令直接改盘可能没有 Diff，请同时核对文件与 Git。',
+      'evidence.legacy': '旧版仅保留时间线。',
+      'evidence.exitCode': '退出码 {value}',
+      'evidence.loading': '正在读取证据…',
+      'evidence.empty': '暂无记录',
+      'evidence.changed': '本轮有更新，请刷新证据。',
+      'evidence.add': '新增',
+      'evidence.update': '修改',
+      'evidence.delete': '删除',
+      'evidence.move': '移动',
+      'evidence.applied': '已应用',
+      'evidence.declined': '已拒绝',
+      'evidence.failed': '失败',
+      'composer.steer': '实时纠偏',
+      'composer.steerExtra': '补充实时纠偏',
+      'composer.steerHint': '纠偏不会代替回答或人工审批。',
+      'composer.steerSend': '发送纠偏',
+      'composer.steerPlaceholder': '补充要求或调整方向…',
+      'composer.steerStarting': '本轮正在启动，取得轮次 ID 后即可纠偏。',
+      'composer.steerStopping': '任务正在停止，无法发送纠偏。',
+      'composer.steerStale': '轮次已变更，请核对当前任务。',
+      'composer.steerInactive': '仅运行中或等待答复的任务可实时纠偏。',
+      'composer.next': '下次续聊',
+      'composer.keep': '保持当前',
+      'composer.default': '默认',
+      'composer.speed': '速度',
+      'composer.effort': '推理',
+      'error.noTurn': '该轮任务尚未启动或轮次不存在。',
+      'error.noEvidence': '未找到该轮证据，记录可能缺失或损坏。',
+
       'stage.back': '返回目录',
       'stage.backAria': '返回会话目录',
       'stage.workbench': '工作台',
@@ -806,6 +895,95 @@
       'effort.xhigh': 'Extra High',
       'effort.max': 'Max',
       'effort.ultra': 'Ultra',
+
+      // 按轮协作：协议值只用于索引，不把翻译后的文字回传给后端。
+      'overview.review': '{count} in review',
+      'status.review_pending': 'In review',
+      'status.dependency_review': 'Awaiting review',
+      'status.scope_conflict': 'Write lock',
+      'status.concurrency': 'In queue',
+      'status.dependency': 'Dependency',
+      'waiting.dependency_review': 'Waiting for the lead agent to review a dependency.',
+      'waiting.scope_conflict': 'Another task is writing to the same paths. This task will start when they are free.',
+      'waiting.concurrency': 'All slots are busy. Waiting for a free slot.',
+      'waiting.dependency': 'Waiting for the latest results from dependencies.',
+      'review.banner': 'Awaiting independent review by the lead agent',
+      'review.hint': 'The lead agent will approve delivery or request changes in this thread.',
+      'review.approved': 'Approved',
+      'review.changes_requested': 'Changes requested',
+      'review.required': 'Review required',
+      'eventTitle.steer': 'Live guidance',
+      'eventTitle.review_approved': 'Approved by the lead agent',
+      'eventTitle.review_rejected': 'Changes requested by the lead agent',
+      'eventTitle.goal': 'Persistent goal',
+      'delivery.sending': 'Sending',
+      'delivery.accepted': 'Accepted',
+      'delivery.unknown': 'Delivery unknown. Not resent automatically.',
+      'runtime.modelDefault': 'Default model',
+      'runtime.turn': 'Turn {number}',
+      'runtime.scope': 'Write scope',
+      'runtime.effort': 'Reasoning · {value}',
+      'effort.persistent': 'Persistent',
+      'tier.default': 'Standard',
+      'tier.fast': 'Fast',
+      'tier.ultrafast': 'Ultra Fast',
+      'settings.serviceTier': 'Speed',
+      'dispatch.writePaths': 'Write paths (optional)',
+      'dispatch.scopeHint': 'One file or folder per line. Leave blank to lock the entire working directory for writes.',
+      'dispatch.requireReview': 'Require lead agent review before delivery',
+      'dispatch.reviewHint': 'Only approved results are published and released to dependent tasks.',
+      'goal.active': 'Active',
+      'goal.paused': 'Paused',
+      'goal.blocked': 'Blocked',
+      'goal.completed': 'Achieved',
+      'goal.cleared': 'Cleared',
+      'goal.failed': 'Failed',
+      'goal.cancelled': 'Cancelled',
+      'goal.budgetLimited': 'Budget exhausted',
+      'goal.usageLimited': 'Usage limit reached',
+      'goal.tokens': '{value} tokens used',
+      'goal.budget': '{value} / {budget} tokens',
+      'evidence.title': 'Turn evidence',
+      'evidence.history': 'Past evidence',
+      'evidence.turn': 'View turn',
+      'evidence.files': 'File changes',
+      'evidence.commands': 'Commands',
+      'evidence.fileCount': 'Files {count}',
+      'evidence.declinedFileCount': 'Declined {count}',
+      'evidence.commandCount': 'Commands {count}',
+      'evidence.failedCommandCount': 'Failed {count}',
+      'evidence.scopeDeviationCount': 'Outside scope: {count}',
+      'evidence.diff': 'Unified diff',
+      'evidence.truncated': 'Diff truncated to the first {size}.',
+      'evidence.coverage': 'Only changes reported by Codex are shown. Shell edits may not appear in the diff. Check files and Git too.',
+      'evidence.legacy': 'Only the timeline is available for this older task.',
+      'evidence.exitCode': 'Exit {value}',
+      'evidence.loading': 'Loading evidence…',
+      'evidence.empty': 'No records',
+      'evidence.changed': 'This turn has changed. Refresh the evidence.',
+      'evidence.add': 'Added',
+      'evidence.update': 'Edited',
+      'evidence.delete': 'Deleted',
+      'evidence.move': 'Moved',
+      'evidence.applied': 'Applied',
+      'evidence.declined': 'Declined',
+      'evidence.failed': 'Failed',
+      'composer.steer': 'Live guidance',
+      'composer.steerExtra': 'Add live guidance',
+      'composer.steerHint': 'Guidance does not answer a question or grant approval.',
+      'composer.steerSend': 'Send guidance',
+      'composer.steerPlaceholder': 'Add instructions or change direction…',
+      'composer.steerStarting': 'Starting this turn. Guidance will be available once it has an ID.',
+      'composer.steerStopping': 'This task is stopping. Guidance is disabled.',
+      'composer.steerStale': 'The turn has changed. Check the current task.',
+      'composer.steerInactive': 'Guidance is available only while running or awaiting input.',
+      'composer.next': 'Next turn',
+      'composer.keep': 'Keep current',
+      'composer.default': 'Default',
+      'composer.speed': 'Speed',
+      'composer.effort': 'Reasoning',
+      'error.noTurn': 'That turn has not started or does not exist.',
+      'error.noEvidence': 'Evidence for this turn is missing or damaged.',
 
       'stage.back': 'History',
       'stage.backAria': 'Back to conversations',
@@ -1368,6 +1546,95 @@
       'effort.max': '最大',
       'effort.ultra': '極大',
 
+      // 按轮协作：协议值只用于索引，不把翻译后的文字回传给后端。
+      'overview.review': '検収待ち {count}',
+      'status.review_pending': '検収待ち',
+      'status.dependency_review': '検収待ちの依存先',
+      'status.scope_conflict': '書き込み待ち',
+      'status.concurrency': '空き待ち',
+      'status.dependency': '依存待ち',
+      'waiting.dependency_review': '先行タスクの検収を待っています。',
+      'waiting.scope_conflict': '別のタスクが同じ範囲を変更中です。終了後に自動で開始します。',
+      'waiting.concurrency': '同時実行数の上限に達したため、空きを待っています。',
+      'waiting.dependency': '先行タスクの最新の成果を待っています。',
+      'review.banner': 'メインエージェントの検収待ち',
+      'review.hint': 'メインエージェントが今回の結果を確認し、承認するか、このスレッドで修正を依頼します。',
+      'review.approved': '検収済み',
+      'review.changes_requested': '修正依頼済み',
+      'review.required': '検収が必要',
+      'eventTitle.steer': '実行中の追加指示',
+      'eventTitle.review_approved': 'メインエージェントが承認',
+      'eventTitle.review_rejected': 'メインエージェントが修正を依頼',
+      'eventTitle.goal': '継続目標',
+      'delivery.sending': '送信中',
+      'delivery.accepted': '受信済み',
+      'delivery.unknown': '到達状況は不明です。自動再送はしていません。',
+      'runtime.modelDefault': '既定モデル',
+      'runtime.turn': '第 {number} ターン',
+      'runtime.scope': '書き込み範囲',
+      'runtime.effort': '推論 · {value}',
+      'effort.persistent': '継続モード',
+      'tier.default': '標準',
+      'tier.fast': 'Fast',
+      'tier.ultrafast': 'Ultra Fast',
+      'settings.serviceTier': '速度',
+      'dispatch.writePaths': '書き込み範囲（任意）',
+      'dispatch.scopeHint': 'ファイルかフォルダーを 1 行に 1 つ指定。空欄のまま書き込む場合は作業ディレクトリ全体をロックします。',
+      'dispatch.requireReview': '納品前にメインエージェントの検収を行う',
+      'dispatch.reviewHint': '承認後に結果を公開し、後続タスクを開始します。',
+      'goal.active': '進行中',
+      'goal.paused': '一時停止中',
+      'goal.blocked': '中断中',
+      'goal.completed': '達成済み',
+      'goal.cleared': '解除済み',
+      'goal.failed': '未達成',
+      'goal.cancelled': 'キャンセル済み',
+      'goal.budgetLimited': '予算上限に到達',
+      'goal.usageLimited': '利用上限に到達',
+      'goal.tokens': '使用済み {value} トークン',
+      'goal.budget': '{value} / {budget} トークン',
+      'evidence.title': '今回の実行記録',
+      'evidence.history': '過去の実行記録',
+      'evidence.turn': 'ターンを選択',
+      'evidence.files': 'ファイル変更',
+      'evidence.commands': '実行コマンド',
+      'evidence.fileCount': 'ファイル {count}',
+      'evidence.declinedFileCount': '拒否 {count}',
+      'evidence.commandCount': 'コマンド {count}',
+      'evidence.failedCommandCount': '失敗 {count}',
+      'evidence.scopeDeviationCount': '範囲外 {count}',
+      'evidence.diff': '統合差分',
+      'evidence.truncated': '差分は先頭の {size} までです。',
+      'evidence.coverage': 'Codex が報告した記録のみです。コマンドによる変更は差分に含まれない場合があります。ファイルと Git も確認してください。',
+      'evidence.legacy': '旧版のタスクにはタイムラインのみが残っています。',
+      'evidence.exitCode': '終了コード {value}',
+      'evidence.loading': '記録を読み込み中…',
+      'evidence.empty': '記録なし',
+      'evidence.changed': 'このターンに更新があります。記録を再読み込みしてください。',
+      'evidence.add': '追加',
+      'evidence.update': '変更',
+      'evidence.delete': '削除',
+      'evidence.move': '移動',
+      'evidence.applied': '適用済み',
+      'evidence.declined': '拒否',
+      'evidence.failed': '失敗',
+      'composer.steer': '追加指示',
+      'composer.steerExtra': '追加指示を送る',
+      'composer.steerHint': '追加指示は回答や承認の代わりにはなりません。',
+      'composer.steerSend': '指示を送信',
+      'composer.steerPlaceholder': '要件の追加や方針の修正…',
+      'composer.steerStarting': '開始処理中です。ターン ID の取得後に追加指示を送れます。',
+      'composer.steerStopping': '停止処理中のため追加指示は送れません。',
+      'composer.steerStale': 'ターンが変わりました。現在のタスクを確認してください。',
+      'composer.steerInactive': '実行中または回答待ちの場合のみ追加指示を送れます。',
+      'composer.next': '次のターン',
+      'composer.keep': '現状を維持',
+      'composer.default': '既定',
+      'composer.speed': '速度',
+      'composer.effort': '推論',
+      'error.noTurn': 'そのターンは未開始か、存在しません。',
+      'error.noEvidence': 'このターンの記録が見つからないか、破損しています。',
+
       'stage.back': '一覧へ',
       'stage.backAria': '会話一覧へ戻る',
       'stage.workbench': 'ワークベンチ',
@@ -1737,6 +2004,11 @@
     '任务状态': 'eventTitle.taskStatus',
     思考摘要: 'kind.reasoning',
     压缩上下文: 'kind.compaction',
+    实时纠偏: 'eventTitle.steer',
+    反重力纠偏: 'eventTitle.steer',
+    持久目标: 'eventTitle.goal',
+    主脑验收通过: 'eventTitle.review_approved',
+    主脑打回返工: 'eventTitle.review_rejected',
     任务说明: 'eventTitle.prompt',
     继续任务: 'eventTitle.followup',
     你的答复: 'eventTitle.userReply',
@@ -1762,6 +2034,12 @@
     '当前安装含本地改动，请手动安装干净的发布版，避免覆盖改动。': 'error.localChanges',
     '面板请求参数无效。': 'error.panelRequest',
     '请填写任务或回复内容。': 'error.emptyContent',
+    '任务仍在启动，尚无实际 turnId，请稍后再纠偏。': 'composer.steerStarting',
+    '任务正在停止或收尾，不能再纠偏。': 'composer.steerStopping',
+    '纠偏轮次已变更，请先查看最新任务。': 'composer.steerStale',
+    '仅运行中或等待答复的任务可实时纠偏。': 'composer.steerInactive',
+    '该轮任务尚未启动或轮次不存在。': 'error.noTurn',
+    '未找到该轮证据，记录可能缺失或损坏。': 'error.noEvidence',
     '本机调度服务未应答。': 'error.daemonUnreachable',
     '当前对话已切换，请重新打开派发窗口。': 'dispatch.parentSwitched',
     '正在检查或安装更新，请稍后再试。': 'update.busy',
@@ -1935,6 +2213,9 @@
   /** 翻译系统事件标题，保留非系统自定义文本或具体命令。 */
   function translateEventTitle(event) {
     if (!event) return '';
+    // 打回事件仍以「继续任务」作为后端分轮标记；界面优先看语义而非标题。
+    if (['steer', 'review_approved', 'review_rejected', 'goal'].includes(event.subtype))
+      return t('eventTitle.' + event.subtype);
     if (event.kind === 'message') return t('kind.message');
     if (event.kind === 'progress') {
       const sub = progressSubtype(event);
@@ -2002,12 +2283,19 @@
   const commonJS = typeof module === 'object' && module.exports;
   const i18n = commonJS ? module.exports : window.summonI18n;
   const { t, progressSubtype, formatNumber, dateValue } = i18n;
-  const isPendingTask = (task) => task?.status === 'waiting' || task?.status === 'approval';
-  const isLiveTask = (task) => task?.status === 'running' || isPendingTask(task);
+  // 待验收不占运行槽、不计时，也不能当作已交付。旧记录的 approval 仅用于待办筛选。
+  const needsHumanInput = (task) => task?.status === 'waiting' || task?.status === 'approval';
+  const needsReview = (task) => task?.status === 'review_pending';
+  const isPendingTask = (task) => needsHumanInput(task) || needsReview(task);
+  const isLiveTask = (task) => task?.status === 'running' || task?.status === 'waiting';
+  const isDeliverable = (task) => task?.status === 'completed' && (!task.requireReview ||
+    (task.reviewStatus === 'approved' && task.approvedTurnNumber === task.turnNumber));
   const isActiveTask = (t) => isLiveTask(t) || t?.status === 'queued';
   function taskDuration(task, now = Date.now()) {
-    const start = task.turnStartedAt || (isLiveTask(task) ? task.startedAt ?? task.createdAt : null);
-    const turn = start == null ? 0 : Math.max(0, (task.finishedAt ?? now) - start);
+    const start = task.turnStartedAt ?? (isLiveTask(task) ? task.startedAt ?? task.createdAt : null);
+    // 旧快照缺结束时间也不能把验收等待时间计入执行时长。
+    const end = task.finishedAt ?? (isLiveTask(task) ? now : task.updatedAt);
+    const turn = start == null || end == null ? 0 : Math.max(0, end - start);
     return { turn, total: (task.priorDurationMs || 0) + turn };
   }
   function isRunningEvent(event) {
@@ -2087,12 +2375,11 @@
     return null;
   }
 
-  // 新快照直接提供依赖状态；旧快照用已完成标记和任务索引判断。
+  // 续聊入队即撤销旧交付，不能再使用 completedOnce 判断是否可解锁。
   function waitsForDeps(task, byId) {
-    return task.status === 'queued' && (task.waitingOnDeps ?? task.dependsOn?.some((id) => {
-      const dependency = byId.get(id);
-      return dependency?.status !== 'completed' && !dependency?.completedOnce;
-    }) ?? false);
+    if (task.status !== 'queued') return false;
+    if (task.waitingReason) return ['dependency', 'dependency_review'].includes(task.waitingReason);
+    return task.waitingOnDeps ?? task.dependsOn?.some((id) => !isDeliverable(byId.get(id))) ?? false;
   }
   function quietMinutes(task, now = Date.now()) {
     if (task.status !== 'running' || task.stopRequested) return 0;
@@ -2104,9 +2391,10 @@
     return elapsed > 180_000 ? Math.floor(elapsed / 60_000) : 0;
   }
   function taskOverview(tasks, now = Date.now(), byId = new Map(tasks.map((task) => [task.id, task]))) {
-    const counts = { running: 0, queued: 0, blocked: 0, waiting: 0, quiet: 0 };
+    const counts = { running: 0, queued: 0, blocked: 0, waiting: 0, review: 0, quiet: 0 };
     for (const task of tasks) {
-      if (isPendingTask(task)) counts.waiting++;
+      if (needsReview(task)) counts.review++;
+      else if (needsHumanInput(task)) counts.waiting++;
       else if (task.status === 'running') counts.running++;
       else if (task.status === 'queued') counts[waitsForDeps(task, byId) ? 'blocked' : 'queued']++;
       if (quietMinutes(task, now)) counts.quiet++;
@@ -2478,7 +2766,7 @@
   }
 
   if (commonJS) {
-    module.exports = { isLiveTask, isActiveTask, taskDuration, isRunningEvent, eventClock,
+    module.exports = { needsHumanInput, needsReview, isDeliverable, isLiveTask, isActiveTask, taskDuration, isRunningEvent, eventClock,
       eventDuration, taskOverview, quietMinutes, waitsForDeps, isPendingTask, eventKey, groupTimeline, stepStats, pageTimeline, clipPinned, TIMELINE_PAGE,
       updateLabels, updateNotice, defaultSelection, parseMarkdown, stripMarkdown, markdownLinkTarget, i18n };
     return;
@@ -2746,7 +3034,9 @@
     let all = options, visible = [], index = 0;
     value = String(value);
     function paintValue() {
-      const text = all.find((o) => String(o.value) === value)?.label ?? t('common.selectOption');
+      // 紧凑工具条可给触发器更短的标签，选项本身仍保留完整说明。
+      const selected = all.find((o) => String(o.value) === value);
+      const text = selected?.shortLabel ?? selected?.label ?? t('common.selectOption');
       current.textContent = text;
       trigger.title = text;
     }
@@ -2909,7 +3199,7 @@
     return { el: control, setChecked };
   }
 
-  window.summonUI = { symbol, createCustomSelect, createContextMenu, createToggleSwitch, isLiveTask,
+  window.summonUI = { symbol, createCustomSelect, createContextMenu, createToggleSwitch, isLiveTask, needsHumanInput, needsReview, isDeliverable,
     isActiveTask, taskDuration, isRunningEvent, eventClock, groupTimeline, stepStats,
     eventKey, pageTimeline, clipPinned, TIMELINE_PAGE, updateLabels, updateNotice, defaultSelection,
     taskOverview, quietMinutes, waitsForDeps, isPendingTask, parseMarkdown, stripMarkdown, renderMarkdown, patchMarkdown,

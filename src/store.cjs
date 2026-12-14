@@ -19,7 +19,10 @@ class Store {
         id TEXT PRIMARY KEY, parent_id TEXT NOT NULL REFERENCES parents(id), key TEXT,
         kind TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL, source_task_id TEXT,
         tags TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-      CREATE UNIQUE INDEX IF NOT EXISTS context_by_key ON context_items(parent_id,key);`);
+      CREATE UNIQUE INDEX IF NOT EXISTS context_by_key ON context_items(parent_id,key);
+      CREATE TABLE IF NOT EXISTS turn_artifacts(
+        task_id TEXT NOT NULL REFERENCES tasks(id), turn_number INTEGER NOT NULL, data TEXT NOT NULL,
+        PRIMARY KEY(task_id,turn_number));`);
     // 任务仍用原有 JSON 行。新增协作/计时字段不要求改写任何旧记录。
     this.statements = new Map();
   }
@@ -62,14 +65,36 @@ class Store {
       if (event && eligible(event)) return event;
     }
   }
-  // 从末尾只找本轮最终回复；回答问题的用户消息不会划出新一轮。
-  finalMessage(task) {
+  // 证据可能含大段 diff，列表和普通时间线均不联表。写入由 Desk 放在任务/事件的
+  // 同一事务里；保留联合键，重复收到同一轮的累计 diff 只覆盖该轮。
+  turnArtifact(taskId, turnNumber) {
+    const row = this.sql("SELECT task_id||':'||turn_number AS id,data FROM turn_artifacts WHERE task_id=? AND turn_number=?")
+      .get(taskId,turnNumber);
+    return row && this.decode(row,'turn_artifacts');
+  }
+  putTurnArtifact(taskId, turnNumber, data) {
+    this.sql(`INSERT INTO turn_artifacts(task_id,turn_number,data) VALUES(?,?,?)
+      ON CONFLICT(task_id,turn_number) DO UPDATE SET data=excluded.data`).run(taskId,turnNumber,JSON.stringify(data));
+  }
+  turnArtifacts(taskId) {
+    return this.sql("SELECT task_id||':'||turn_number AS id,data FROM turn_artifacts WHERE task_id=? ORDER BY turn_number")
+      .all(taskId).map(row => this.decode(row,'turn_artifacts')).filter(Boolean);
+  }
+  // 未指定轮次时遇到最近的派单/续聊就止步，不能把失败轮之前的回复当成新交付。
+  // 旧库没有轮号，只将其最后一次任务视为第 1 轮；纠偏、答问不划分轮次。
+  finalMessageInfo(task, turnNumber) {
     for (const row of this.sql('SELECT id,data FROM events WHERE task=? ORDER BY seq DESC').iterate(task)) {
       const e = this.decode(row, 'events');
-      if (e?.kind === 'user' && ['任务说明', '继续任务'].includes(e.title)) break;
-      if (e?.kind === 'message' && typeof e.text === 'string' && e.text.trim()) return e.text.trim().slice(0,12000);
+      if (e?.kind === 'user' && ['任务说明', '继续任务'].includes(e.title)
+          && (turnNumber === undefined || (e.turnNumber ?? 1) <= turnNumber)) break;
+      if (turnNumber !== undefined && (e?.turnNumber ?? 1) !== turnNumber) continue;
+      if (e?.kind === 'message' && typeof e.text === 'string' && e.text.trim())
+        return {eventId:row.id,text:e.text};
     }
-    return '';
+    return null;
+  }
+  finalMessage(task) {
+    return this.finalMessageInfo(task)?.text.trim().slice(0,12000) ?? '';
   }
   contextCount(parentId) {
     return this.sql('SELECT count(*) AS n FROM context_items WHERE parent_id=?').get(parentId).n;
@@ -142,6 +167,20 @@ class Store {
       this.db.exec('ROLLBACK');
       throw err;
     }
+  }
+  // 验收事务中，资料发布失败只撤销发布步骤。RELEASE 不是独立提交：
+  // 其后若任务或审计事件未能写入，外层 ROLLBACK 仍能撤销整次验收。
+  tryPublish(fn) {
+    this.db.exec('SAVEPOINT review_publish');
+    let result;
+    try {
+      result = {ok:true,id:fn().id};
+    } catch (err) {
+      this.db.exec('ROLLBACK TO review_publish');
+      result = {ok:false,error:err.message};
+    }
+    this.db.exec('RELEASE review_publish');
+    return result;
   }
   close() {
     this.db.close();

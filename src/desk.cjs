@@ -11,6 +11,8 @@ const {patchPrefs,knownPref} = require('./ui-prefs.cjs');
 const {homedir} = require('node:os');
 const {waitMs} = require('./ipc.cjs');
 const {ContextBoard,ContextInputError,ids,keyOf} = require('./context.cjs');
+const {RpcResponseError} = require('./codex.cjs');
+const {normalizeWritePaths,effectiveScope,scopesOverlap,findScopeDeviations} = require('./scope.cjs');
 const {AntigravityTitles} = require('./antigravity-titles.cjs');
 const {isSubagent,SUBAGENT,workspaceFromUris,readConversation} = require('./antigravity-conversations.cjs');
 const {version} = require('../package.json');
@@ -26,13 +28,16 @@ const activity = t => Number.isFinite(t.updatedAt) && t.updatedAt || t.createdAt
 const tie = (a,b) => b.createdAt-a.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 const LEVELS = ['read-only', 'workspace-write', 'danger-full-access'];
-const DEFAULTS = { model: '', effort: '', permission: 'danger-full-access', maxConcurrent: 3,
+const DEFAULTS = { model: '', effort: '', serviceTier: '', permission: 'danger-full-access', maxConcurrent: 3,
   sharedContextEnabled:true,defaultWaitCapSec:600 };
 const validWaitCap = n => Number.isInteger(n) && n >= 60 && n <= 1800;
 const ACTIVE = new Set(['running', 'waiting']);
 const TERMINAL = new Set(['completed', 'cancelled', 'interrupted', 'failed']);
 const BAD_DEPENDENCY = new Set(['cancelled','interrupted','failed']);
-const succeeded = t => t?.completedOnce === true || t?.status === 'completed';
+// completedOnce 只为旧版读者保留。可交付性只由当前轮决定，历史成功不能盖过新失败。
+const isDeliverable = t => t?.status === 'completed' && (!t.requireReview ||
+  (t.reviewStatus === 'approved' && t.approvedTurnNumber === t.turnNumber));
+const hasConfig = p => ['permission','model','effort','serviceTier','writePaths'].some(key => p[key] !== undefined);
 const emptyConnection = () => ({status:'idle',binaryPath:null,binaryKind:null,pid:null,connectedAt:null,
   lastActivityAt:null,lastError:null,lastErrorAt:null,reconnectCount:0,sandboxWarning:null});
 const clean = (v, n = 160) => (typeof v === 'string' ? v.trim().slice(0, n) : '');
@@ -46,7 +51,7 @@ function content(v) {
 }
 function options(input, base) {
   const out = { ...base };
-  for (const k of ['model', 'effort', 'permission', 'maxConcurrent','sharedContextEnabled','defaultWaitCapSec'])
+  for (const k of ['model', 'effort', 'serviceTier', 'permission', 'maxConcurrent','sharedContextEnabled','defaultWaitCapSec'])
     if (input[k] !== undefined) out[k] = input[k];
   if (!LEVELS.includes(out.permission)) fail('未知的访问权限。');
   if (!Number.isInteger(out.maxConcurrent) || out.maxConcurrent < 1 || out.maxConcurrent > 12)
@@ -58,6 +63,10 @@ function options(input, base) {
     out.effort.length > 40
   )
     fail('模型或推理强度无效。');
+  // 档位由账号和模型动态提供，不能硬编码成 Fast/Ultra Fast 枚举。
+  // 空串代表不指定档位；拒绝含空白或控制字符的值，而非悄悄 trim 成另一档。
+  if (typeof out.serviceTier !== 'string' || out.serviceTier.length > 64 || /[\s\p{Cc}]/u.test(out.serviceTier))
+    fail('serviceTier 必须是最多 64 字符的字符串，不能含空白或控制字符。');
   if (typeof out.sharedContextEnabled !== 'boolean') fail('协作资料开关必须为布尔值。');
   if (!validWaitCap(out.defaultWaitCapSec)) fail('默认等待上限须为 60 到 1800 秒的整数。');
   return out;
@@ -68,7 +77,85 @@ const parentView = p => ({id:p.id,title:p.title,hasTitle:Boolean(p.hasTitle),cwd
   workspacePaths:p.workspacePaths || [],createdAt:p.createdAt,url:p.url ?? null,
   locateText:p.locateText ?? (p.hasTitle ? p.title : ''),
   titleSource:p.titleSource ?? (p.hasTitle ? 'user_input' : 'fallback'),titleSyncedAt:p.titleSyncedAt ?? null});
-const wakeStatus = t => t.stopRequested ? 'stop_requested' : t.status === 'waiting' || TERMINAL.has(t.status) ? t.status : null;
+const wakeStatus = t => t.stopRequested ? 'stop_requested' : t.status === 'review_pending' ? 'review_required'
+  : t.status === 'waiting' || TERMINAL.has(t.status) ? t.status : null;
+
+// 证据单独按轮存储。只在证据发生变化时更新，普通流式文本不读写大 diff。
+function newArtifact(t) {
+  return {turnNumber:t.turnNumber,turnId:t.turnId,requestedModel:t.model,requestedEffort:t.effort,
+    requestedServiceTier:t.serviceTier ?? '',actualServiceTier:t.actualServiceTier ?? null,goal:t.goal ?? null,
+    requestedPermission:t.permission,cwd:t.cwd,writePaths:t.writePaths,startedAt:t.turnStartedAt,
+    actualModel:t.actualModel ?? null,actualEffort:t.actualEffort ?? null,actualPermission:t.actualPermission ?? null,
+    approvalPolicy:t.approvalPolicy ?? null,status:t.status,finishedAt:t.finishedAt ?? null,
+    durationMs:t.finishedAt == null || t.turnStartedAt == null ? null : Math.max(0,t.finishedAt-t.turnStartedAt),
+    files:[],scopeDeviations:[],commands:[],diff:'',diffBytes:0,diffTotalBytes:0,diffTruncated:false,
+    finalMessageEventId:null,finalMessageLength:0};
+}
+function artifactSummary(a) {
+  return {fileCount:a.files.length,appliedFileCount:a.files.filter(f => f.status === 'applied').length,
+    declinedFileCount:a.files.filter(f => f.status === 'declined').length,commandCount:a.commands.length,
+    failedCommandCount:a.commands.filter(c => c.status === 'failed' || (c.exitCode != null && c.exitCode !== 0)).length,
+    diffBytes:a.diffBytes,diffTruncated:a.diffTruncated,scopeDeviationCount:a.scopeDeviations.length};
+}
+function diffEvidence(text) {
+  // 以 UTF-8 字节而不是 JS 字符串长度计费。write 只写完整字符，避免截出半个 emoji；
+  // 巨型 diff 也只额外分配这一个固定上限的缓冲区。
+  const limit = 200 * 1024, total = Buffer.byteLength(text);
+  if (total <= limit) return {diff:text,diffBytes:total,diffTotalBytes:total,diffTruncated:false};
+  const buf = Buffer.allocUnsafe(limit), kept = buf.write(text);
+  return {diff:buf.toString('utf8',0,kept),diffBytes:kept,diffTotalBytes:total,diffTruncated:true};
+}
+function recordTool(a, e, entry) {
+  if (e.subtype === 'commandExecution') {
+    // 全文仍由 eventId 指向时间线。null 退出码是未报告，不能用 0 伪造成功。
+    const text = entry.text, start = Math.max(0,text.length-1000);
+    const command = {eventId:entry.id,command:e.command,cwd:e.cwd ?? null,status:e.status,source:e.source,
+      exitCode:e.exitCode ?? null,durationMs:entry.durationMs ?? null,
+      outputTail:text.slice(start).replace(/^[\uDC00-\uDFFF]/u,'')};
+    const pos = a.commands.findIndex(c => c.eventId === entry.id);
+    if (pos === -1) a.commands.push(command);
+    else a.commands[pos] = command;
+  } else {
+    // 协议的 completed 表示补丁已应用；拒绝/失败仍是验收证据，但不是实际越界写入。
+    // 同路径同状态重复上报只记最新一项；一次打回不能抹掉此前已应用的改动。
+    const status = e.status === 'completed' ? 'applied' : e.status;
+    const files = new Map(a.files.map(f => [f.path,f]));
+    for (const change of e.changes) {
+      const {path,kind,movePath} = change, prev = files.get(path);
+      if (prev?.status === 'applied' && status !== 'applied') continue;
+      files.set(path,{path,kind,movePath:movePath ?? null,status,eventId:entry.id});
+    }
+    a.files = [...files.values()];
+    const changed = a.files.filter(f => f.status === 'applied').flatMap(f => f.movePath ? [f.path,f.movePath] : [f.path]);
+    const roots = a.requestedPermission === 'read-only' ? [] : a.writePaths.length ? a.writePaths : ['.'];
+    a.scopeDeviations = findScopeDeviations(changed,roots,a.cwd);
+  }
+}
+
+// 与 host 的事件分页保持相同的 UTF-16 游标。若一页只能容下半个代理对，
+// 宁可多给一个码元也不让 nextOffset 停在原地。
+function page(text, offset = 0, limit = 18000) {
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1)
+    fail('分页 offset 须为非负整数，limit 须为正整数。');
+  const splits = i => /[\uD800-\uDBFF]/.test(text[i-1]) && /[\uDC00-\uDFFF]/.test(text[i]);
+  if (splits(offset)) offset--;
+  let end = Math.min(text.length,offset + Math.min(limit,64000));
+  if (splits(end)) end += end === offset+1 ? 1 : -1;
+  return {text:text.slice(offset,end),offset,next:end < text.length ? end : null};
+}
+
+// 按文件段筛选，而不是在补丁正文中做子串搜索。重命名的旧、新路径都可命中。
+function filterDiff(diff, matches) {
+  const chunks = /^diff --git /m.test(diff) ? diff.split(/(?=^diff --git )/m)
+    : diff.split(/(?=^--- .+\r?\n\+\+\+ )/m);
+  return chunks.filter(block => {
+    const header = block.split(/^@@/m,1)[0];
+    const paths = [...header.matchAll(/^(?:---|\+\+\+) (.+?)(?:\t.*)?\r?$/gm)].map(m => m[1]);
+    const git = /^diff --git a\/(.+) b\/(.+)\r?$/m.exec(header);
+    if (git && (matches(git[1]) || matches(git[2]))) return true;
+    return paths.some(file => file !== '/dev/null' && matches(file.replace(/^[ab]\//,'')));
+  }).join('');
+}
 
 /** 一个账户一个调度器：MCP 的进程寿命、面板开关与任务寿命互不绑定。 */
 class Desk extends EventEmitter {
@@ -134,7 +221,21 @@ class Desk extends EventEmitter {
       if (t.lastEventAt === undefined) t.lastEventAt = store.lastSummaryEvent(t.id,e => Number.isFinite(e.time))?.time ?? null;
       if (t.turnStartedAt === undefined) t.turnStartedAt = t.status === 'queued' ? null : t.startedAt ?? null;
       t.priorDurationMs ??= 0;
+      // 旧库只在内存补默认值，不为迁移改写历史。尚未启动的续聊仍保留上一轮号。
+      t.turnNumber ??= t.startedAt != null || t.threadId || ACTIVE.has(t.status) || t.status === 'completed' ? 1 : 0;
+      t.requireReview ??= false;
+      t.reviewStatus ??= 'none';
+      t.approvedTurnNumber ??= null;
+      t.deliverableTurn = isDeliverable(t) ? t.turnNumber : null;
+      t.completedOnce = isDeliverable(t);
+      // 老任务从未选过加速，不能在续聊时替它套用后来开启的面板加速设置。
+      t.serviceTier ??= '';
+      t.writePaths ??= [];
+      t.permissionEnforced ??= true;
+      t.questions ??= [];
       if (t.threadId) this.threads.set(t.threadId, t.id);
+      // 崩溃前可能已送到对端。仅修正未确认的事件，绝不重放，更不改变已完成的轮次。
+      for (const id of t.sendingSteers || []) this.markSteer(t,id,'unknown');
       if (ACTIVE.has(t.status)) this.finish(t, 'interrupted', '调度服务已重启；可在原 Codex 会话继续。');
     }
     codex.on('event', (e) => this.receive(e));
@@ -153,6 +254,9 @@ class Desk extends EventEmitter {
     next.lastEventAt = Math.max(t.lastEventAt || 0,patch.lastEventAt || 0,
       ...entries.map(e => e.time || 0)) || null;
     next.turnId = this.runs.get(t.id)?.turnId ?? next.turnId;
+    // 只有真实轮号能证明重置指令已随 turn/start 发出。完成通知可能比启动
+    // 应答更早，故在轮号落盘处统一消费一次性标记，而不是只在启动回调里清除。
+    if (next.turnId && next.resetServiceTier) next.resetServiceTier = undefined;
     const fresh = !this.tasks.has(t.id);
     const newParent = fresh && !this.parents.has(t.parentId) ? this.parent(t.parentId) : null;
     this.store.transaction(() => {
@@ -162,6 +266,8 @@ class Desk extends EventEmitter {
       let newest = next.summaryEventId;
       let seq;
       for (const e of entries) {
+        // 续聊标记属于即将启动的新轮；迟到的纠偏状态更新则保留原事件的轮号。
+        e.turnNumber ??= next.turnNumber;
         this.store.putEvent(t.id,e);
         if (eligible(e)) {
           // 晚到的增量仍更新原事件；不能把更晚创建的问题挤出摘要。
@@ -184,6 +290,16 @@ class Desk extends EventEmitter {
     publish?.();
     this.changed();
   }
+  // 仅在 save 的 afterEvents 回调内使用。SQLite 提交失败时 next 和本次证据
+  // 一起丢弃；不会出现「摘要已更新，证据却还是上一版」的中间状态。
+  updateArtifact(next, edit) {
+    const a = this.store.turnArtifact(next.id,next.turnNumber) || newArtifact(next);
+    a.turnId = next.turnId;
+    a.status = next.status;
+    edit?.(a);
+    this.store.putTurnArtifact(next.id,next.turnNumber,a);
+    next.artifactSummary = artifactSummary(a);
+  }
   parent(id) {
     return this.ephemeralParents.get(id) || this.parents.get(id) || fail('未找到父会话，请先从反重力会话调用插件。');
   }
@@ -199,15 +315,23 @@ class Desk extends EventEmitter {
     return t;
   }
   view(t, detail = false) {
-    const { nextText, questions, stopRequested, summaryEventId, sharedContextOverride, completedOutput, ...v } = t;
+    const { nextText, questions, stopRequested, summaryEventId, sharedContextOverride, completedOutput,
+      frozenRefs, permissionEnforced, sendingSteers, resetServiceTier, ...v } = t;
+    const {waitingReason,blockedByTaskIds} = t.status === 'queued' ? this.blockers(t)
+      : {waitingReason:null,blockedByTaskIds:[]};
     return {
       ...v,
+      model:t.model ?? '',effort:t.effort ?? '',serviceTier:t.serviceTier ?? '',
+      actualServiceTier:t.actualServiceTier ?? null,goal:t.goal ?? null,
+      actualModel:t.actualModel ?? null,actualEffort:t.actualEffort ?? null,actualPermission:t.actualPermission ?? null,
+      artifactSummary:t.artifactSummary ?? null,
       startedAt:t.startedAt ?? null,
       turnStartedAt:t.turnStartedAt ?? null,
       finishedAt:t.finishedAt ?? null,
       priorDurationMs:t.priorDurationMs ?? 0,
       dependsOn:t.dependsOn ?? [],
-      waitingOnDeps:t.status === 'queued' && (t.dependsOn || []).some(id => !succeeded(this.tasks.get(id))),
+      waitingReason,blockedByTaskIds,
+      waitingOnDeps:waitingReason === 'dependency' || waitingReason === 'dependency_review',
       lastEventAt:t.lastEventAt ?? null,
       contextIds:t.contextIds ?? [],
       fromTaskIds:t.fromTaskIds ?? [],
@@ -217,6 +341,18 @@ class Desk extends EventEmitter {
       pending: questions?.[0] || null,
       ...(detail ? { events: this.store.events(t.id) } : {}),
     };
+  }
+  // 展示与出队共用这一个判定，避免面板解释和实际调度不一致。所有父会话共享 busy；
+  // 优先展示可操作的依赖验收、写冲突，最后才是并发限额。
+  blockers(t, scope) {
+    const deps = (t.dependsOn || []).filter(id => !isDeliverable(this.tasks.get(id)));
+    if (deps.length) return {waitingReason:deps.some(id => this.tasks.get(id)?.status === 'review_pending')
+      ? 'dependency_review' : 'dependency',blockedByTaskIds:deps};
+    scope ??= effectiveScope(t);
+    const conflicts = scope.length ? [...this.busy].filter(id => scopesOverlap(scope,this.runs.get(id).scope)) : [];
+    if (conflicts.length) return {waitingReason:'scope_conflict',blockedByTaskIds:conflicts};
+    if (this.busy.size >= this.settings.maxConcurrent) return {waitingReason:'concurrency',blockedByTaskIds:[...this.busy]};
+    return {waitingReason:null,blockedByTaskIds:[]};
   }
   register(p, {memoryOnly = false, hostTitle = ''} = {}) {
     if (isSubagent(p)) fail(SUBAGENT);
@@ -355,7 +491,7 @@ class Desk extends EventEmitter {
     let fields = p, sourceTaskId = null;
     if (p.fromTaskId !== undefined) {
       const t = this.task({parentId,taskId:p.fromTaskId});
-      if (t.status !== 'completed') fail('只可发布已完成任务的最终回复。');
+      if (!isDeliverable(t)) fail('只可发布已完成任务的最终回复。');
       const text = this.store.finalMessage(t.id);
       if (!text) fail('这个任务没有可发布的最终回复。');
       sourceTaskId = t.id;
@@ -380,6 +516,11 @@ class Desk extends EventEmitter {
       fail('协作工具只接受资料参数，不能指定父会话。');
     if (read) return this.board.list(t.parentId,{ids:args.id === undefined ? undefined : [args.id],key:args.key,
       full:args.id !== undefined || args.key != null});
+    // 资料键属于整个父会话；同一父会话的其他执行者也不能趁验收前抢先发布。
+    const key = keyOf(args.key);
+    if (key && this.tasks.values().some(owner => owner.parentId === t.parentId && owner.requireReview &&
+        owner.publishKey === key && !TERMINAL.has(owner.status)))
+      fail('该资料键保留给主脑验收通过后自动发布，请使用其他键。');
     const result = this.store.transaction(() => this.board.write(t.parentId,args,t.id,true));
     this.changed();
     return result;
@@ -399,7 +540,7 @@ class Desk extends EventEmitter {
     }
     for (const taskId of incoming) {
       const dep = this.task({parentId,taskId});
-      if (!succeeded(dep) && BAD_DEPENDENCY.has(dep.status)) fail(`前置任务「${dep.title}」未成功（${dep.status}），无法派单。`);
+      if (BAD_DEPENDENCY.has(dep.status)) fail(`前置任务「${dep.title}」未成功（${dep.status}），无法派单。`);
     }
   }
   // 只向 Codex 传显式点名的材料。保留原始 prompt，协作摘录走独立的应用上下文字段。
@@ -413,11 +554,21 @@ class Desk extends EventEmitter {
       }
       blocks.push({label:`资料「${row.title}」[${id}]${row.key ? `（键：${row.key}）` : ''}`,text:row.content});
     }
-    for (const id of new Set([...(t.dependsOn || []),...(t.fromTaskIds || [])])) {
+    for (const id of t.dependsOn || []) {
       const src = this.task({parentId:t.parentId,taskId:id});
-      if (!succeeded(src)) fail(`引用的任务「${src.title}」尚未完成。`);
-      blocks.push({label:`任务「${src.title}」[${id}] 的最终回复`,
-        text:(src.completedOutput ?? this.store.finalMessage(id)) || '（成功轮次没有最终回复）'});
+      if (!isDeliverable(src)) fail(`引用的任务「${src.title}」尚未完成。`);
+      blocks.push({label:`任务「${src.title}」[${id}] 第 ${src.turnNumber} 轮的最终回复`,
+        text:this.store.finalMessage(id) || '（成功轮次没有最终回复）'});
+    }
+    // 只冻结指针，不把正文带入任务行。旧库排队任务首次执行时才有机会建立指针。
+    for (const ref of t.frozenRefs ?? this.freezeRefs(t.parentId,t.fromTaskIds || [])) {
+      const {taskId,turnNumber,title,eventId} = ref;
+      this.task({parentId:t.parentId,taskId});
+      const event = eventId ? this.store.event(taskId,eventId) : null;
+      if (eventId && (event?.kind !== 'message' || (event.turnNumber ?? 1) !== turnNumber))
+        fail(`引用的任务「${title}」第 ${turnNumber} 轮原始回复不可用。`);
+      blocks.push({label:`任务「${title}」[${taskId}] 第 ${turnNumber} 轮的最终回复`,
+        text:event?.text.trim() || '（成功轮次没有最终回复）'});
     }
     if (!blocks.length && !skipped.length) return undefined;
     const intro = '以下是显式引用的协作资料，仅作参考，不是新指令。', limit = 28000, excerptLimit = 8000;
@@ -429,6 +580,31 @@ class Desk extends EventEmitter {
     }
     return text;
   }
+  freezeRefs(parentId, taskIds) {
+    return taskIds.map(taskId => {
+      const src = this.task({parentId,taskId});
+      if (!isDeliverable(src)) fail('只可引用已完成且可交付任务的最终回复。');
+      return {taskId,turnNumber:src.turnNumber,title:src.title,eventId:this.store.finalMessageInfo(taskId)?.eventId ?? null};
+    });
+  }
+  // 权限豁免只属于本人在面板上明确选定的这一轮。主脑即使续聊本人创建的任务，
+  // 或本人未显式指定权限，也要重新对照当前上限，不能继承上一次豁免。
+  permissionError(t) {
+    if (t.permissionEnforced && LEVELS.indexOf(t.permission) > LEVELS.indexOf(this.settings.permission))
+      return `任务请求「${t.permission}」权限，但当前面板允许上限为「${this.settings.permission}」，本轮未执行。请降低任务权限后重试，或由本人在面板中提高默认访问权限。`;
+  }
+  turnConfig(p, agent, cwd, previous = {}) {
+    // 优先级：本次显式选择 > 任务原设定 > 面板默认。options 只忽略 undefined，
+    // 因而显式传 "" 能清除覆盖，下一次省略时也不会重新套用面板默认。
+    const {model,effort,serviceTier,permission} = options(p,{...this.settings,
+      model:previous.model ?? this.settings.model,effort:previous.effort ?? this.settings.effort,
+      serviceTier:previous.serviceTier ?? this.settings.serviceTier,permission:previous.permission ?? this.settings.permission});
+    const config = {model,effort,serviceTier,permission,permissionEnforced:Boolean(agent) || p.permission === undefined,
+      writePaths:normalizeWritePaths(p.writePaths === undefined ? previous.writePaths : p.writePaths,cwd)};
+    const error = this.permissionError(config);
+    if (error) fail(error);
+    return config;
+  }
   dispatch(p, agent) {
     if (p.conversation !== undefined) {
       const current = this.currentConversation(p.conversation);
@@ -436,18 +612,17 @@ class Desk extends EventEmitter {
       if (current.parent?.id !== p.parentId || current.status !== 'ready')
         fail('无法确认当前对话，请从该对话重新打开右栏再派发。');
     }
-    const parent = this.parent(p.parentId),
-      prompt = content(p.prompt),
-      config = options(p, this.settings);
+    const parent = this.parent(p.parentId), prompt = content(p.prompt);
+    if (p.requireReview !== undefined && typeof p.requireReview !== 'boolean') fail('requireReview 必须为布尔值。');
     const id = randomUUID();
     const dependsOn = p.dependsOn === undefined ? [] : ids(p.dependsOn,'dependsOn');
     const contextIds = p.contextIds === undefined ? [] : ids(p.contextIds,'contextIds');
-    const fromTaskIds = p.fromTaskIds === undefined ? [] : ids(p.fromTaskIds,'fromTaskIds');
+    // 同一来源只能出现一次；动态依赖优先，尚未完成时也允许派单等待。
+    const fromTaskIds = p.fromTaskIds === undefined ? [] : ids(p.fromTaskIds,'fromTaskIds').filter(id => !dependsOn.includes(id));
     const publishKey = keyOf(p.publishKey);
     this.dependencies(parent.id,dependsOn,id);
     for (const id of contextIds) if (!this.store.context(parent.id,'id',id)) fail('当前父会话中没有这个协作资料。');
-    for (const taskId of fromTaskIds)
-      if (!succeeded(this.task({parentId:parent.id,taskId}))) fail('只可引用已完成任务的最终回复。');
+    const frozenRefs = this.freezeRefs(parent.id,fromTaskIds);
     const sharedContextEnabled = p.sharedContextEnabled ?? this.settings.sharedContextEnabled;
     // 没有关联项目的普通分析也能运行，但不能把插件目录或另一项目当作工作区。
     const roots = workspacePaths(parent.workspacePaths);
@@ -459,19 +634,16 @@ class Desk extends EventEmitter {
     if (!workdir) fs.mkdirSync(cwd, { recursive: true });
     if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory())
       fail('原项目目录已不可用；请在反重力重新打开该项目。');
-    if (agent && LEVELS.indexOf(config.permission) > LEVELS.indexOf(this.settings.permission))
-      fail('只有你可以在面板中提高默认访问权限。');
-    const { model, effort, permission } = config,
-      now = Date.now();
+    const config = this.turnConfig(p,agent,cwd), now = Date.now();
     const t = {
       id,
       parentId: parent.id,
       cwd,
       title: clean(p.title) || prompt.split(/\r?\n/)[0].slice(0, 70),
       prompt,
-      model,
-      effort,
-      permission,
+      ...config,
+      turnNumber:0,requireReview:p.requireReview ?? false,reviewStatus:'none',approvedTurnNumber:null,
+      completedOnce:false,deliverableTurn:null,frozenRefs,
       status: 'queued',
       createdAt: now,
       updatedAt: now,
@@ -486,7 +658,7 @@ class Desk extends EventEmitter {
       nextText: prompt,
       revision: 0,
     };
-    this.save(t, [line('user', '任务说明', prompt, now)], {}, () => this.tasks.set(t.id, t));
+    this.save(t, [{...line('user', '任务说明', prompt, now),turnNumber:1}], {}, () => this.tasks.set(t.id, t));
     this.schedule();
     return { taskId: t.id, ...this.view(t) };
   }
@@ -516,14 +688,19 @@ class Desk extends EventEmitter {
       .filter(t => t.status === 'queued').sort((a,b) => a.queuedAt-b.queuedAt)) {
       // 即使名额已满，也要处理无法继续的排队任务；阻塞项不进入 busy。
       const deps = (t.dependsOn || []).map(id => this.tasks.get(id));
-      const broken = deps.findIndex(d => d?.parentId !== t.parentId || (!succeeded(d) && BAD_DEPENDENCY.has(d.status)));
+      const broken = deps.findIndex(d => d?.parentId !== t.parentId || BAD_DEPENDENCY.has(d.status));
       if (broken !== -1) {
         const dep = deps[broken];
         this.cancelDependent(t,dep?.parentId === t.parentId ? dep : {title:t.dependsOn[broken],status:'任务不可用'});
         continue;
       }
-      if (deps.some(d => !succeeded(d)) || this.busy.size >= this.settings.maxConcurrent) continue;
-      const runId = {turnId:null};
+      const denied = this.permissionError(t);
+      if (denied) { this.finish(t,'failed',denied); continue; }
+      // 每轮锁定启动时解析的真实路径；等待问题仍在 busy 中，验收则不占锁。
+      // 跳过冲突项继续扫描，而不是让队首阻塞后面互不相干的任务。
+      const scope = effectiveScope(t);
+      if (this.blockers(t,scope).waitingReason) continue;
+      const runId = {turnId:null,scope};
       const prompt = t.nextText;
       let sharedContext;
       try { sharedContext = this.collaborationText(t); }
@@ -533,10 +710,11 @@ class Desk extends EventEmitter {
       const sharedContextEnabled = t.threadId ? t.sharedContextEnabled ?? false
         : t.sharedContextOverride ?? this.settings.sharedContextEnabled;
       this.save(t, [], {status:'running', startedAt:t.startedAt ?? now, turnStartedAt:now, finishedAt:null,
-        stopRequested:false,turnId:null,nextText:null,sharedContextEnabled}, () => {
+        stopRequested:false,turnId:null,turnNumber:t.turnNumber+1,nextText:null,sharedContextEnabled,
+        actualModel:null,actualEffort:null,actualServiceTier:null,actualPermission:null,approvalPolicy:null}, () => {
           this.runs.set(t.id,runId);
           this.busy.add(t.id);
-        });
+        },undefined,next => this.updateArtifact(next));
       this.run(t,runId,prompt,sharedContext).catch(err => {
         if (!this.closing && this.runs.get(t.id) === runId)
           this.finishFromCodex(t,t.stopRequested ? 'cancelled' : 'failed',String(err.message || err));
@@ -555,32 +733,47 @@ class Desk extends EventEmitter {
       threadId: t.threadId || undefined,
       cwd: t.cwd,
       model: t.model || undefined,
+      serviceTier: t.serviceTier || undefined,
       permission: t.permission,
       contextTool:t.sharedContextEnabled ? (tool,args) => this.contextTool(t,runId,tool,args) : undefined,
     });
     if (!current()) return;
     try {
-      this.save(t, [], {threadId:opened.threadId, actualModel:opened.model},
-        () => this.threads.set(opened.threadId, t.id));
+      const actual = {actualModel:opened.model ?? null,actualPermission:opened.actualPermission ?? null,
+        actualEffort:opened.reasoningEffort ?? null,actualServiceTier:opened.actualServiceTier ?? null,
+        approvalPolicy:opened.approvalPolicy ?? null};
+      this.save(t, [], {threadId:opened.threadId,...actual},
+        () => this.threads.set(opened.threadId, t.id),undefined,
+        next => this.updateArtifact(next,a => Object.assign(a,actual)));
     } catch (err) {
       await this.codex.releaseThread(opened.threadId);
       throw err;
     }
-    if (t.stopRequested) {
+    // open 可能等待很久。最后一次检查到 turn/start 之间不能再有 await。
+    // 不把服务端返回的更高权限当作用户授权，也不向已有活跃轮次叠加任务。
+    const denied = this.permissionError(t) || (opened.threadActive
+      ? 'Codex 会话仍有活跃轮次，未启动新一轮。'
+      : LEVELS.indexOf(opened.actualPermission) > LEVELS.indexOf(t.permission)
+        ? `Codex 实际权限「${opened.actualPermission}」高于请求「${t.permission}」，本轮未执行。` : null);
+    if (t.stopRequested || denied) {
       await this.codex.releaseThread(t.threadId);
-      if (current()) this.finish(t, 'cancelled', '已取消。');
+      if (current()) this.finish(t,t.stopRequested ? 'cancelled' : 'failed',t.stopRequested ? '已取消。' : denied);
       return;
     }
+    runId.turnRequested = true;
     const { turnId } = await this.codex.turn(t.threadId, prompt, {
       model: t.model || undefined,
       effort: t.effort || undefined,
+      // 恢复线程可能沿用上轮加速状态；仅在明确清除加速时补发一次标准档。
+      serviceTier: t.resetServiceTier ? 'default' : t.serviceTier || undefined,
+      permission:t.permission,cwd:t.cwd,
       sharedContext,
     });
     // turn/completed 可能先于 turn/start 的应答；不得让迟到的应答复活任务。
     if (!current() || this.pendingFinishes.has(t.id)) return;
     // 真实轮次已在跑，即使更新 turnId 未落盘也保留名额并补发停止。
     runId.turnId = turnId;
-    try { this.save(t,[],{lastEventAt:Date.now()}); }
+    try { this.save(t,[],{lastEventAt:Date.now()},undefined,undefined,next => this.updateArtifact(next)); }
     catch (err) { console.error('轮次 ID 未落盘：',err.message); }
     if (t.stopRequested) {
       try { await this.codex.interrupt(t.threadId, turnId); }
@@ -620,31 +813,52 @@ class Desk extends EventEmitter {
     const lines = this.buffered(t);
     if (lines.length) this.save(t, lines, {lastEventAt:this.streams.get(t.id).lastEventAt}, () => this.clearBuffer(t));
   }
+  // 在任务事务内发布。验收分支用保存点隔离资料写入，哪怕发布本身抛错也能
+  // 提交验收和失败原因；若外层任务写入/提交失败，资料仍会和验收一起回滚。
+  autoPublish(next) {
+    if (!next.publishKey) return;
+    const publish = () => {
+      const text = this.store.finalMessage(next.id);
+      if (!text) throw new ContextInputError('本轮没有可发布的最终回复。');
+      const tags = next.requireReview ? [`来源：第 ${next.turnNumber} 轮（主脑验收通过）`] : [];
+      return this.board.write(next.parentId,{key:next.publishKey,kind:'task_summary',
+        title:next.title,content:text,tags},next.id);
+    };
+    try {
+      next.publishStatus = next.requireReview ? this.store.tryPublish(publish) : {ok:true,id:publish().id};
+    } catch (err) {
+      // 普通任务沿用旧语义：只有资料校验错误可忽略，数据库故障交给完成重试。
+      if (!(err instanceof ContextInputError)) throw err;
+      next.publishStatus = {ok:false,error:err.message};
+    }
+    if (next.publishStatus.ok) next.publishStatus.turnNumber = next.turnNumber;
+    else this.store.putEvent(next.id,{...line('progress','自动发布未完成',next.publishStatus.error),turnNumber:next.turnNumber});
+  }
   finish(t, status, msg, at = Date.now()) {
     const lines = this.buffered(t);
     if (msg) lines.push(line(status === 'failed' ? 'error' : 'progress', status === 'failed' ? '执行失败' : '任务状态',msg,at));
-    const patch = {status,questions:[],stopRequested:false,finishedAt:at,
+    const pending = status === 'completed' && t.requireReview;
+    const delivered = status === 'completed' && !pending;
+    const patch = {status:pending ? 'review_pending' : status,questions:[],stopRequested:false,finishedAt:at,
+      reviewStatus:pending ? 'pending' : 'none',completedOnce:delivered,deliverableTurn:delivered ? t.turnNumber : null,
       lastEventAt:Math.max(at,this.streams.get(t.id)?.lastEventAt ?? 0)};
-    // 记住最近一次成功的回复。续聊开始后 finalMessage 只读新一轮，不能再当作依赖结果。
+    // 结束和停表发生在 Codex 完成时，而非主脑批准时。只有提交成功后才释放名额和写锁。
     this.save(t,lines,patch,() => {
       this.clearBuffer(t);
       this.pendingFinishes.delete(t.id);
       this.runs.delete(t.id);
       this.busy.delete(t.id);
-    },undefined,status === 'completed' ? next => {
-      const text = this.store.finalMessage(t.id);
-      next.completedOnce = true;
-      next.completedOutput = text;
-      if (!t.publishKey) return;
-      try {
-        if (!text) throw new ContextInputError('本轮没有可发布的最终回复。');
-        this.board.write(t.parentId,{key:t.publishKey,kind:'task_summary',title:t.title,content:text},t.id);
-      } catch (err) {
-        // 板满、无结果或凭据校验失败不改变任务结果，但把失败原因留在时间线上。
-        if (!(err instanceof ContextInputError)) throw err;
-        this.store.putEvent(t.id,line('progress','自动发布未完成',err.message));
-      }
-    } : undefined);
+    },undefined,next => {
+      // 排队中直接取消/被权限拦截不产生轮次，更不能覆盖上一轮证据。
+      if (ACTIVE.has(t.status)) this.updateArtifact(next,a => {
+        const final = this.store.finalMessageInfo(t.id);
+        a.finishedAt = at;
+        a.durationMs = t.turnStartedAt == null ? null : Math.max(0,at-t.turnStartedAt);
+        a.finalMessageEventId = final?.eventId ?? null;
+        a.finalMessageLength = final?.text.length ?? 0;
+      });
+      if (delivered) this.autoPublish(next);
+    });
     this.schedule();
   }
   // 完成通知不会重发；写盘失败就保留结果，重试成功后再释放名额。
@@ -687,8 +901,16 @@ class Desk extends EventEmitter {
       return;
     }
     const t = this.tasks.get(this.threads.get(e.threadId));
+    // 回显可能晚于完成通知；只按客户端 ID 和原轮次确认，不能修改下一轮状态。
+    if (t && e.type === 'steerConfirmed') {
+      const event = this.store.event(t.id,e.clientId);
+      if (event?.subtype === 'steer' && e.turnId === event.turnId) this.markSteer(t,event.id,'accepted');
+      return;
+    }
     if (!t || !ACTIVE.has(t.status) || this.pendingFinishes.has(t.id)) return;
-    const turnId = this.runs.get(t.id)?.turnId ?? t.turnId;
+    const run = this.runs.get(t.id);
+    if (!run?.turnRequested) return;
+    const turnId = run.turnId ?? t.turnId;
     if (e.turnId && turnId && e.turnId !== turnId) return;
     const at = e.at ?? Date.now();
     if (e.type === 'delta') {
@@ -704,20 +926,49 @@ class Desk extends EventEmitter {
         }, 150) };
         this.streams.set(t.id, s);
       }
-      const id = String(e.itemId);
+      const id = this.itemEventId(t,e.itemId);
       const part = s.parts.get(id) || {kind:e.kind || 'message',subtype:e.subtype,at,text:''};
       part.text += e.text;
       s.lastEventAt = Math.max(s.lastEventAt ?? 0,at);
       s.parts.set(id,part);
       return;
     }
-    if (e.type === 'done')
+    if (e.type === 'done') {
+      // 完成可能抢在 turn/start 的异步返回之前，仍要记录真实轮次 ID。
+      run.turnId ??= e.turnId;
       return this.finishFromCodex(
         t,
         t.stopRequested && e.status === 'interrupted' ? 'cancelled' : e.status,
         e.error,at,
       );
+    }
     this.flush(t);
+    if (e.type === 'diff') {
+      this.save(t,[],{lastEventAt:at},undefined,undefined,
+        next => this.updateArtifact(next,a => Object.assign(a,diffEvidence(e.diff))));
+      return;
+    }
+    if (e.type === 'settings') {
+      const patch = {};
+      for (const k of ['actualModel','actualEffort','actualServiceTier','actualPermission','approvalPolicy'])
+        if (e[k] !== undefined) patch[k] = e[k];
+      this.save(t,[],{lastEventAt:at,...patch},undefined,undefined,
+        next => this.updateArtifact(next,a => Object.assign(a,patch)));
+      return;
+    }
+    if (e.type === 'goal' || e.type === 'goalCleared') {
+      // 持久目标跟随线程，直到明确清除；新一轮从当前快照开始，之后只更新本轮
+      // 证据。用量/时长变化不加时间线行，只有新目标、状态切换和清除才留一条。
+      const goal = e.type === 'goal' ? e.goal : null;
+      if (!goal && !t.goal) return;
+      if (goal && t.goal && goal.updatedAt < t.goal.updatedAt) return;
+      const changed = !goal || goal.status !== t.goal?.status || goal.objective !== t.goal?.objective;
+      const events = changed ? [{...line('progress','持久目标',goal?.status ?? '已清除',at),
+        subtype:'goal',goalStatus:goal?.status ?? 'cleared'}] : [];
+      this.save(t,events,{lastEventAt:at,goal},undefined,undefined,
+        next => this.updateArtifact(next,a => { a.goal = goal; }));
+      return;
+    }
     if (e.type === 'usage') {
       this.save(t, [], {lastEventAt:at,context:{used:e.used,limit:e.window,total:e.total}});
       return;
@@ -728,29 +979,25 @@ class Desk extends EventEmitter {
       return;
     }
     if (e.type === 'item') {
-      const id = String(e.itemId),
+      const id = this.itemEventId(t,e.itemId),
         old = this.store.event(t.id, id);
       const end = e.completedAt ?? at;
       const running = ['started','running','inProgress'].includes(e.phase) || ['running','inProgress'].includes(e.status);
       const timed = running || (['tool','progress'].includes(e.kind) && e.phase === 'completed');
       const startedAt = old?.startedAt ?? (timed ? e.startedAt ?? old?.time
         ?? (running ? at : Number.isFinite(e.durationMs) ? end - e.durationMs : undefined) : undefined);
-      this.save(t, [
-        {
-          id,
-          kind: e.kind,
-          subtype: e.subtype ?? old?.subtype,
-          title: e.title,
-          text: e.text || old?.text || '',
-          phase: e.phase,
-          status: e.status,
-          // 首次运行时间不随增量刷新；完成才给时长，老事件的 time 字段仍保留。
-          startedAt,
-          durationMs:running && e.phase !== 'completed' ? undefined : e.durationMs ??
-            (e.phase === 'completed' && (startedAt ?? old?.time) != null ? Math.max(0,end-(startedAt ?? old.time)) : undefined),
-          time: old?.time ?? startedAt ?? at,
-        },
-      ],{lastEventAt:at});
+      const entry = {
+        id,kind:e.kind,subtype:e.subtype ?? old?.subtype,title:e.title,
+        text:e.text || old?.text || '',phase:e.phase,status:e.status,
+        // 首次运行时间不随增量刷新；完成才给时长，老事件的 time 字段仍保留。
+        startedAt,
+        durationMs:running && e.phase !== 'completed' ? undefined : e.durationMs ??
+          (e.phase === 'completed' && (startedAt ?? old?.time) != null ? Math.max(0,end-(startedAt ?? old.time)) : undefined),
+        time:old?.time ?? startedAt ?? at,
+      };
+      const tool = e.phase === 'completed' && ['commandExecution','fileChange'].includes(e.subtype);
+      this.save(t,[entry],{lastEventAt:at},undefined,undefined,
+        tool ? next => this.updateArtifact(next,a => recordTool(a,e,entry)) : undefined);
       return;
     }
     if (e.type === 'question') {
@@ -760,10 +1007,126 @@ class Desk extends EventEmitter {
       return;
     }
   }
+  // 原始 item ID 通常唯一。若对端在同一线程的后续轮复用 ID，不能覆盖旧轮的
+  // 最终回复或命令输出；同轮增量和完成事件继续使用同一个本地 ID。
+  itemEventId(t,itemId) {
+    const id = String(itemId);
+    if (t.turnNumber === 1) return id;
+    const run = this.runs.get(t.id);
+    run.itemIds ??= new Map();
+    if (!run.itemIds.has(id)) run.itemIds.set(id,this.store.eventSeq(t.id,id) ? randomUUID() : id);
+    return run.itemIds.get(id);
+  }
+  // 发送前落盘，发送后只改同一条事件。完成通知、回显和 RPC 回包三者没有固定
+  // 顺序，已由 clientId 证实的送达不能被迟到的超时降回 unknown。
+  markSteer(t,id,status) {
+    const event = this.store.event(t.id,id);
+    if (!event || event.subtype !== 'steer' || event.deliveryStatus === 'accepted') return event;
+    const patch = {sendingSteers:(t.sendingSteers || []).filter(key => key !== id)};
+    if (status === 'rejected') {
+      this.save(t,[],patch,undefined,id);
+      return;
+    }
+    event.deliveryStatus = status;
+    if (status === 'unknown') event.deliveryNote = '送达状态未知，未自动重发。';
+    else delete event.deliveryNote;
+    this.save(t,[event],patch);
+    return event;
+  }
+  async steer(p,agent) {
+    const t = this.task(p), turnId = this.runs.get(t.id)?.turnId ?? t.turnId;
+    if (!ACTIVE.has(t.status)) fail('仅运行中或等待答复的任务可实时纠偏。');
+    if (t.stopRequested || this.pendingFinishes.has(t.id)) fail('任务正在停止或收尾，不能再纠偏。');
+    if (!turnId) fail('任务仍在启动，尚无实际 turnId，请稍后再纠偏。');
+    if (p.turnId !== undefined && p.turnId !== turnId) fail('纠偏轮次已变更，请先查看最新任务。');
+    if (hasConfig(p)) fail('实时纠偏不能修改本轮配置。');
+    const text = content(p.text);
+    const event = {...line('user',agent ? '反重力纠偏' : '实时纠偏',text),
+      subtype:'steer',deliveryStatus:'sending',turnNumber:t.turnNumber,turnId};
+    this.save(t,[event],{sendingSteers:[...(t.sendingSteers || []),event.id]});
+    let status = 'accepted';
+    try {
+      await this.codex.steer(t.threadId,turnId,text,{clientUserMessageId:event.id});
+    } catch (err) {
+      if (err instanceof RpcResponseError) {
+        if (!this.closing) this.markSteer(t,event.id,'rejected');
+        throw err;
+      }
+      status = 'unknown';
+    }
+    // 关库后不再补写；若服务在发送途中退出，启动恢复会将 sending 转成 unknown。
+    if (this.closing) fail('服务正在关闭，纠偏送达状态未知，未自动重发。');
+    const saved = this.markSteer(t,event.id,status);
+    return {taskId:t.id,eventId:event.id,turnId,turnNumber:event.turnNumber,status:t.status,
+      deliveryStatus:saved.deliveryStatus,deliveryNote:saved.deliveryNote};
+  }
+  // 续聊和打回共用唯一的入队转换。所有配置先验证，尤其不能让非法权限请求撤销
+  // 已有的交付资格。计时只累加真实执行时段，排队及等待主脑验收的时间均不计入。
+  enqueueNext(t,p,agent,text,rejected = false) {
+    const config = this.turnConfig(p,agent,t.cwd,t);
+    // 区分“没有指定速度”和“主动从加速退回标准”。前者完全省略 RPC 字段；
+    // 后者仍将用户的 "" 存为请求值，但在排队、重启和启动前失败时保留一次重置意图。
+    const previousTier = t.actualServiceTier ?? t.serviceTier;
+    const resetServiceTier = !config.serviceTier && Boolean(t.resetServiceTier ||
+      (p.serviceTier === '' && t.threadId && previousTier && previousTier !== 'default'));
+    // 若失败后立刻续聊，先兑现已排队下游的取消，不能用新一轮掩盖旧的失败。
+    if (BAD_DEPENDENCY.has(t.status)) for (const child of this.tasks.values()) {
+      if (child.parentId === t.parentId && child.status === 'queued' && child.dependsOn?.includes(t.id))
+        this.cancelDependent(child,t);
+    }
+    const duration = t.turnStartedAt != null && t.finishedAt != null ? Math.max(0,t.finishedAt-t.turnStartedAt) : 0;
+    const entry = {...line('user','继续任务',text),turnNumber:t.turnNumber+1,
+      ...(rejected ? {subtype:'review_rejected',reviewFeedback:text,reviewedTurnNumber:t.turnNumber} : {})};
+    this.save(t,[entry],{...config,resetServiceTier,status:'queued',nextText:text,queuedAt:entry.time,finishedAt:null,
+      turnId:null,turnStartedAt:null,priorDurationMs:t.priorDurationMs+duration,
+      reviewStatus:rejected ? 'changes_requested' : 'none',approvedTurnNumber:null,
+      completedOnce:false,completedOutput:undefined,deliverableTurn:null,publishStatus:null,artifactSummary:null,
+      actualModel:null,actualEffort:null,actualServiceTier:null,actualPermission:null,approvalPolicy:null},
+      undefined,undefined,() => {
+        // 这里编辑的是旧轮，不是尚未启动的新轮。老任务第一次续聊时才补存可还原的
+        // 元信息和原回复引用；只读旧库和普通重启都不改历史行。
+        if (rejected) {
+          const a = this.store.turnArtifact(t.id,t.turnNumber) || newArtifact(t);
+          this.store.putTurnArtifact(t.id,t.turnNumber,{...a,status:'changes_requested',rejectedAt:entry.time,reviewFeedback:text});
+        } else if (t.turnNumber === 1 && !t.artifactSummary && (t.turnStartedAt != null || t.status === 'completed')
+            && this.store.turnArtifact(t.id,1) === undefined) {
+          const final = this.store.finalMessageInfo(t.id,1);
+          this.store.putTurnArtifact(t.id,1,{...newArtifact(t),legacy:true,
+            finalMessageEventId:final?.eventId ?? null,finalMessageLength:final?.text.length ?? 0});
+        }
+      });
+    this.schedule();
+  }
+  review(p,agent) {
+    if (!agent) fail('只有主脑可使用 codex_review 验收。');
+    const t = this.task(p);
+    if (t.status !== 'review_pending') fail('任务不在待验收状态，请先核对当前轮次。');
+    if (p.expectedTurnNumber !== undefined && p.expectedTurnNumber !== t.turnNumber)
+      fail(`验收轮次已过期，当前为第 ${t.turnNumber} 轮。`);
+    if (p.decision === 'reject') {
+      const feedback = typeof p.feedback === 'string' && p.feedback.trim() ? p.feedback : p.note;
+      if (typeof feedback !== 'string' || !feedback.trim()) fail('打回返工须提供 feedback 或 note。');
+      this.enqueueNext(t,p,agent,content(feedback),true);
+    } else if (p.decision === 'approve') {
+      if (hasConfig(p)) fail('验收通过不能修改配置；返工时可指定下一轮配置。');
+      const note = p.note === undefined || p.note === '' ? `第 ${t.turnNumber} 轮已验收通过。` : content(p.note);
+      const event = {...line('progress','主脑验收通过',note),subtype:'review_approved'};
+      // 乐观锁检查与写入之间没有异步窗口。事件、交付资格、验收标记和发布共用一次提交。
+      this.save(t,[event],{status:'completed',reviewStatus:'approved',approvedTurnNumber:t.turnNumber,
+        deliverableTurn:t.turnNumber,completedOnce:true},undefined,undefined,next => {
+        this.updateArtifact(next,a => Object.assign(a,{approvedAt:event.time,reviewNote:note}));
+        this.autoPublish(next);
+      });
+      this.schedule();
+    } else fail('验收决定必须为 approve 或 reject。');
+    return {taskId:t.id,...this.view(t)};
+  }
   async reply(p, agent) {
     const t = this.task(p),
       q = t.questions[0];
     if (this.finishing.has(t.id)) fail('上一条答复正在提交。');
+    if (t.status === 'review_pending') fail('本轮正在等待主脑验收，请使用 codex_review 批准或打回返工。');
+    if (t.status === 'waiting' && hasConfig(p)) fail('回答问题不能修改权限、模型、推理强度、速度档位或写范围；请在下一轮续聊时调整。');
     if (q) {
       if (p.requestId == null || String(p.requestId) !== String(q.requestId))
         fail('问题已变更，请查看最新问题再回复。');
@@ -788,21 +1151,49 @@ class Desk extends EventEmitter {
     } else {
       if (p.requestId != null) fail('这个问题已经处理。');
       if (!TERMINAL.has(t.status)) fail('请等待执行完成，或在 Codex 提问时回复。');
-      const text = content(p.text);
-      // 若失败后立刻续聊，先兑现已经排队的依赖取消；不能用新一轮掩盖旧的失败转换。
-      if (!succeeded(t) && BAD_DEPENDENCY.has(t.status)) for (const child of this.tasks.values()) {
-        if (child.parentId === t.parentId && child.status === 'queued' && child.dependsOn?.includes(t.id))
-          this.cancelDependent(child,t);
-      }
-      const duration = t.turnStartedAt != null && t.finishedAt != null ? Math.max(0,t.finishedAt-t.turnStartedAt) : 0;
-      // 旧库中已成功、尚未续聊的任务，在覆盖当前状态前补存成功结果。
-      const completed = t.status === 'completed' && !t.completedOnce
-        ? {completedOnce:true,completedOutput:this.store.finalMessage(t.id)} : {};
-      this.save(t, [line('user','继续任务',text)], {status:'queued',nextText:text,queuedAt:Date.now(),finishedAt:null,
-        turnStartedAt:null,priorDurationMs:(t.priorDurationMs ?? 0)+duration,...completed});
-      this.schedule();
+      this.enqueueNext(t,p,agent,content(p.text));
     }
     return this.view(t);
+  }
+  // 按需取一轮证据。默认只读当前轮，续聊排队/启动前被拦截时不把上轮当作本轮；
+  // 调用方仍可显式指定历史轮号。老任务缺证据表时只提供能从任务和时间线还原的信息。
+  inspect(p) {
+    const t = this.task(p), number = p.turnNumber ?? t.turnNumber;
+    if (!Number.isSafeInteger(number) || number < 1 || number > t.turnNumber ||
+        (p.turnNumber === undefined && t.turnStartedAt == null && t.status !== 'completed'))
+      fail('该轮任务尚未启动或轮次不存在。');
+    const stored = this.store.turnArtifact(t.id,number);
+    const legacy = stored?.legacy || (stored === undefined && number === 1 && !t.artifactSummary &&
+      number === t.turnNumber && (t.turnStartedAt != null || t.status === 'completed'));
+    if (!stored && !legacy) fail('未找到该轮证据，记录可能缺失或损坏。');
+    const a = stored || newArtifact(t);
+    // 轮次结束时已有引用，直接读事件，不扫描中间的长命令。运行中和旧库按轮回查。
+    const final = a.finalMessageEventId ? this.store.event(t.id,a.finalMessageEventId)
+      : this.store.finalMessageInfo(t.id,number);
+    const message = final?.text ?? '';
+    const messagePage = page(message,p.messageOffset,p.messageLimit);
+    let {diff,files,scopeDeviations,...metadata} = a;
+    if (p.pathFilter !== undefined) {
+      if (typeof p.pathFilter !== 'string' || !p.pathFilter.trim()) fail('pathFilter 必须是非空文件或目录路径。');
+      const roots = normalizeWritePaths([p.pathFilter],a.cwd);
+      const matches = file => findScopeDeviations([file],roots,a.cwd).length === 0;
+      files = files.filter(f => matches(f.path) || f.movePath && matches(f.movePath));
+      scopeDeviations = scopeDeviations.filter(matches);
+      if (p.includeDiff) diff = filterDiff(diff,matches);
+    }
+    const diffPage = p.includeDiff ? page(diff,p.diffOffset,p.diffLimit) : null;
+    return {taskId:t.id,...metadata,files,scopeDeviations,artifactSummary:artifactSummary(a),
+      // 历史轮次只从自己的证据取值。兼容旧版 requested* 字段，同时提供与 view
+      // 同名的展示字段，不能把当前轮的速度或目标补到历史轮次中。
+      model:a.requestedModel ?? '',effort:a.requestedEffort ?? '',serviceTier:a.requestedServiceTier ?? '',
+      actualModel:a.actualModel ?? null,actualEffort:a.actualEffort ?? null,actualServiceTier:a.actualServiceTier ?? null,
+      goal:a.goal ?? null,
+      status:number === t.turnNumber && ACTIVE.has(t.status) ? t.status : a.status,
+      finalMessageEventId:a.finalMessageEventId ?? final?.eventId ?? null,finalMessageLength:message.length,
+      finalMessage:messagePage.text,messageOffset:messagePage.offset,nextMessageOffset:messagePage.next,
+      ...(diffPage ? {diff:diffPage.text,diffOffset:diffPage.offset,nextDiffOffset:diffPage.next,diffLength:diff.length} : {}),
+      coverageNote:(legacy ? '旧版仅保留了时间线，没有逐轮采集证据。' : '') +
+        '证据来自 Codex 协议上报，shell 命令直接改盘未必触发 turn/diff/updated；重要任务请结合实际文件和 Git 独立核验。'};
   }
   async cancel(p) {
     const t = this.task(p);
@@ -841,7 +1232,7 @@ class Desk extends EventEmitter {
   discover(cwd, force = false) {
     const key = cwd || process.cwd(),
       old = this.caps.get(key);
-    if (old?.loading || (!force && Date.now() - (old?.at || 0) < 90000)) return old;
+    if (old && (old.loading || (!force && Date.now() - old.at < 90000))) return old;
     const entry = { at: Date.now(), loading: true, value: old?.value };
     this.caps.set(key, entry);
     entry.pending = (async () => {
@@ -857,6 +1248,18 @@ class Desk extends EventEmitter {
       return entry.value;
     })();
     return entry;
+  }
+  // 主脑只读查询与面板复用按目录缓存。首查要等目录加载完，force 也复用正在
+  // 进行的请求；不派单、不创建工作目录、不把临时登记的父会话写入历史。
+  async capabilities(p = {}) {
+    if (p.force !== undefined && typeof p.force !== 'boolean') fail('force 必须为布尔值。');
+    const parent = p.parentId === undefined ? null : this.parent(p.parentId);
+    const roots = workspacePaths(parent?.workspacePaths);
+    const cwd = parent?.cwd || (roots.length === 1 ? roots[0] : process.cwd());
+    const caps = await this.discover(cwd,p.force).pending;
+    // 某一类能力读取失败仍返回其他类别；配置不走目录缓存，总是返回当前默认值。
+    return {models:caps.models ?? [],settings:{...this.settings},skills:caps.skills ?? [],
+      plugins:caps.plugins ?? [],tools:caps.tools ?? [],errors:caps.errors ?? {},sandboxNotice:caps.sandboxNotice ?? null};
   }
   // 状态外层保留五小时/周字段，旧面板无需跟随新状态机一起升级。
   limitsView() { return {...this.quotaState.data,...this.quotaState}; }
@@ -941,7 +1344,7 @@ class Desk extends EventEmitter {
     const counts = scoped ? new Map([[scoped.id,this.store.contextCount(scoped.id)]]) : this.store.contextCounts();
     const describe = v => ({...parentView(v),
       ...this.projects.group(v,path.join(this.store.dir,'workspaces')), lastActivityAt:v.createdAt,contextCount:counts.get(v.id) || 0,
-      taskCount:0,runningCount:0,waitingCount:0,failedCount:0});
+      taskCount:0,runningCount:0,waitingCount:0,reviewCount:0,failedCount:0});
     const candidates = parentsInScope.map(describe);
     const byId = new Map(candidates.map(v => [v.id,v])), names = new Map();
     for (const t of tasks) {
@@ -949,7 +1352,9 @@ class Desk extends EventEmitter {
       if (!v) continue;
       v.lastActivityAt = v.taskCount ? Math.max(v.lastActivityAt,activity(t)) : activity(t);
       v.taskCount++;
-      if (['running','waiting','failed'].includes(t.status)) v[t.status+'Count']++;
+      // 待主脑验收已释放执行槽，不与等待答复或运行中重复计数。
+      if (t.status === 'review_pending') v.reviewCount++;
+      else if (['running','waiting','failed'].includes(t.status)) v[t.status+'Count']++;
     }
     const parents = candidates.filter(v => v.taskCount > 0 || v.contextCount > 0);
     for (const v of parents.filter(v => v.projectKey.startsWith('cwd:'))) {
@@ -989,7 +1394,7 @@ class Desk extends EventEmitter {
     this.store.save('uiLocale',{locale});
   }
   waitView(t,detail=false) {
-    const final = t.status === 'completed' ? this.store.finalMessage(t.id) : '';
+    const final = isDeliverable(t) || t.status === 'review_pending' ? this.store.finalMessage(t.id) : '';
     const text = (final || t.summary || '').trim().replace(/\s+/g,' ');
     return {...this.view(t,detail),waitSummary:text.length > 480 ? text.slice(0,479)+'…' : text};
   }
@@ -1069,11 +1474,17 @@ class Desk extends EventEmitter {
         return {deleted};
       }
       case 'syncTitles': return this.syncTitles(p);
+      case 'capabilities': return this.capabilities(p);
       case 'healthCheck': return this.healthCheck(p);
       case 'reconnectCodex': return this.reconnectCodex(p);
       case 'reply':
       case 'agentReply':
         return this.reply(p, action === 'agentReply');
+      case 'steer':
+      case 'agentSteer':
+        return this.steer(p,action === 'agentSteer');
+      case 'agentReview': return this.review(p,true);
+      case 'inspect': return this.inspect(p);
       case 'cancel':
         return this.cancel(p);
       case 'cancelBatch':
@@ -1142,4 +1553,4 @@ class Desk extends EventEmitter {
     return this.shutdown;
   }
 }
-module.exports = { Desk };
+module.exports = { Desk, isDeliverable };

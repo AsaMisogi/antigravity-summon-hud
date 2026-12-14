@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { CodexClient } = require('../src/codex.cjs');
+const { CodexClient, RpcResponseError, sandboxPolicyFor, approvalPolicyFor } = require('../src/codex.cjs');
 
 // 使用真实协议形状但不启动模型，覆盖最容易串线的地方：两个方向的请求编号、
 // 问题归属、答复数据形状、断线和用户配置。在线运行单列在 codex-live.cjs。
@@ -181,6 +181,183 @@ test('续聊等待退订结束；仅首次注册反问工具，权限与强度�
   assert.equal(calls.at(-1).p.sandbox,'read-only');
   assert.equal(calls.at(-1).p.dynamicTools,undefined);
   await assert.rejects(client.open({cwd:'.',permission:'bad'}),/权限/);
+});
+
+test('turn/steer 只发送规定参数；同文不推断确认，仅 clientId 回显可确认，明确拒绝可辨识',async () => {
+  const {client,output,events,server} = wire();
+  for (const args of [['a',null,'改'],['x','t','改'],['a','t',' ']]) await assert.rejects(client.steer(...args));
+  assert.equal(output.length,0);
+  const send = client.steer('a','t','  调整范围\n',{clientUserMessageId:'event-1'});
+  assert.deepEqual(output[0],{id:1,method:'turn/steer',params:{threadId:'a',expectedTurnId:'t',
+    clientUserMessageId:'event-1',input:[{type:'text',text:'  调整范围\n',text_elements:[]}]}});
+  const item = {id:'u',type:'userMessage',clientId:'event-1'}, msg = {threadId:'a',turnId:'t',item};
+  server('item/started',msg);
+  server('item/completed',{...msg,item:{...item,clientId:null}});
+  server('item/completed',msg);
+  assert.deepEqual(events.map(e => [e.type,e.clientId,e.turnId]),[['steerConfirmed','event-1','t']]);
+  client._receive({id:1,result:{turnId:'t'}});
+  await send;
+  const rejected = client.steer('a','stale','错轮');
+  client._receive({id:2,error:{message:'expectedTurnId mismatch'}});
+  await assert.rejects(rejected,RpcResponseError);
+  assert.equal(client.owned.has('a'),true);
+});
+
+test('纠偏超时早于 IPC 断开，不重发、不退订；后续 clientId 仍可确认',async ctx => {
+  const {client,output,events,server} = wire();
+  ctx.mock.timers.enable({apis:['setTimeout']});
+  const result = client.steer('a','t','纠偏',{clientUserMessageId:'id'});
+  ctx.mock.timers.tick(20000);
+  await assert.rejects(result,{code:'ETIMEDOUT'});
+  ctx.mock.timers.tick(90000);
+  assert.equal(output.length,1);
+  server('item/completed',{threadId:'a',turnId:'t',item:{type:'userMessage',id:'item',clientId:'id'}});
+  assert.equal(events[0].type,'steerConfirmed');
+});
+
+test('open 返回真实配置与活跃状态；turn/start 在同线程切换三种沙箱且不改变原始输入',async () => {
+  const {client,server} = wire(), calls = [];
+  client.connect = async () => {};
+  client._rpc = async (method,params) => {
+    calls.push({method,params});
+    return {thread:{id:'a',status:{type:method === 'thread/start' ? 'active' : 'idle'}},model:'actual',
+      sandbox:{type:'readOnly'},approvalPolicy:'never',reasoningEffort:'medium'};
+  };
+  const cwd = process.cwd();
+  assert.deepEqual(await client.open({cwd,model:'wanted',permission:'workspace-write'}),{
+    threadId:'a',model:'actual',actualPermission:'read-only',approvalPolicy:'never',reasoningEffort:'medium',
+    actualServiceTier:null,threadActive:true});
+  assert.equal(calls[0].params.approvalPolicy,'on-request');
+  assert.equal((await client.open({threadId:'a',cwd})).threadActive,false);
+  for (const [permission,sandboxPolicy,approvalPolicy] of [
+    ['danger-full-access',{type:'dangerFullAccess'},'never'],
+    ['workspace-write',{type:'workspaceWrite',writableRoots:[cwd],networkAccess:false,
+      excludeTmpdirEnvVar:false,excludeSlashTmp:false},'on-request'],
+    ['read-only',{type:'readOnly',networkAccess:false},'never'],
+  ]) {
+    const sent = client.turn('a','原文',{permission,cwd,model:'m',effort:'high'});
+    const {method,params} = calls.at(-1);
+    assert.equal(method,'turn/start');
+    assert.deepEqual([params.sandboxPolicy,params.approvalPolicy,params.model,params.effort,params.input[0].text],
+      [sandboxPolicy,approvalPolicy,'m','high','原文']);
+    assert.match(params.additionalContext['antigravity-summon:workflow'].value,/architecture.*scope.*summon_ask_parent/);
+    server('turn/started',{threadId:'a',turn:{id:permission}});
+    await sent;
+  }
+  assert.deepEqual(sandboxPolicyFor('workspace-write').writableRoots,[]);
+  assert.throws(() => approvalPolicyFor('bad'),/权限/);
+  await assert.rejects(client.turn('a','不应启动',{permission:'invalid'}),/权限/);
+  assert.equal(client.starting.size,0);
+});
+
+test('能力目录按服务端顺序保留完整模型信息、动态推理强度与速度档位，兼容无新字段的旧模型',async () => {
+  const {client} = wire(), cwd = process.cwd();
+  client.connect = async () => {};
+  const efforts = ['low','medium','high','xhigh','max','ultra','persistent','future-effort'];
+  const tiers = [{id:'priority',name:'Fast',description:'速度优先'},{id:'ultrafast',name:'Ultra Fast',description:'按需启用'}];
+  const model = {id:'catalog-id',model:'gpt-6.3-astra',displayName:'GPT-6.3-Astra',isDefault:true,
+    description:'模型说明',defaultReasoningEffort:'medium',defaultServiceTier:'default',
+    supportedReasoningEfforts:efforts.map(reasoningEffort => ({reasoningEffort,description:'说明：'+reasoningEffort})),
+    additionalSpeedTiers:['priority'],serviceTiers:tiers};
+  client._rpc = async (method,p) => {
+    if (method === 'model/list') return p.cursor === 'more'
+      ? {data:[{model:'older',displayName:'旧模型'}]} : {data:[model,{hidden:true,model:'hidden'}],nextCursor:'more'};
+    if (method === 'skills/list') {
+      assert.deepEqual(p.cwds,[cwd]);
+      return {data:[{skills:[{name:'开发',enabled:true}]}]};
+    }
+    if (method === 'plugin/list') throw Error('插件不可用');
+    return {data:[{name:'local',tools:{read:{}}}]};
+  };
+  const caps = await client.capabilities(cwd);
+  assert.deepEqual(caps.models,[{
+    id:model.model,name:model.displayName,description:'模型说明',isDefault:true,defaultEffort:'medium',efforts,
+    effortDetails:efforts.map(value => ({value,description:'说明：'+value})),
+    defaultServiceTier:'default',serviceTiers:tiers,additionalSpeedTiers:['priority'],
+  },{id:'older',name:'旧模型',description:'',isDefault:false,defaultEffort:null,efforts:[],effortDetails:[],
+    defaultServiceTier:null,serviceTiers:[],additionalSpeedTiers:[]}]);
+  assert.deepEqual([caps.skills,caps.plugins,caps.tools,caps.errors],[['开发'],[],['local/read'],{plugins:'插件不可用'}]);
+});
+
+test('速度与推理强度互不绑定：默认字段缺席，显式档位在新建、恢复与开轮均原样传递',async () => {
+  const {client,server} = wire(), calls = [];
+  client.connect = async () => {};
+  client._rpc = async (method,params) => {
+    calls.push({method,params});
+    return {thread:{id:'a'},model:'m',serviceTier:'reported-tier'};
+  };
+  for (const [serviceTier,effort] of [[undefined,'persistent'],['','ultra'],['priority','max'],
+    ['ultrafast','persistent'],['default','future-effort'],['new-tier',undefined]]) {
+    for (const threadId of [undefined,'a']) {
+      const opened = await client.open({threadId,serviceTier,cwd:process.cwd()});
+      assert.equal(opened.actualServiceTier,'reported-tier');
+      const started = client.turn('a','测试',{serviceTier,effort});
+      server('turn/started',{threadId:'a',turn:{id:'t'}});
+      await started;
+      const [open,turn] = calls.slice(-2);
+      assert.deepEqual([open.method,turn.method],[threadId ? 'thread/resume' : 'thread/start','turn/start']);
+      assert.equal(turn.params.effort,effort);
+      for (const {params} of [open,turn]) {
+        assert.equal(Object.hasOwn(params,'serviceTier'),Boolean(serviceTier));
+        assert.equal(params.serviceTier,serviceTier || undefined);
+        assert.equal(Object.hasOwn(params,'serviceTierForTurn'),false);
+      }
+    }
+  }
+});
+
+test('实际档位区分缺失和清空；持久目标允许空轮号和空预算，拒绝串线程或损坏帧',() => {
+  const {client,server,events} = wire(), diagnostics = [];
+  client.on('diagnostic',s => diagnostics.push(s));
+  for (const threadSettings of [{effort:'persistent',serviceTier:'priority'},{model:'new'},{serviceTier:null}])
+    server('thread/settings/updated',{threadId:'a',threadSettings});
+  assert.equal(events[0].actualEffort,'persistent');
+  assert.equal(events[0].actualServiceTier,'priority');
+  assert.equal(Object.hasOwn(events[1],'actualServiceTier'),false);
+  assert.equal(events[2].actualServiceTier,null);
+  const goal = {threadId:'a',objective:'持续核对',status:'active',tokenBudget:null,tokensUsed:0,
+    timeUsedSeconds:0,createdAt:100,updatedAt:102};
+  const update = (threadId,turnId,goal) => server('thread/goal/updated',{threadId,turnId,goal});
+  update('a',null,goal);
+  update('a','t',{...goal,tokensUsed:21,tokenBudget:40});
+  update('other','t',goal);
+  update('b','t',goal);
+  update('a','t',{...goal,tokensUsed:'unknown'});
+  server('thread/goal/cleared',{threadId:'other'});
+  server('thread/goal/cleared',{threadId:'a'});
+  assert.equal(diagnostics.length,2);
+  assert.deepEqual(events.slice(3).map(e => [e.type,e.threadId]),[['goal','a'],['goal','a'],['goalCleared','a']]);
+  assert.deepEqual(events[3].goal,goal);
+  assert.equal(events[4].turnId,'t');
+  assert.equal(events[4].goal.tokenBudget,40);
+});
+
+test('协议证据投影保留真实设置、重路由、空 diff、退出码与移动目标，不重复携带单文件 diff',() => {
+  const {client,server,events} = wire(), p = {threadId:'a',turnId:'tx'}, diag = [];
+  client.on('diagnostic',s => diag.push(s));
+  server('thread/settings/updated',{threadId:'a',threadSettings:{effort:'high',model:'m',
+    sandboxPolicy:{type:'workspaceWrite'},approvalPolicy:'on-request'}});
+  server('model/rerouted',{...p,fromModel:'m',toModel:'m2'});
+  server('turn/diff/updated',{...p,diff:''});
+  server('turn/diff/updated',{...p,diff:'累计'});
+  server('turn/diff/updated',{...p,diff:42});
+  server('turn/diff/updated',{...p,threadId:'other',diff:'不能串线'});
+  assert.equal(diag.length,1);
+  const [settings,reroute] = events;
+  assert.deepEqual([settings.actualModel,settings.actualEffort,settings.actualPermission,settings.approvalPolicy,
+    reroute.actualModel,reroute.turnId],['m','high','workspace-write','on-request','m2','tx']);
+  assert.deepEqual(events.slice(2).map(e => [e.type,e.turnId,e.diff]),[['diff','tx',''],['diff','tx','累计']]);
+  for (const [exitCode,aggregatedOutput] of [[null,null],[0,''],[7,'失败']]) {
+    const cmd = {id:'c',type:'commandExecution',command:'fixture',source:'unifiedExecStartup',cwd:'dir',
+      status:'completed',durationMs:0,exitCode,aggregatedOutput};
+    server('item/completed',{...p,item:cmd});
+    for (const k of ['command','cwd','source','exitCode','aggregatedOutput','durationMs','status'])
+      assert.equal(events.at(-1)[k],cmd[k]);
+  }
+  server('item/completed',{...p,item:{id:'f',type:'fileChange',status:'declined',changes:[
+    {path:'old',kind:{type:'update',move_path:'new'},diff:'省略'},{path:'gone',kind:{type:'delete'}}]}});
+  assert.equal(events.at(-1).status,'declined');
+  assert.deepEqual(events.at(-1).changes,[{path:'old',kind:'update',movePath:'new'},{path:'gone',kind:'delete',movePath:null}]);
 });
 
 test('turn/start 明确拒绝会退订该线程，不影响其他线程', async () => {

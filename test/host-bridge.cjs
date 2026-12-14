@@ -165,6 +165,62 @@ test('新版派单、等待和资料工具已在 MCP 清单公开，面板白名
   assert.deepEqual(wait.anyOf.map(x=>x.required),[['taskId'],['taskIds']]);
   assert.deepEqual(Object.keys(schemas).sort(),Object.keys(tools).sort());
 });
+// 走真实 Hook 签名与 MCP 调度，覆盖新工具的回执边界和返工等待命令。
+test('能力、纠偏、证据原样返回；验收绑定父会话，仅返工返回后台命令',async t=>{
+  const dir=tmp(t),calls=[];
+  const raw={capabilities:{models:[{id:'m',efforts:['persistent']}],settings:{serviceTier:''}},
+    agentSteer:{deliveryStatus:'unknown',eventId:'e'},inspect:{files:[],diff:'<raw>',nextDiffOffset:42}};
+  const {invoke}=createServer({dir,call:async(a,p)=>{
+    calls.push([a,p]);
+    if(a==='agentReview')return {taskId:'t',status:p.decision==='approve'?'completed':'queued',publishStatus:{ok:false,error:'原因'}};
+    return raw[a];
+  }});
+  const change={permission:'read-only',model:'m',effort:'persistent',serviceTier:'ultrafast',writePaths:['ui']};
+  const signed=async(name,action,args)=>{
+    const schema=toolDefs.find(d=>d.name===name).inputSchema;
+    assert.equal(schema.additionalProperties,false);
+    for(const key of Object.keys(args))assert.ok(schema.properties[key],key);
+    const {overwrite}=await handle(pre(direct(name),args),{dir});
+    const result=JSON.parse((await invoke(name,{...args,...overwrite})).content[0].text);
+    const [[reg,binding],actual]=calls.splice(0);
+    assert.equal(reg,'registerParent');assert.equal(binding.id,id);
+    if(action==='capabilities')assert.equal(binding.writes,false);
+    assert.deepEqual(actual,[action,{...args,parentId:id}]);
+    return result;
+  };
+  assert.deepEqual(await signed('codex_capabilities','capabilities',{force:true}),raw.capabilities);
+  assert.deepEqual(await signed('codex_steer','agentSteer',{taskId:'t',turnId:'r',text:'纠偏'}),raw.agentSteer);
+  assert.deepEqual(await signed('codex_inspect','inspect',{taskId:'t',turnNumber:2,pathFilter:'a',includeDiff:true,
+    diffOffset:3,diffLimit:10,messageOffset:1,messageLimit:2}),raw.inspect);
+  const review={taskId:'t',expectedTurnNumber:2};
+  const ok=await signed('codex_review','agentReview',{...review,decision:'approve',note:'通过'});
+  assert.equal(ok.watchCommand,undefined);assert.equal(ok.publishStatus.error,'原因');
+  const retry=await signed('codex_review','agentReview',{...review,decision:'reject',feedback:'修复',...change});
+  assert.ok(retry.watchCommand.endsWith('--task t --parent '+id));
+  for(const name of ['codex_dispatch','codex_reply']){
+    const schema=toolDefs.find(d=>d.name===name).inputSchema;
+    for(const key of Object.keys(change))assert.ok(schema.properties[key]);
+    if(name==='codex_dispatch')assert.equal(schema.properties.requireReview.type,'boolean');
+  }
+  for(const tool of toolDefs)assert.equal(require('../host/plugin/mcp_config.json').mcpServers.desk.tools[tool.name].eager,true);
+});
+
+test('默认报告只看本轮，纠偏不分轮；失败不借用旧结果，历史仍可显式读',()=>{
+  const meta={model:'m',actualModel:'a',effort:'max',actualEffort:'ultra',serviceTier:'',actualServiceTier:'priority',
+    goal:{tokenBudget:null},permission:'read-only',actualPermission:null,turnNumber:2,requireReview:true,reviewStatus:'pending',
+    approvedTurnNumber:null,deliverableTurn:null,cwd:'p',writePaths:[],waitingReason:null,blockedByTaskIds:[],
+    artifactSummary:{commandCount:2},publishStatus:null};
+  const events=[{id:'old',kind:'message',text:'旧结果'},{kind:'user',title:'继续任务',subtype:'review_rejected'},
+    {kind:'error',text:'新失败'}];
+  const t={id:'t',...meta,events};
+  const r=report(t,{});
+  assert.deepEqual(r.events,[events.at(-1)]);
+  for(const [key,value] of Object.entries(meta))assert.deepEqual(r[key],value);
+  assert.equal(report(t,{eventId:'old'}).text,'旧结果');
+  events.push({id:'new',kind:'message',text:'新消息'},{kind:'user',title:'实时纠偏',subtype:'steer'},...Array(11).fill({kind:'tool'}));
+  assert.equal(report(t,{}).events[0].id,'new');
+});
+
 test('长 Codex 结果可按事件续读，不仅保留首段',()=>{
   const all='候'.repeat(22000);const task={id:'t',events:[{id:'e',kind:'message',text:all}]};
   const brief=report(task,{});const page=report(task,brief.events[0].moreText);

@@ -6,9 +6,10 @@ const { EventEmitter } = require('node:events');
 const { mkdtempSync, rmSync } = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { Desk } = require('../src/desk.cjs');
+const { Desk, isDeliverable } = require('../src/desk.cjs');
 const { Store } = require('../src/store.cjs');
-const { CodexClient } = require('../src/codex.cjs');
+const { CodexClient, RpcResponseError } = require('../src/codex.cjs');
+const { normalizeWritePaths } = require('../src/scope.cjs');
 
 const pump = () => new Promise((resolve) => setImmediate(resolve));
 function deferred() {
@@ -26,6 +27,13 @@ class Wire extends EventEmitter {
   turns = [];
   answers = [];
   stops = [];
+  steers = [];
+  released = [];
+  async steer(threadId,turnId,text,options) {
+    this.steers.push({threadId,turnId,text,options});
+    if (this.holdSteer) await this.holdSteer.promise;
+  }
+  async releaseThread(id) { this.released.push(id); }
   async connect() {}
   async open(args) {
     this.opened.push(args);
@@ -95,6 +103,687 @@ function harness(ctx, {makeWire = () => new Wire(),...options} = {}) {
     },
   };
 }
+
+// 先写 sending 再送管道；主动控制回包顺序，验证任何迟到的回执都不新建一轮。
+test('实时纠偏有真实轮次门槛；运行和等待中可发，不解决待审批项目、不截断回复',async ctx => {
+  const h = harness(ctx); await h.setup(1,'p','other');
+  h.wire.holdStart = deferred();
+  const taskId = await h.dispatch('p','工作'), p = {taskId,parentId:'p',text:'  保留原文\n'};
+  await assert.rejects(h.call('steer',p),/运行中/);
+  await pump();
+  await assert.rejects(h.call('agentSteer',p),/turnId/);
+  h.wire.holdStart.resolve(); await pump();
+  const turn = h.wire.turns[0];
+  await assert.rejects(h.call('steer',{...p,turnId:'过期'}),/轮次/);
+  await assert.rejects(h.call('agentSteer',{...p,parentId:'other'}),/当前父会话/);
+  h.wire.event(turn,{type:'item',itemId:'m',kind:'message',text:'最后结论'});
+  h.wire.holdSteer = deferred();
+  const sending = h.call('agentSteer',p);
+  const entry = (await h.get(taskId)).events.at(-1);
+  assert.deepEqual([entry.title,entry.subtype,entry.turnNumber,entry.deliveryStatus],['反重力纠偏','steer',1,'sending']);
+  assert.deepEqual(h.wire.steers,[{threadId:turn.threadId,turnId:turn.turnId,text:p.text,options:{clientUserMessageId:entry.id}}]);
+  h.wire.holdSteer.resolve();
+  assert.equal((await sending).deliveryStatus,'accepted');
+  h.wire.event(turn,{type:'question',kind:'approval',requestId:'q',text:'需要人工确认'});
+  const result = await h.call('steer',p);
+  const waiting = await h.get(taskId);
+  assert.deepEqual([result.status,waiting.pending.requestId,waiting.events.at(-1).title],['waiting','q','实时纠偏']);
+  assert.equal(h.wire.answers.length,0);
+  assert.equal(h.desk.store.finalMessage(taskId),'最后结论');
+  await h.call('cancel',p);
+  await assert.rejects(h.call('agentSteer',p),/停止/);
+  h.wire.event(turn,{type:'done',status:'interrupted'});
+  await assert.rejects(h.call('steer',p),/运行中/);
+  assert.equal(h.wire.steers.length,2);
+});
+
+test('纠偏 RPC 拒绝只撤销该条；超时不重发，迟到或抢先的 clientId 回显只确认原事件',async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  const taskId = await h.dispatch('p','初始'), p = {taskId,text:'同文纠偏'}; await pump();
+  const turn = h.wire.turns[0];
+  const send = () => {
+    h.wire.holdSteer = deferred();
+    return h.call('steer',p);
+  };
+  const rejected = send();
+  h.wire.event(turn,{type:'item',kind:'message',itemId:'m',text:'并发写入'});
+  h.wire.holdSteer.reject(new RpcResponseError('拒绝：过期轮次'));
+  await assert.rejects(rejected,/过期轮次/);
+  assert.deepEqual((await h.get(taskId)).events.map(e => e.text),['初始','并发写入']);
+  const timeout = send();
+  h.wire.holdSteer.reject(Object.assign(Error('超时'),{code:'ETIMEDOUT'}));
+  const unknown = await timeout;
+  assert.equal(unknown.deliveryStatus,'unknown');
+  assert.match(unknown.deliveryNote,/未自动重发/);
+  h.wire.event(turn,{type:'steerConfirmed',clientId:unknown.eventId,turnId:'旧轮次'});
+  assert.equal(h.desk.store.event(taskId,unknown.eventId).deliveryStatus,'unknown');
+  h.wire.event(turn,{type:'steerConfirmed',clientId:unknown.eventId});
+  const early = send(), clientId = h.wire.steers.at(-1).options.clientUserMessageId;
+  h.wire.event(turn,{type:'steerConfirmed',clientId});
+  h.wire.holdSteer.reject(Error('管道断开'));
+  assert.equal((await early).deliveryStatus,'accepted');
+  const last = send();
+  h.wire.event(turn,{type:'done',status:'completed'});
+  h.wire.holdSteer.resolve();
+  assert.equal((await last).deliveryStatus,'accepted');
+  const end = await h.get(taskId);
+  assert.equal(end.status,'completed');
+  assert.deepEqual(end.events.filter(e => e.subtype === 'steer').map(e => e.deliveryStatus),Array(3).fill('accepted'));
+  assert.equal(h.wire.steers.length,4);
+});
+
+test('纠偏期间管道断开，或关库后遗留 sending，恢复为未知且不重放',async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  const taskId = await h.dispatch('p','初始'); await pump();
+  h.wire.holdSteer = deferred();
+  const first = h.call('agentSteer',{taskId,text:'丢回包'});
+  h.wire.emit('event',{type:'disconnect',error:'断线'});
+  h.wire.holdSteer.reject(Error('断线'));
+  assert.equal((await first).deliveryStatus,'unknown');
+  assert.equal((await h.get(taskId)).status,'interrupted');
+  await h.call('reply',{taskId,text:'续聊'}); await pump();
+  const gate = h.wire.holdSteer = deferred();
+  const second = h.call('steer',{taskId,text:'关机'});
+  await h.restart(); gate.reject(Error('断线'));
+  await assert.rejects(second,/送达状态未知/);
+  await pump();
+  assert.equal(h.wire.steers.length,0);
+  assert.deepEqual((await h.get(taskId)).events.filter(e => e.subtype === 'steer').map(e => e.deliveryStatus),['unknown','unknown']);
+});
+
+test('仅终态续聊可改配置，按轮复检权限；本人面板显式选择不传给下一轮',async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  const taskId = await h.dispatch('p','先分析'), p = {taskId,parentId:'p',text:'执行'}; await pump();
+  const first = h.wire.turns[0];
+  h.wire.event(first,{type:'question',kind:'question',requestId:'q',text:'继续吗？'});
+  for (const extra of [{permission:'read-only'},{model:'m'},{effort:'high'},{writePaths:[]}])
+    await assert.rejects(h.call('agentReply',{...p,...extra,requestId:'q'}),/回答问题不能/);
+  assert.equal(h.wire.answers.length,0);
+  await h.call('agentReply',{...p,requestId:'q'});
+  h.wire.event(first,{type:'done',status:'completed'});
+  const before = await h.get(taskId);
+  await assert.rejects(h.call('agentReply',{...p,permission:'danger-full-access'}),/上限/);
+  for (const extra of [{model:10},{effort:false},{permission:'bad'},{writePaths:['']}])
+    await assert.rejects(h.call('agentReply',{...p,...extra}));
+  assert.deepEqual(await h.get(taskId),before);
+  await h.call('settings',{permission:'danger-full-access'});
+  await h.call('agentReply',{...p,model:'m2',effort:'high',permission:'danger-full-access',writePaths:['src']});
+  await pump();
+  const second = h.wire.turns[1];
+  assert.deepEqual([second.threadId,second.options.permission,second.options.cwd,second.options.model,second.options.effort],
+    [first.threadId,'danger-full-access',h.dir,'m2','high']);
+  assert.deepEqual((await h.get(taskId)).writePaths,normalizeWritePaths(['src'],h.dir));
+  h.wire.event(second,{type:'done',status:'completed'});
+  await h.call('settings',{permission:'read-only'});
+  await assert.rejects(h.call('agentReply',p),/上限/);
+  await h.call('agentReply',{...p,permission:'read-only',writePaths:[]}); await pump();
+  assert.equal(h.wire.turns[2].options.permission,'read-only');
+  h.wire.event(h.wire.turns[2],{type:'done',status:'completed'});
+  await h.call('reply',{...p,permission:'workspace-write'}); await pump();
+  assert.equal(h.wire.turns[3].options.permission,'workspace-write');
+  h.wire.event(h.wire.turns[3],{type:'done',status:'completed'});
+  await assert.rejects(h.call('agentReply',p),/上限/);
+  await assert.rejects(h.call('reply',p),/上限/);
+  const manual = await h.call('dispatch',{parentId:'p',prompt:'本人明确选择',permission:'danger-full-access'});
+  await pump();
+  assert.equal((await h.get(manual.id)).status,'running');
+});
+
+test('全局权限在排队中调低，出队明确失败，不启动线程，也不污染旧轮证据',async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  const taskId = await h.dispatch('p','初始'); await pump();
+  h.wire.event(h.wire.turns[0],{type:'done',status:'completed'});
+  await h.dispatch('p','占槽'); await pump();
+  await h.call('settings',{permission:'danger-full-access'});
+  await h.call('agentReply',{taskId,text:'改代码',permission:'workspace-write'});
+  const queued = await h.dispatch('p','未开线程');
+  assert.equal((await h.get(queued)).waitingReason,'concurrency');
+  await h.call('settings',{permission:'read-only'}); await pump();
+  for (const id of [taskId,queued]) {
+    const task = await h.get(id);
+    assert.equal(task.status,'failed');
+    assert.match(task.events.at(-1).text,/上限.*read-only.*本轮未执行/);
+  }
+  assert.equal(h.wire.opened.length,2);
+  assert.equal(h.desk.store.turnArtifact(taskId,1).status,'completed');
+  assert.equal((await h.get(queued)).turnNumber,0);
+});
+
+test('open 在途降权、实际权限更高或已有活跃轮次，均退订且不发 turn/start',async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  for (const [key,actual,reason] of [
+    ['limit',{actualPermission:'workspace-write'},/上限/],
+    ['mismatch',{actualPermission:'danger-full-access'},/实际权限/],
+    ['active',{threadActive:true},/活跃轮次/],
+  ]) {
+    await h.call('settings',{permission:'workspace-write'});
+    const gate = deferred();
+    h.wire.open = () => gate.promise;
+    const id = await h.dispatch('p',key); await pump();
+    if (key === 'limit') await h.call('settings',{permission:'read-only'});
+    gate.resolve({threadId:key,model:'test',...actual}); await pump();
+    const task = await h.get(id);
+    assert.equal(task.status,'failed');
+    assert.match(task.events.at(-1).text,reason);
+    assert.equal(h.wire.released.at(-1),key);
+    assert.equal(h.wire.turns.length,0);
+    assert.equal(h.desk.busy.size,0);
+  }
+});
+
+test('跨父会话写锁按路径层级互斥，waiting 持锁；跳过队首冲突，读任务与独立目录可并行',async ctx => {
+  const h = harness(ctx); await h.setup(6,'p','other');
+  await h.call('settings',{permission:'workspace-write'});
+  const dispatch = async (parentId,prompt,writePaths,permission) =>
+    (await h.call('agentDispatch',{parentId,prompt,writePaths,permission})).id;
+  const active = await dispatch('p','占用',['src/app/index.js']);
+  const same = await dispatch('other','同文件',['src/app/./index.js']);
+  const parent = await dispatch('p','父目录',['src/app']);
+  const whole = await dispatch('other','未声明');
+  const next = await dispatch('other','相似前缀',['src/application']);
+  const read = await dispatch('p','读',['.'],'read-only');
+  await pump();
+  assert.deepEqual(h.wire.turns.map(t => t.prompt),['占用','相似前缀','读']);
+  h.wire.event(h.wire.turns[0],{type:'question',kind:'question',requestId:'q',text:'待答复'});
+  for (const id of [same,parent,whole]) {
+    const t = await h.get(id);
+    assert.equal(t.waitingReason,'scope_conflict');
+    assert.deepEqual(t.blockedByTaskIds,id === whole ? [active,next] : [active]);
+    assert.equal(t.waitingOnDeps,false);
+  }
+  const later = await dispatch('other','独立',['tests']); await pump();
+  assert.equal((await h.get(later)).status,'running');
+  h.wire.event(h.wire.turns[0],{type:'done',status:'completed'}); await pump();
+  assert.equal((await h.get(same)).status,'running');
+  assert.deepEqual((await h.get(parent)).blockedByTaskIds,[same]);
+  for (const turn of h.wire.turns.filter(t => ['同文件','相似前缀','独立'].includes(t.prompt)))
+    h.wire.event(turn,{type:'done',status:'completed'});
+  await pump();
+  assert.equal((await h.get(parent)).status,'running');
+  h.wire.event(h.wire.turns.at(-1),{type:'done',status:'completed'}); await pump();
+  assert.equal((await h.get(whole)).status,'running');
+  assert.equal((await h.get(read)).status,'running');
+  const blocked = await dispatch('p','根锁内',['other']); await pump();
+  assert.deepEqual((await h.get(blocked)).blockedByTaskIds,[whole]);
+});
+
+test('待验收释放锁和槽并停表；单等多等唤醒、重启保持，批准与自动发布原子提交才放行下游',async ctx => {
+  const h = harness(ctx); await h.setup(2,'p','other');
+  ctx.mock.timers.enable({apis:['Date'],now:1000});
+  await h.call('settings',{permission:'workspace-write'});
+  const dispatch = data => h.call('agentDispatch',{parentId:'p',...data});
+  const {id:taskId} = await dispatch({prompt:'交付',requireReview:true,publishKey:'result'});
+  const p = {taskId,parentId:'p'}, approve = {...p,decision:'approve',expectedTurnNumber:1,note:'已核对代码'};
+  const child = await dispatch({prompt:'使用交付',dependsOn:[taskId]});
+  const independent = await dispatch({prompt:'同目录独立任务'});
+  await pump();
+  assert.equal((await h.get(independent.id)).waitingReason,'scope_conflict');
+  const tool = h.wire.opened[0].contextTool;
+  assert.throws(() => tool('summon_publish_note',{title:'抢先发布',content:'草稿',key:' result '}),/验收/);
+  const single = h.call('wait',{...p,mode:'actionable'});
+  const multi = h.call('wait',{parentId:'p',taskIds:[child.id,taskId],mode:'actionable'});
+  ctx.mock.timers.tick(60);
+  const turn = h.wire.turns[0];
+  h.wire.event(turn,{type:'delta',itemId:'m',text:'可验收结论'});
+  h.wire.event(turn,{type:'done',status:'completed'});
+  assert.equal((await single).wakeReason,'review_required');
+  assert.equal((await multi).wakeReason,'review_required');
+  assert.equal((await h.call('wait',{...p,mode:'actionable',timeoutMs:0})).wakeReason,'review_required');
+  assert.equal(h.desk.busy.size,0);
+  await pump();
+  const pending = await h.get(taskId), blocked = await h.get(child.id);
+  assert.deepEqual([pending.status,pending.reviewStatus,pending.turnNumber,pending.completedOnce,pending.deliverableTurn,
+    pending.finishedAt],['review_pending','pending',1,false,null,1060]);
+  assert.equal(isDeliverable(pending),false);
+  assert.equal((await h.get(independent.id)).status,'running');
+  assert.deepEqual([blocked.waitingReason,blocked.blockedByTaskIds,blocked.waitingOnDeps],['dependency_review',[taskId],true]);
+  assert.equal(h.desk.store.contextCount('p'),0);
+  await assert.rejects(dispatch({prompt:'不可提前引用',fromTaskIds:[taskId]}),/已完成/);
+  for (const action of ['agentReply','reply']) await assert.rejects(h.call(action,{...p,text:'绕过'}),/codex_review/);
+  await assert.rejects(h.call('steer',{...p,text:'绕过'}),/运行中/);
+  await assert.rejects(h.call('review',approve),/未知操作/);
+  await assert.rejects(h.call('agentReview',{...approve,parentId:'other'}),/当前父会话/);
+  await assert.rejects(h.call('agentReview',{...approve,expectedTurnNumber:'1'}),/过期/);
+  h.wire.event(h.wire.turns[1],{type:'done',status:'completed'});
+  await h.restart(); await pump();
+  ctx.mock.timers.tick(400);
+  assert.equal((await h.get(taskId)).status,'review_pending');
+  assert.equal(h.wire.turns.length,0);
+  // 最后一条 task 写入故障时，验收事件、证据和已经写入的资料必须一并撤销。
+  const store = h.desk.store, fault = ctx.mock.method(store,'task',() => {throw Error('模拟写失败');});
+  await assert.rejects(h.call('agentReview',approve),/模拟写失败/);
+  fault.mock.restore();
+  assert.equal(store.contextCount('p'),0);
+  assert.equal(store.turnArtifact(taskId,1).approvedAt,undefined);
+  assert.deepEqual(await h.get(taskId),pending);
+  const approved = await h.call('agentReview',approve);
+  assert.deepEqual([approved.status,approved.reviewStatus,approved.approvedTurnNumber,approved.deliverableTurn,
+    approved.completedOnce,approved.finishedAt,approved.publishStatus.ok],['completed','approved',1,1,true,1060,true]);
+  const a = await h.call('inspect',p);
+  assert.deepEqual([a.approvedAt,a.reviewNote,a.durationMs,a.finalMessage],[1460,'已核对代码',60,'可验收结论']);
+  const [item] = await h.call('listContext',{parentId:'p',key:'result',full:true});
+  assert.deepEqual([item.sourceTaskId,item.content],[taskId,'可验收结论']);
+  assert.match(item.tags[0],/第 1 轮/);
+  assert.equal((await h.get(taskId)).events.at(-1).subtype,'review_approved');
+  await assert.rejects(h.call('agentReview',approve),/待验收/);
+  await pump();
+  assert.match(h.wire.turns[0].options.sharedContext,/可验收结论/);
+});
+
+test('验收打回校验与返工同事务，原线程换配置；上一轮批准过期，发布被拒仍能通过验收',async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  const {id:taskId} = await h.call('agentDispatch',{parentId:'p',prompt:'任务',requireReview:true,publishKey:'x'});
+  await pump();
+  const first = h.wire.turns[0], reject = {taskId,parentId:'p',decision:'reject',expectedTurnNumber:1};
+  h.wire.event(first,{type:'item',kind:'message',text:'第一稿',itemId:'m'});
+  h.wire.event(first,{type:'done',status:'completed'});
+  const before = await h.get(taskId);
+  await assert.rejects(h.call('agentReview',reject),/feedback/);
+  const change = {...reject,feedback:'请改用新接口',permission:'workspace-write',model:'m2',effort:'high',writePaths:['lib']};
+  await assert.rejects(h.call('agentReview',change),/上限/);
+  await h.call('settings',{permission:'workspace-write'});
+  await assert.rejects(h.call('agentReview',{...change,writePaths:'lib'}),/writePaths/);
+  const fault = ctx.mock.method(h.desk.store,'task',() => {throw Error('拒绝写入');});
+  await assert.rejects(h.call('agentReview',change),/拒绝写入/);
+  fault.mock.restore();
+  assert.deepEqual(await h.get(taskId),before);
+  assert.equal(h.desk.store.turnArtifact(taskId,1).status,'review_pending');
+  const queued = await h.call('agentReview',change);
+  assert.deepEqual([queued.status,queued.turnNumber,queued.reviewStatus,queued.deliverableTurn,queued.completedOnce],
+    ['queued',1,'changes_requested',null,false]);
+  assert.equal(queued.priorDurationMs,before.finishedAt-before.turnStartedAt);
+  assert.equal(h.desk.store.finalMessage(taskId),'');
+  const event = (await h.get(taskId)).events.at(-1);
+  assert.deepEqual([event.subtype,event.title,event.reviewFeedback],['review_rejected','继续任务',change.feedback]);
+  await pump();
+  const next = h.wire.turns[1];
+  assert.deepEqual([next.threadId,next.prompt,next.options.model,next.options.effort,next.options.permission],
+    [first.threadId,change.feedback,'m2','high','workspace-write']);
+  assert.deepEqual((await h.get(taskId)).writePaths,normalizeWritePaths(['lib'],h.dir));
+  h.wire.event(next,{type:'done',status:'completed'});
+  const approve = {...reject,decision:'approve'};
+  await assert.rejects(h.call('agentReview',approve),/过期/);
+  const done = await h.call('agentReview',{...approve,expectedTurnNumber:2});
+  assert.equal(done.publishStatus.ok,false);
+  assert.match(done.publishStatus.error,/没有可发布/);
+  assert.equal(done.approvedTurnNumber,2);
+  assert.equal((await h.get(taskId)).events.at(-1).title,'自动发布未完成');
+  assert.equal((await h.call('inspect',{taskId,turnNumber:1})).reviewFeedback,change.feedback);
+  assert.equal((await h.call('inspect',{taskId})).finalMessage,'');
+  await h.call('agentReply',{taskId,text:'第三轮'}); await pump();
+  assert.equal(isDeliverable(await h.get(taskId)),false);
+  h.wire.event(h.wire.turns[2],{type:'done',status:'completed'});
+  await h.call('agentReview',{taskId,decision:'reject',note:'回退到 note'}); await pump();
+  assert.equal(h.wire.turns[3].prompt,'回退到 note');
+});
+
+// 用真实 JSON-RPC 适配器接入 Desk，确保 TS 协议投影、SQLite 和 inspect 三处形状一致。
+test('完整证据链：实际设置与改派、命令全文引用、补丁状态和移动越界；按路径筛选且快照不含大字段',async ctx => {
+  const h = harness(ctx,{makeWire:() => {
+    const client = new CodexClient();
+    client.connect = async () => {};
+    client.limits = async () => ({});
+    client.capabilities = async () => ({});
+    client._rpc = async method => {
+      if (method === 'thread/start') return {thread:{id:'thread',status:{type:'idle'}},model:'base',
+        reasoningEffort:'medium',sandbox:{type:'readOnly'},approvalPolicy:'never'};
+      if (method === 'turn/start') queueMicrotask(() =>
+        client._receive({method:'turn/started',params:{threadId:'thread',turn:{id:'turn'}}}));
+      return {};
+    };
+    return client;
+  }});
+  await h.setup(1,'p','other');
+  await h.call('settings',{permission:'workspace-write'});
+  const {id:taskId} = await h.call('agentDispatch',{parentId:'p',prompt:'改文件',model:'request',effort:'high',writePaths:['src/app']});
+  await pump();
+  const p = {taskId,parentId:'p'}, send = (method,data) =>
+    h.wire._receive({method,params:{threadId:'thread',turnId:'turn',...data}});
+  const actual = await h.get(taskId);
+  assert.deepEqual([actual.actualPermission,actual.actualModel,actual.actualEffort],['read-only','base','medium']);
+  send('thread/settings/updated',{threadSettings:{sandboxPolicy:{type:'workspaceWrite'},approvalPolicy:'on-request',
+    model:'selected',effort:'low'}});
+  send('model/rerouted',{fromModel:'selected',toModel:'fallback'});
+  const updated = await h.get(taskId);
+  assert.deepEqual([updated.actualPermission,updated.actualModel,updated.actualEffort],['workspace-write','fallback','low']);
+  const output = '只在事件里出现'+'长'.repeat(8000)+'失败尾段';
+  for (const [id,status,exitCode,aggregatedOutput] of [['c1','failed',2,output],['c2','completed',null,null]]) {
+    const item = {type:'commandExecution',id,command:'fixture',source:'agent',status,exitCode,cwd:h.dir,durationMs:25,aggregatedOutput};
+    send('item/completed',{item}); send('item/completed',{item});
+  }
+  for (const [id,status,changes] of [
+    ['f1','completed',[{path:'src/app/old',kind:{type:'update',move_path:'outside/new'}},{path:'src/app/a',kind:{type:'add'}}]],
+    ['f2','declined',[{path:'src/application/a',kind:{type:'delete'}}]],
+    ['f3','failed',[{path:'failed',kind:{type:'update',move_path:null}}]],
+  ]) send('item/completed',{item:{type:'fileChange',id,status,changes}});
+  const first = 'diff --git a/src/app/a b/src/app/a\n--- a/src/app/a\n+++ b/src/app/a\n@@\n+只见于补丁\n';
+  const second = 'diff --git a/src/application/a b/src/application/a\n@@\n+不应命中\n';
+  send('turn/diff/updated',{diff:'旧补丁'});
+  send('turn/diff/updated',{diff:first+second});
+  send('turn/diff/updated',{diff:first+second});
+  send('item/completed',{item:{id:'final',type:'agentMessage',text:'最终回复'}});
+  send('turn/completed',{turn:{id:'turn',status:'completed'}});
+  const evidence = await h.call('inspect',p);
+  assert.equal(evidence.diff,undefined);
+  assert.match(evidence.coverageNote,/shell.*Git/);
+  assert.deepEqual([evidence.turnNumber,evidence.turnId,evidence.requestedModel,evidence.actualModel,
+    evidence.requestedPermission,evidence.actualPermission,evidence.requestedEffort,evidence.actualEffort,evidence.approvalPolicy],
+    [1,'turn','request','fallback','workspace-write','workspace-write','high','low','on-request']);
+  assert.deepEqual(evidence.scopeDeviations,['outside/new']);
+  assert.deepEqual(evidence.files.map(f => [f.kind,f.status,f.movePath]),[
+    ['update','applied','outside/new'],['add','applied',null],['delete','declined',null],['update','failed',null]]);
+  const [failed,empty] = evidence.commands;
+  assert.deepEqual([failed.command,failed.cwd,failed.status,failed.source,failed.durationMs,failed.exitCode],
+    ['fixture',h.dir,'failed','agent',25,2]);
+  assert.equal(failed.outputTail,output.slice(-1000));
+  assert.equal(h.desk.store.event(taskId,failed.eventId).text,output);
+  assert.equal(empty.exitCode,null);
+  assert.equal(empty.outputTail,'');
+  assert.deepEqual(evidence.artifactSummary,{fileCount:4,appliedFileCount:2,declinedFileCount:1,
+    commandCount:2,failedCommandCount:1,diffBytes:Buffer.byteLength(first+second),diffTruncated:false,scopeDeviationCount:1});
+  assert.deepEqual((await h.get(taskId)).artifactSummary,evidence.artifactSummary);
+  assert.equal((await h.call('inspect',{...p,includeDiff:true})).diff,first+second);
+  const scoped = await h.call('inspect',{...p,pathFilter:'src/app',includeDiff:true});
+  assert.equal(scoped.diff,first);
+  assert.deepEqual(scoped.files.map(f => f.path),['src/app/old','src/app/a']);
+  assert.equal((await h.call('inspect',{...p,pathFilter:'outside/new'})).files.length,1);
+  await assert.rejects(h.call('inspect',{...p,parentId:'other'}),/当前父会话/);
+  const snapshot = await h.call('snapshot',p);
+  assert.doesNotMatch(JSON.stringify(snapshot),/只见于补丁|frozenRefs|outputTail|scopeDeviations|permissionEnforced|sendingSteers/);
+  assert.doesNotMatch(JSON.stringify(h.desk.store.tasks()),/只在事件里出现|只见于补丁/);
+});
+
+test('累计 diff 以 200 KiB 为字节上限，空值覆盖；长回复保留空白并安全分页，跨轮读取不混用',async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  const taskId = await h.dispatch('p','任务'); await pump();
+  const p = {taskId,includeDiff:true}, t = h.wire.turns[0], limit = 200*1024;
+  const prefix = 'a😀'+'甲'.repeat(Math.floor((limit-6)/3));
+  const huge = prefix + '😀尾巴', bytes = Buffer.byteLength(prefix);
+  assert.ok(bytes < limit && bytes+4 > limit);
+  const diff = text => h.wire.event(t,{type:'diff',diff:text});
+  diff(huge); diff('');
+  const cleared = await h.call('inspect',p);
+  assert.deepEqual([cleared.diff,cleared.diffBytes,cleared.diffTotalBytes,cleared.diffTruncated],['',0,0,false]);
+  diff(huge);
+  h.wire.event(t,{type:'diff',turnId:'other',diff:'不属于此轮'});
+  const final = '  😃'+'长回复'.repeat(7000)+'\n';
+  h.wire.event(t,{type:'delta',kind:'message',text:final,itemId:'m'});
+  h.wire.event(t,{type:'done',status:'completed'});
+  assert.equal(h.desk.store.finalMessage(taskId).length,12000);
+  assert.deepEqual(h.desk.store.finalMessageInfo(taskId,1),{eventId:'m',text:final});
+  const a = await h.call('inspect',{...p,messageLimit:3,diffLimit:2});
+  assert.deepEqual([a.finalMessage,a.messageOffset,a.nextMessageOffset,a.finalMessageLength,a.finalMessageEventId],
+    ['  ',0,2,final.length,'m']);
+  assert.deepEqual([a.diff,a.nextDiffOffset,a.diffBytes,a.diffTotalBytes,a.diffTruncated],['a',1,bytes,Buffer.byteLength(huge),true]);
+  const b = await h.call('inspect',{...p,diffOffset:a.nextDiffOffset,diffLimit:1,messageOffset:2,messageLimit:1});
+  assert.deepEqual([b.diff,b.nextDiffOffset,b.finalMessage,b.nextMessageOffset],['😀',3,'😃',4]);
+  const c = await h.call('inspect',{...p,messageOffset:b.nextMessageOffset,messageLimit:30000});
+  assert.equal(c.nextMessageOffset,null);
+  assert.equal(a.finalMessage+b.finalMessage+c.finalMessage,final);
+  assert.equal(h.desk.store.turnArtifact(taskId,1).diff,prefix);
+  for (const extra of [{turnNumber:0},{turnNumber:2},{diffOffset:-1},{messageLimit:0},{pathFilter:[]}])
+    await assert.rejects(h.call('inspect',{...p,...extra}));
+  await h.call('reply',{taskId,text:'继续'}); await pump();
+  h.wire.event(h.wire.turns[1],{type:'done',status:'completed'});
+  await h.restart();
+  assert.equal((await h.call('inspect',p)).diff,'');
+  assert.equal((await h.call('inspect',{...p,turnNumber:1})).finalMessageLength,final.length);
+  assert.deepEqual(h.desk.store.turnArtifacts(taskId).map(row => row.turnNumber),[1,2]);
+  // 老版本 INSERT INTO tasks VALUES(?,?,?) 的列数不变，忽略新表也能读取新任务。
+  const {DatabaseSync} = require('node:sqlite'), db = new DatabaseSync(path.join(h.dir,'history.sqlite'),{readOnly:true});
+  try {
+    const row = db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
+    assert.deepEqual(Object.keys(row),['id','parent','data']);
+    assert.equal(JSON.parse(row.data).status,'completed');
+  } finally { db.close(); }
+});
+
+test('证据表单行损坏不影响其他轮次，事务回滚不残留新记录',async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  const id = await h.dispatch('p','任务'); await pump();
+  h.wire.event(h.wire.turns[0],{type:'done',status:'completed'});
+  const store = h.desk.store;
+  assert.throws(() => store.transaction(() => {
+    store.putTurnArtifact(id,2,{turnNumber:2}); throw Error('回滚');
+  }),/回滚/);
+  assert.equal(store.turnArtifact(id,2),undefined);
+  store.db.prepare('INSERT INTO turn_artifacts VALUES(?,?,?)').run(id,2,'损坏');
+  const log = ctx.mock.method(console,'error',()=>{});
+  assert.equal(store.turnArtifact(id,2),null);
+  assert.deepEqual(store.turnArtifacts(id).map(row => row.turnNumber),[1]);
+  assert.match(log.mock.calls[0].arguments.join(' '),/turn_artifacts.*:2/);
+  assert.equal(store.db.prepare('SELECT data FROM turn_artifacts WHERE task_id=? AND turn_number=2').get(id).data,'损坏');
+});
+
+test('待验收资料键跨同父任务保留；发布半途失败只撤销资料，不撤销主脑批准',async ctx => {
+  const h = harness(ctx); await h.setup(2,'p');
+  const {id:taskId} = await h.call('agentDispatch',{parentId:'p',prompt:'交付',requireReview:true,publishKey:'result'});
+  await h.dispatch('p','旁路任务'); await pump();
+  const turn = h.wire.turns[0];
+  h.wire.event(turn,{type:'item',kind:'message',itemId:'m',text:'交付内容'});
+  h.wire.event(turn,{type:'done',status:'completed'});
+  const tool = h.wire.opened[1].contextTool;
+  assert.throws(() => tool('summon_publish_note',{title:'抢占',content:'错误内容',key:'result'}),/验收/);
+  const board = h.desk.board, write = board.write.bind(board);
+  ctx.mock.method(board,'write',(...args) => {write(...args); throw Error('模拟资料发布失败');});
+  const approved = await h.call('agentReview',{taskId,decision:'approve'});
+  assert.deepEqual(approved.publishStatus,{ok:false,error:'模拟资料发布失败'});
+  assert.equal(h.desk.store.contextCount('p'),0);
+  assert.equal(isDeliverable(approved),true);
+  assert.equal((await h.get(taskId)).events.at(-1).title,'自动发布未完成');
+});
+
+// 能力查询只使用已核实的父会话目录和现有缓存，不应创建任务或父会话历史。
+test('capabilities 支持临时登记、单工作区和无父查询，合并并发刷新且总是返回最新默认值',async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  const gate = deferred(), calls = [], p = {parentId:'p'};
+  const caps = {models:[{id:'astra',name:'Astra',efforts:['ultra','persistent'],serviceTiers:[{id:'priority'}]}],
+    skills:['skill'],plugins:[],tools:['service/tool'],errors:{plugins:'不可用'},sandboxNotice:'提示'};
+  h.wire.capabilities = async cwd => { calls.push(cwd); await gate.promise; return caps; };
+  const first = h.call('capabilities',p), second = h.call('capabilities',{...p,force:true});
+  await pump();
+  assert.deepEqual(calls,[h.dir]);
+  gate.resolve();
+  const result = await first;
+  assert.deepEqual(result,{...caps,settings:{...h.desk.settings}});
+  assert.deepEqual(await second,result);
+  assert.equal(result.settings.serviceTier,'');
+  result.settings.model = '不允许反向修改设置';
+  assert.equal(h.desk.settings.model,'');
+  await h.call('settings',{model:'astra',effort:'persistent',serviceTier:'priority'});
+  const cached = await h.call('capabilities',p);
+  assert.deepEqual([cached.settings.model,cached.settings.effort,cached.settings.serviceTier],['astra','persistent','priority']);
+  assert.equal(calls.length,1);
+  await h.call('capabilities',{...p,force:true});
+  const dir = path.join(h.dir,'单工作区');
+  await h.call('registerParent',{id:'single',workspacePaths:[dir]});
+  await h.call('capabilities',{parentId:'single'});
+  await h.call('capabilities');
+  assert.deepEqual(calls,[h.dir,h.dir,dir,process.cwd()]);
+  await assert.rejects(h.call('capabilities',{parentId:'missing'}),/父会话/);
+  await assert.rejects(h.call('capabilities',{...p,force:1}),/force/);
+  h.wire.capabilities = async () => {throw Error('离线');};
+  assert.deepEqual(await h.call('capabilities',{...p,force:true}),{models:[],settings:h.desk.settings,
+    skills:[],plugins:[],tools:[],errors:{codex:'离线'},sandboxNotice:null});
+  assert.deepEqual(h.desk.store.parents(),[]);
+  assert.deepEqual(h.desk.store.tasks(),[]);
+  assert.equal(h.wire.opened.length,0);
+});
+
+test('速度档位校验拒绝空白与控制字符，动态档位可持久化；答题、纠偏都不能改档',async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  const dispatch = data => h.call('agentDispatch',{parentId:'p',prompt:'测试档位',...data});
+  for (const serviceTier of [false,42,null,'a'.repeat(65),' ',' fast','fast\t','a\nb','a\u00a0b','a\0b','a\u007f','a\u0085']) {
+    await assert.rejects(h.call('settings',{serviceTier}),/serviceTier/);
+    await assert.rejects(dispatch({serviceTier}),/serviceTier/);
+  }
+  assert.equal(h.desk.settings.serviceTier,'');
+  const {id:taskId} = await dispatch({effort:'persistent'}); await pump();
+  assert.equal(h.wire.opened[0].serviceTier,undefined);
+  assert.equal(h.wire.turns[0].options.serviceTier,undefined);
+  assert.equal(h.wire.turns[0].options.effort,'persistent');
+  const p = {taskId,text:'回答',serviceTier:''};
+  await assert.rejects(h.call('steer',p),/不能修改/);
+  h.wire.event(h.wire.turns[0],{type:'question',kind:'question',requestId:'q',text:'选择？'});
+  await assert.rejects(h.call('agentSteer',{...p,serviceTier:'fast'}),/不能修改/);
+  await assert.rejects(h.call('agentReply',{...p,requestId:'q'}),/速度档位/);
+  assert.equal(h.wire.answers.length,0);
+  assert.equal(h.wire.steers.length,0);
+  await h.call('reply',{taskId,requestId:'q',text:'按计划'});
+  h.wire.event(h.wire.turns[0],{type:'done',status:'completed'});
+  await assert.rejects(h.call('agentReply',{...p,serviceTier:'有 空格'}),/serviceTier/);
+  assert.equal((await h.get(taskId)).status,'completed');
+  const future = 'x'.repeat(64);
+  await h.call('settings',{serviceTier:future}); await h.restart();
+  assert.equal(h.desk.settings.serviceTier,future);
+  await dispatch({}); await pump();
+  assert.equal(h.wire.opened[0].serviceTier,future);
+  assert.equal(h.wire.turns[0].options.serviceTier,future);
+});
+
+test('续聊省略沿用任务选择，显式清空不套用面板加速；排队重启后仍向旧线程发一次 default',async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  await h.call('settings',{model:'面板模型',effort:'ultra',serviceTier:'priority'});
+  const {id:taskId} = await h.call('agentDispatch',{parentId:'p',prompt:'专用任务',model:'任务模型',
+    effort:'persistent',serviceTier:'ultrafast'});
+  const p = {taskId,parentId:'p',text:'继续'}, reset = {model:'',effort:'',serviceTier:''};
+  const finish = () => h.wire.event(h.wire.turns.at(-1),{type:'done',status:'completed'});
+  const selection = t => [t.model,t.effort,t.serviceTier];
+  await pump();
+  const threadId = h.wire.turns[0].threadId;
+  assert.deepEqual(selection(h.wire.turns[0].options),['任务模型','persistent','ultrafast']);
+  finish();
+  const previous = await h.call('agentReply',p); await pump();
+  assert.deepEqual(selection(previous),['任务模型','persistent','ultrafast']);
+  assert.equal(h.wire.opened[1].serviceTier,'ultrafast');
+  assert.equal(h.wire.turns[1].options.serviceTier,'ultrafast');
+  h.wire.event(h.wire.turns[1],{type:'settings',actualServiceTier:'priority'});
+  finish();
+  const queued = await h.call('reply',{...p,...reset});
+  assert.deepEqual(selection(queued),['','','']);
+  assert.equal(queued.actualServiceTier,null);
+  assert.equal(Object.hasOwn(queued,'resetServiceTier'),false);
+  await h.restart(); await pump();
+  assert.equal(h.wire.opened[0].threadId,threadId);
+  assert.equal(h.wire.opened[0].serviceTier,undefined);
+  assert.deepEqual(selection(h.wire.turns[0].options),[undefined,undefined,'default']);
+  const a = await h.call('inspect',{taskId});
+  assert.deepEqual(selection(a),['','','']);
+  assert.equal(a.requestedServiceTier,'');
+  finish();
+  await h.call('agentReply',p); await pump();
+  assert.deepEqual(selection(h.wire.turns[1].options),[undefined,undefined,undefined]);
+  finish();
+  await h.call('agentReply',{...p,serviceTier:'default'}); await pump();
+  assert.equal(h.wire.opened[2].serviceTier,'default');
+  assert.equal(h.wire.turns[2].options.serviceTier,'default');
+  assert.equal((await h.get(taskId)).serviceTier,'default');
+});
+
+test('打回支持动态强度与速度、显式清空；待验收按父会话独立计数',async ctx => {
+  const h = harness(ctx); await h.setup(3,'p','other');
+  await h.call('settings',{model:'默认模型',effort:'high',serviceTier:'priority'});
+  const create = parentId => h.call('agentDispatch',{parentId,prompt:'待验收',requireReview:true});
+  const {id:taskId} = await create('p'), b = await create('p'), c = await create('other');
+  await pump();
+  const finish = turn => h.wire.event(turn,{type:'done',status:'completed'});
+  h.wire.turns.forEach(finish);
+  const counts = async () => Object.fromEntries((await h.call('snapshot')).parents.map(x =>
+    [x.id,[x.reviewCount,x.waitingCount,x.runningCount]]));
+  assert.deepEqual(await counts(),{p:[2,0,0],other:[1,0,0]});
+  const p = {parentId:'p',taskId,decision:'reject',feedback:'核对'};
+  await assert.rejects(h.call('agentReview',{...p,serviceTier:'bad tier'}),/serviceTier/);
+  await assert.rejects(h.call('agentReview',{...p,decision:'approve',serviceTier:''}),/不能修改/);
+  await h.call('agentReview',{...p,model:'astra',effort:'persistent',serviceTier:'ultrafast'}); await pump();
+  assert.deepEqual(await counts(),{p:[1,0,1],other:[1,0,0]});
+  const turn = h.wire.turns[3];
+  assert.deepEqual([turn.options.model,turn.options.effort,turn.options.serviceTier],['astra','persistent','ultrafast']);
+  h.wire.event(turn,{type:'settings',actualServiceTier:'ultrafast'});
+  finish(turn);
+  const queued = await h.call('agentReview',{...p,model:'',effort:'',serviceTier:''});
+  assert.deepEqual([queued.model,queued.effort,queued.serviceTier],['','','']);
+  await pump();
+  const next = h.wire.turns[4];
+  assert.deepEqual([next.options.model,next.options.effort,next.options.serviceTier],[undefined,undefined,'default']);
+  assert.equal((await h.call('inspect',{taskId,turnNumber:2})).actualServiceTier,'ultrafast');
+  for (const t of [b,c]) await h.call('agentReview',{parentId:t.parentId,taskId:t.id,decision:'approve'});
+  assert.deepEqual(await counts(),{p:[0,0,1],other:[0,0,0]});
+});
+
+// 持久模式走真实协议入口：包括线程级（无 turnId）通知、重路由和稀疏设置补丁。
+test('仅实测处于加速也要重置；完成抢在启动应答之前仍只发送一次 default',async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  const taskId = await h.dispatch('p','初始'); await pump();
+  const [first] = h.wire.turns;
+  h.wire.event(first,{type:'settings',actualServiceTier:'priority'});
+  h.wire.event(first,{type:'done',status:'completed'});
+  h.wire.holdStart = deferred();
+  await h.call('agentReply',{taskId,text:'重置',serviceTier:''}); await pump();
+  const second = h.wire.turns[1];
+  assert.equal(second.options.serviceTier,'default');
+  h.wire.event(second,{type:'done',status:'completed'});
+  h.wire.holdStart.resolve();
+  await h.call('agentReply',{taskId,text:'沿用'}); await pump();
+  assert.equal(h.wire.turns[2].options.serviceTier,undefined);
+});
+
+test('持久目标与实际速度档位按轮存档，用量变化不刷屏；清除当前目标不抹掉上轮证据',async ctx => {
+  let n = 0;
+  const h = harness(ctx,{makeWire:() => {
+    const client = new CodexClient();
+    client.connect = async () => {};
+    client._rpc = async method => {
+      if (method === 'thread/start' || method === 'thread/resume')
+        return {thread:{id:'th'},model:'selected',serviceTier:'priority',reasoningEffort:'high'};
+      if (method === 'turn/start') queueMicrotask(() =>
+        client._receive({method:'turn/started',params:{threadId:'th',turn:{id:'turn-'+ ++n}}}));
+      return {};
+    };
+    return client;
+  }});
+  await h.setup(1,'p');
+  const {id:taskId} = await h.call('agentDispatch',{parentId:'p',prompt:'持续核验',model:'astra',
+    effort:'persistent',serviceTier:'ultrafast'});
+  await pump();
+  const p = {taskId}, send = (method,params) => h.wire._receive({method,params:{threadId:'th',...params}});
+  const settings = threadSettings => send('thread/settings/updated',{threadSettings});
+  const first = await h.call('inspect',p);
+  assert.deepEqual([first.model,first.effort,first.serviceTier,first.actualModel,first.actualEffort,
+    first.actualServiceTier,first.goal],['astra','persistent','ultrafast','selected','high','priority',null]);
+  settings({effort:'persistent',serviceTier:'ultrafast'});
+  send('model/rerouted',{turnId:'turn-1',toModel:'rerouted'});
+  const goal = {threadId:'th',objective:'逐项验证',status:'active',tokenBudget:500,
+    tokensUsed:0,timeUsedSeconds:0,createdAt:100,updatedAt:100};
+  send('thread/goal/updated',{turnId:null,goal});
+  for (let i = 1; i <= 5; i++) send('thread/goal/updated',{turnId:'turn-1',goal:{...goal,
+    tokensUsed:20*i,timeUsedSeconds:i,updatedAt:100+i}});
+  send('thread/goal/updated',{turnId:'turn-1',goal});
+  send('thread/goal/updated',{turnId:'other-turn',goal:{...goal,status:'blocked',updatedAt:106}});
+  const active = await h.get(taskId);
+  assert.deepEqual([active.model,active.actualModel,active.effort,active.actualEffort,active.serviceTier,active.actualServiceTier],
+    ['astra','rerouted','persistent','persistent','ultrafast','ultrafast']);
+  assert.deepEqual([active.goal.tokensUsed,active.goal.timeUsedSeconds],[100,5]);
+  assert.equal(active.events.filter(e => e.subtype === 'goal').length,1);
+  const paused = {...active.goal,status:'paused',updatedAt:106};
+  send('thread/goal/updated',{turnId:null,goal:paused});
+  assert.deepEqual(h.desk.store.turnArtifact(taskId,1).goal,paused);
+  send('turn/completed',{turn:{id:'turn-1',status:'completed'}});
+  await h.restart();
+  assert.deepEqual((await h.get(taskId)).goal,paused);
+  await h.call('agentReply',{taskId,text:'继续核验'}); await pump();
+  const resumed = await h.call('inspect',p);
+  assert.equal(resumed.turnId,'turn-2');
+  assert.deepEqual(resumed.goal,paused);
+  settings({serviceTier:null});
+  send('thread/goal/cleared',{});
+  send('thread/goal/cleared',{});
+  const current = await h.get(taskId), latest = await h.call('inspect',p);
+  assert.deepEqual([current.goal,current.actualServiceTier,latest.goal,latest.actualServiceTier],[null,null,null,null]);
+  assert.deepEqual(current.events.filter(e => e.subtype === 'goal').map(e => e.goalStatus),['active','paused','cleared']);
+  const history = await h.call('inspect',{...p,turnNumber:1});
+  assert.deepEqual(history.goal,paused);
+  assert.deepEqual([history.actualServiceTier,history.actualModel,history.actualEffort],['ultrafast','rerouted','persistent']);
+});
 
 test('并发上限按运行任务计数；等待回答仍占名额，调低上限不误停现有任务', async (ctx) => {
   const h = harness(ctx);
@@ -286,7 +975,7 @@ test('失败后立即续聊也不会撤销已排队下游的依赖取消', async
   assert.equal(h.wire.turns.at(-1).prompt,'重试上游');
 });
 
-test('前置成功后，续聊和续聊失败都不会让下游回退，引用沿用成功回复', async ctx => {
+test('第一轮成功第二轮失败：动态依赖取消，已冻结引用不漂移，禁止再引用过期交付', async ctx => {
   const h = harness(ctx);
   await h.setup(2,'p');
   const root = await h.dispatch('p','前置');
@@ -298,25 +987,69 @@ test('前置成功后，续聊和续聊失败都不会让下游回退，引用�
   await pump();
   h.wire.event(h.wire.turns[0],{type:'item',itemId:'first',kind:'message',text:'第一轮成功结果'});
   h.wire.event(h.wire.turns[0],{type:'done',status:'completed'});
+  const frozen = await h.call('dispatch',{parentId:'p',prompt:'冻结',dependsOn:[gate],fromTaskIds:[root,root]});
   await h.call('reply',{taskId:root,text:'额外续聊'});
+  assert.equal((await h.get(root)).deliverableTurn,null);
+  assert.equal((await h.get(root)).completedOnce,false);
   await pump();
-  const ready = await h.call('dispatch',{parentId:'p',prompt:'依赖已满足',dependsOn:[root],fromTaskIds:[root]});
+  const ready = await h.call('dispatch',{parentId:'p',prompt:'追踪最新',dependsOn:[root],fromTaskIds:[root]});
   assert.equal(ready.status,'queued');
-  assert.equal(ready.waitingOnDeps,false);
+  assert.equal(ready.waitingOnDeps,true);
+  assert.equal(ready.waitingReason,'dependency');
+  assert.deepEqual(ready.fromTaskIds,[]);
+  await assert.rejects(h.call('dispatch',{parentId:'p',prompt:'过早引用',fromTaskIds:[root]}),/已完成/);
+  // 对端复用 item ID 也不能覆盖冻结的第一轮证据。
+  h.wire.event(h.wire.turns[2],{type:'item',itemId:'first',kind:'message',text:'失败草稿'});
   h.wire.event(h.wire.turns[2],{type:'done',status:'failed',error:'续聊失败'});
   await pump();
-  assert.equal(h.desk.store.tasks().find(t=>t.id===root).completedOnce,true);
-  assert.equal((await h.get(tail.id)).status,'queued');
-  assert.match(h.wire.turns[3].options.sharedContext,/第一轮成功结果/);
-  assert.doesNotMatch(h.wire.turns[3].options.sharedContext,/续聊失败/);
+  assert.equal(h.desk.store.tasks().find(t=>t.id===root).completedOnce,false);
+  assert.equal((await h.get(tail.id)).status,'cancelled');
+  assert.equal((await h.get(ready.id)).status,'cancelled');
+  assert.equal(h.wire.turns.length,3);
+  await assert.rejects(h.call('dispatch',{parentId:'p',prompt:'不可引用',fromTaskIds:[root]}),/已完成/);
+  await assert.rejects(h.call('dispatch',{parentId:'p',prompt:'不可依赖',dependsOn:[root]}),/未成功/);
+  await assert.rejects(h.call('publishContext',{parentId:'p',fromTaskId:root}),/已完成/);
   h.wire.event(h.wire.turns[1],{type:'done',status:'completed'});
   await pump();
-  assert.match(h.wire.turns[4].options.sharedContext,/第一轮成功结果/);
-  const snapshot = await h.call('snapshot',{parentId:'p'});
+  assert.match(h.wire.turns[3].options.sharedContext,/第一轮成功结果/);
+  assert.doesNotMatch(h.wire.turns[3].options.sharedContext,/失败草稿/);
+  const snapshot = await h.call('snapshot',{parentId:'p',taskId:frozen.id});
+  assert.doesNotMatch(JSON.stringify(snapshot),/第一轮成功结果|frozenRefs|completedOutput/);
   const summary = snapshot.tasks.find(t=>t.id===tail.id);
   assert.deepEqual({dependsOn:summary.dependsOn,contextIds:summary.contextIds,publishKey:summary.publishKey,
     waitingOnDeps:summary.waitingOnDeps},{dependsOn:[root,gate],contextIds:[note.id],publishKey:'tail',waitingOnDeps:false});
-  assert.deepEqual(snapshot.tasks.find(t=>t.id===ready.id).fromTaskIds,[root]);
+  assert.deepEqual(snapshot.tasks.find(t=>t.id===frozen.id).fromTaskIds,[root]);
+});
+
+test('队列跨重启：冻结回复保留原版本，重复动态引用只摘录一次最新成功交付',async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  const root = await h.dispatch('p','初版'); await pump();
+  const finish = text => {
+    const turn = h.wire.turns.at(-1);
+    h.wire.event(turn,{type:'delta',itemId:'m',text});
+    h.wire.event(turn,{type:'done',status:'completed'});
+  };
+  finish('初稿');
+  const gate = await h.call('dispatch',{parentId:'p',prompt:'等验收',requireReview:true}); await pump();
+  finish('关卡');
+  const frozen = await h.call('dispatch',{parentId:'p',prompt:'冻结',dependsOn:[gate.id],fromTaskIds:[root]});
+  await h.call('dispatch',{parentId:'p',prompt:'动态',dependsOn:[gate.id,root,root],fromTaskIds:[root]});
+  await h.call('agentReply',{parentId:'p',taskId:root,text:'重写'}); await pump();
+  finish('定稿');
+  await h.restart(); await pump();
+  await h.call('agentReview',{parentId:'p',taskId:gate.id,decision:'approve'}); await pump();
+  assert.equal((await h.get(frozen.id)).status,'running');
+  assert.match(h.wire.turns[0].options.sharedContext,/初稿/);
+  finish('已使用冻结版'); await pump();
+  const latest = h.wire.turns[1].options.sharedContext;
+  assert.equal(latest.match(/定稿/g).length,1);
+  assert.doesNotMatch(latest,/初稿/);
+  finish('完成');
+  await h.call('reply',{taskId:root,text:'空回复'}); await pump();
+  h.wire.event(h.wire.turns.at(-1),{type:'done',status:'failed',error:'本轮失败'});
+  assert.equal(h.desk.store.finalMessage(root),'');
+  assert.equal((await h.call('inspect',{taskId:root})).finalMessage,'');
+  assert.equal((await h.call('inspect',{taskId:root,turnNumber:2})).finalMessage,'定稿');
 });
 
 test('同父资料按键更新，最新最终回复自动发布；显式引用与原文分开', async ctx => {
@@ -470,7 +1203,7 @@ test('旧 SQLite 幂等迁移保留原始行、历史事件及搜索短句', asy
   await h.desk.close();
   // 先模拟只含旧表的已安装库，再让真正的 Store 两次启动迁移。
   const legacy = new DatabaseSync(path.join(h.dir,'history.sqlite'));
-  legacy.exec('DROP TABLE context_items');
+  legacy.exec('DROP TABLE context_items; DROP TABLE turn_artifacts');
   const parent = JSON.stringify({id:'p',title:'我想查历史代码',hasTitle:true,cwd:h.dir,createdAt:100,url:null});
   const task = JSON.stringify({id:'old',parentId:'p',cwd:h.dir,title:'老任务',model:'',effort:'',permission:'read-only',
     prompt:'旧输入',status:'completed',createdAt:100,queuedAt:100,updatedAt:300,startedAt:200,finishedAt:300,
@@ -482,6 +1215,13 @@ test('旧 SQLite 幂等迁移保留原始行、历史事件及搜索短句', asy
   legacy.close();
   await h.restart();
   const old = await h.get('old');
+  assert.deepEqual([old.serviceTier,old.actualServiceTier,old.goal],['',null,null]);
+  assert.ok(isDeliverable(old));
+  assert.ok(isDeliverable({status:'completed'}));
+  assert.deepEqual([old.turnNumber,old.requireReview,old.deliverableTurn],[1,false,1]);
+  assert.equal((await h.call('inspect',{taskId:'old'})).finalMessage,'留档结果');
+  for (const [table,n] of [['parents',2],['tasks',3],['events',4],['prefs',2],['turn_artifacts',3]])
+    assert.equal(h.desk.store.db.prepare('PRAGMA table_info('+table+')').all().length,n);
   assert.deepEqual([old.turnStartedAt,old.priorDurationMs,old.dependsOn,old.events[0].text],[200,0,[],'留档结果']);
   assert.equal((await h.call('locate',{parentId:'p'})).query,'我想查历史代码');
   const item = await h.call('publishContext',{parentId:'p',key:'old',fromTaskId:'old'});
@@ -489,6 +1229,16 @@ test('旧 SQLite 幂等迁移保留原始行、历史事件及搜索短句', asy
   assert.equal((await h.call('listContext',{parentId:'p',key:'old',full:true}))[0].id,item.id);
   assert.equal(h.desk.store.db.prepare('SELECT data FROM tasks WHERE id=?').get('old').data,task);
   assert.equal(h.desk.store.db.prepare('SELECT data FROM parents WHERE id=?').get('p').data,parent);
+  // 旧版无轮号，首次续聊时才补存第 1 轮的原始回复指针。
+  await h.call('settings',{serviceTier:'priority'});
+  await h.call('reply',{taskId:'old',text:'新版续聊'}); await pump();
+  assert.equal(h.wire.opened[0].serviceTier,undefined);
+  assert.equal(h.wire.turns[0].options.serviceTier,undefined);
+  h.wire.event(h.wire.turns[0],{type:'done',status:'failed'});
+  const archived = await h.call('inspect',{taskId:'old',turnNumber:1});
+  assert.equal(archived.finalMessage,'留档结果');
+  assert.match(archived.coverageNote,/旧版/);
+  assert.equal((await h.call('inspect',{taskId:'old'})).finalMessage,'');
 });
 
 test('登记后的四次标题同步防抖，真实标题和定位词互不覆盖', async ctx => {
@@ -917,6 +1667,7 @@ test('同步事件写入异常不离开事件发射器；终态补写后才让�
   assert.equal((await h.get(id)).status,'running');
   assert.equal((await h.get(next)).status,'queued');
   assert.equal(h.desk.busy.size,1);
+  await assert.rejects(h.call('steer',{taskId:id,text:'已结束不得纠偏'}),/收尾/);
   assert.deepEqual(log.mock.calls.map(c=>c.arguments[0]),['Codex 事件未落盘：','Codex 结束事件未落盘：']);
   fault.mock.restore();
   ctx.mock.timers.tick(2000);

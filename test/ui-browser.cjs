@@ -1027,6 +1027,9 @@ test(
       assert.equal(await page.evaluate(() => window.copied), reply + '后半段。\n\n### 新增块');
     });
     await ctx.test('过程组、目录与详情在同一次快照后持续走秒，切任务先看顶部', async (sub) => {
+      // 切换任务可能跨过多个整秒。固定快照时刻核对初值，再让页面自己的定时器更新原节点。
+      await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 10_000)));
+      sub.after(() => page.clock.resume());
       await page.evaluate(() => {
         window.beforeTimer = structuredClone(window.fixture.tasks);
         const [a, b] = window.fixture.tasks;
@@ -1042,8 +1045,8 @@ test(
       await page.getByRole('button', { name: /检查配置示例/ }).click();
       await a.click();
       assert.equal(await page.locator('#content').evaluate((n) => n.scrollTop), 0);
-      assert.match(await page.locator('#elapsed').textContent(), /本轮 1[23] 秒 · 累计 1 分 0[56] 秒/);
-      assert.match(await page.locator('.task-row .state-waiting').textContent(), /^待回复 · 1[89] 秒/);
+      assert.equal(await page.locator('#elapsed').textContent(), '本轮 12 秒 · 累计 1 分 05 秒');
+      assert.match(await page.locator('.task-row .state-waiting').textContent(), /^待回复 · 18 秒/);
       assert.match(await page.locator('.step-summary').textContent(), /^正在执行：读取启动入口/);
       await page.evaluate(() => {
         const selectors = ['#elapsed', '.task-row .state-running', '.task-row .state-waiting',
@@ -1051,7 +1054,10 @@ test(
         window.timers = selectors.map((s) => document.querySelector(s).firstChild);
         window.timerText = window.timers.map((n) => n.data);
       });
-      await page.waitForFunction(() => window.timers.every((n, i) => n.isConnected && n.data !== window.timerText[i]));
+      await page.clock.fastForward(1000);
+      assert(await page.evaluate(() => window.timers.every((n, i) => n.isConnected && n.data !== window.timerText[i])));
+      assert.equal(await page.locator('#elapsed').textContent(), '本轮 13 秒 · 累计 1 分 06 秒');
+      assert.match(await page.locator('.task-row .state-waiting').textContent(), /^待回复 · 19 秒/);
       await page.evaluate(() => {
         window.fixture.tasks[0].events.push({ id: 'not-following', kind: 'progress', text: '顶部阅读时新到一条' });
         window.tick();
@@ -1423,14 +1429,12 @@ test(
             document.querySelector('.section-title').getBoundingClientRect().top) /
           innerHeight,
       );
-      assert(ratio > 0.55, '365px 详情页时间线应占首屏过半');
+      // 在断言前记录真实布局，便于定位窄栏中挤占时间线的控件。
+      await page.screenshot({path:path.join(artifacts,'side-panel.png'), animations:'disabled'});
+      assert(ratio > 0.55, '365px 详情页时间线应占首屏过半：' + ratio);
       ctx.diagnostic('365px 详情首屏时间线可用高度：' + (ratio * 100).toFixed(1) + '%');
       const gap = await page.locator('#content').evaluate((n) => n.scrollHeight - n.clientHeight);
       assert.equal(await page.locator('#bottom').isHidden(), gap < 65);
-      await page.screenshot({
-        path: path.join(artifacts, 'side-panel.png'),
-        animations: 'disabled',
-      });
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       await page.getByRole('button', { name: '返回会话目录' }).click();
       assert.equal(await page.getByRole('searchbox').inputValue(), '分析应用');
@@ -1855,7 +1859,7 @@ test('v2.3 工作台：紧凑总览、即时换语言、协作与竞态', { ...b
   await page.locator('#redispatch-task').click();
   const modal = page.locator('#dialog');
   assert.equal(await modal.locator('input').first().inputValue(), completed.title);
-  assert.equal(await modal.locator('textarea').inputValue(), completed.prompt);
+  assert.equal(await modal.locator('textarea[required]').inputValue(), completed.prompt);
   assert.equal(await modal.getByRole('combobox', { name: 'Model', exact: true }).innerText(), 'Fixture model');
   assert.equal(await modal.getByRole('combobox', { name: 'Reasoning Effort' }).innerText(), 'High');
   assert.equal(await modal.getByRole('combobox', { name: 'Permission Level' }).innerText(), 'Read-Only');
@@ -1884,4 +1888,265 @@ test('v2.3 工作台：紧凑总览、即时换语言、协作与竞态', { ...b
   state.tasks.find((item) => item.id === 'Queued').status = 'cancelled';
   await page.locator('#overview').waitFor({ state: 'hidden' });
   assert.deepEqual(errors, []);
+});
+
+// 走真实 HTTP Sidecar 和浏览器，只在 IPC 边界提供可控的按轮快照。所有写操作留在内存。
+test('v2.4 三语窄栏与宽屏：按轮纠偏、独立验收、证据和动态配置', {...browserOptions, timeout:60000}, async t=>{
+  const now = Date.now(), parent = {id:'p',title:'工作台改版',projectKey:'hud',projectName:'Summon HUD',taskCount:5};
+  const model = {id:'astra',name:'GPT-6.3-Astra',isDefault:true,
+    efforts:['low','medium','high','xhigh','max','ultra','persistent'],
+    serviceTiers:[{id:'priority',name:'Fast'},{id:'ultrafast',name:'Ultra Fast'},{id:'burst',name:'Burst'}]};
+  const item = (id,title,status,extra={})=>({id,parentId:'p',title,status,createdAt:now,updatedAt:now,
+    model:'astra',permission:'workspace-write',events:[],...extra});
+  const active = item('live','梳理启动流程，精简首屏依赖','running',{
+    actualModel:'astra',model:'other',turnNumber:2,turnId:'r2',actualEffort:'persistent',actualServiceTier:'ultrafast',
+    turnStartedAt:now-74000,summary:'逐一核对路由和配置加载顺序',cwd:'E:/Summon HUD',writePaths:['ui/','test/ui-browser.cjs'],
+    goal:{objective:'保证首屏只加载必要模块，并验证三语布局。',status:'active',tokensUsed:3150,tokenBudget:9000,timeUsedSeconds:68},
+    events:[{id:'g',kind:'progress',subtype:'goal',goalStatus:'active',title:'持久目标',text:'active'},
+      {id:'s',kind:'user',subtype:'steer',title:'反重力纠偏',deliveryStatus:'sending',text:'请保留当前的兼容入口。'}],
+  });
+  const stats = {fileCount:4,appliedFileCount:2,commandCount:2,failedCommandCount:1,declinedFileCount:1,
+    diffBytes:896,diffTruncated:true,scopeDeviationCount:1};
+  const review = item('review','核验侧栏的加载顺序','review_pending',{turnNumber:2,turnId:'rr',requireReview:true,
+    reviewStatus:'pending',artifactSummary:stats,turnStartedAt:now-63000,finishedAt:now-3000,actualEffort:'max',
+    summary:'已验证脚本顺序和加载行为。',events:[{id:'r',kind:'user',subtype:'review_rejected',title:'继续任务',text:'补齐边界用例。'}]});
+  const completed = item('done','统一控件样式','completed',{turnNumber:1,effort:'ultra',serviceTier:'priority',
+    summary:'已统一按钮布局并检查明暗主题。',events:[{id:'a',kind:'progress',subtype:'review_approved',text:'确认交付。'}]});
+  const state = {parents:[parent],tasks:[active,review,completed,
+    item('lock','更新工作区配置','queued',{model:'',waitingReason:'scope_conflict'}),
+    item('bad','复查旧版摘要','failed',{completedOnce:true,model:'unknown-model'})],
+    models:[model,{id:'other',name:'Analysis Mini',efforts:['low','newEffort'],serviceTiers:[{id:'burst',name:'Burst'}]}],
+    settings:{model:'astra',effort:'high',permission:'workspace-write',serviceTier:''},
+    uiPrefs:{locale:'zh-CN'},connection:{codex:{status:'connected'}}};
+  const calls=[], errors=[], sent = action => calls.filter(([a])=>a===action).map(([,p])=>p);
+  const diff = '--- ui/app.js\n+++ ui/app.js\n+<img src=x onerror=alert(1)>\n+' + 'x'.repeat(125) + '\n+第二页 🧭';
+  let revision=0, delivery='accepted', failReply=false, release, notifyPending;
+  const base=await serveSidecar(t,{updater:{getUpdateStatus:()=>({status:'up_to_date'})},call:async(action,p)=>{
+    if(action==='snapshot')return {...state,revision:++revision,detailTaskId:p.taskId || active.id};
+    calls.push([action,p]);
+    if(action==='steer')return {deliveryStatus:delivery};
+    if(action==='reply'){if(failReply)throw Error('本轮发送失败');return {};}
+    if(action==='uiPrefs'||action==='settings')return Object.assign(state[action],p);
+    if(action==='listContext')return [];
+    if(action==='dispatch')return {taskId:'done'};
+    if(action==='inspect'){
+      if(p.turnNumber===1){
+        if(release===null)await new Promise(resolve=>{release=resolve;notifyPending();});
+        return {files:[],commands:[],diff:'历史补丁',nextDiffOffset:null,artifactSummary:{fileCount:0}};
+      }
+      return {artifactSummary:stats,scopeDeviations:['docs/index.md'],diffBytes:896,diffTruncated:true,files:[
+        {path:'ui/style.css',kind:'update',status:'applied'},
+        {path:'ui/tmp.js',kind:'delete',status:'declined'},
+        {path:'ui/new.js',kind:'add',status:'failed'},
+        {path:'ui/help.md',kind:'update',status:'applied',movePath:'docs/index.md'}],
+        commands:[{command:'npm test',exitCode:0,status:'completed',durationMs:12450},
+          {command:'node --check ui/app.js',exitCode:1,status:'failed',durationMs:37}],
+        diff:p.diffOffset ? diff.slice(42) : diff.slice(0,42),diffOffset:p.diffOffset || 0,
+        nextDiffOffset:p.diffOffset ? null : 42,diffLength:diff.length};
+    }
+    throw Error('未预期的面板动作 '+action);
+  }});
+  const browser=await chromium.launch({headless:true,executablePath:process.env.UI_CHROMIUM_PATH});
+  t.after(async()=>{release?.();await browser.close();});
+  const page=await browser.newPage({viewport:{width:365,height:780},colorScheme:'dark',reducedMotion:'reduce'});
+  page.setDefaultTimeout(5000);
+  page.on('pageerror',e=>errors.push(e.message));
+  await page.addInitScript(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copied=text;}}}));
+  const $=selector=>page.locator(selector), row=id=>$('.task-row[data-key="'+id+'"]');
+  const sync=()=>page.evaluate(()=>window.summonBridge.reconnect());
+  const shot=async name=>{
+    const overflow=await page.evaluate(()=>[...document.querySelectorAll(
+      'html, .topbar, .crumb, #task-actions, .directory, #tree, .task-row, #stage, #content, #task-head, .evidence, #composer, .next-turn, #dialog-body, #settings-content'
+    )].filter(n=>n.clientWidth && n.scrollWidth>n.clientWidth+1).map(n=>n.id||n.className||n.tagName));
+    assert.deepEqual(overflow,[],name);
+    if(await $('#back').isVisible()){
+      const [back,...actions]=await $('.crumb button:visible').evaluateAll(nodes=>
+        nodes.map(n=>n.getBoundingClientRect().top));
+      assert.equal(back,actions[0],name+' 返回按钮应与首行对齐');
+      if(name==='followup-en-wrap') assert(actions.at(-1)>back,'窄屏须覆盖折行场景');
+    }
+    await page.screenshot({path:path.join(captureDir(),'v240-'+name+'.png'),animations:'disabled'});
+  };
+  const checkToast=async()=>{
+    await $('#toast').waitFor();
+    const header=await $('.topbar').boundingBox(), toast=await $('#toast').boundingBox();
+    assert(toast.y>=header.y+header.height,'提示不能遮挡顶栏');
+    const [contrast]=await measureContrast(page,[['提示文字','#toast']]);
+    assert(contrast.ratio>=contrast.threshold,'提示文字对比度不足');
+    t.diagnostic(`顶栏下方间距 ${toast.y-header.y-header.height}px，提示文字对比度 ${contrast.ratio.toFixed(2)}:1`);
+  };
+  const select=async(trigger,option)=>{
+    await trigger.click();
+    await page.getByRole('option').filter({hasText:option}).first().click();
+  };
+  const action = async (name,fn)=>{
+    const wait=page.waitForResponse(r=>r.url().endsWith('/api/action') && r.request().postDataJSON().action===name);
+    await fn();await wait;
+  };
+  await page.goto(base);
+  await row('live').waitFor();
+  assert.match(await row('live').innerText(),/GPT-6.3-Astra.*持久模式.*Ultra Fast/s);
+  assert.match(await row('lock').innerText(),/等范围.*默认模型/s);
+  assert.match(await row('bad').innerText(),/unknown-model/);
+  assert.equal(await $('.overview-review').textContent(),'1 待验收');
+  assert.equal(await row('review').getAttribute('data-task-clock'),null);
+  await shot('directory-zh-dark');
+  await $('[data-tab=active]').click();
+  assert.equal(await row('review').count(),0);
+  await $('[data-tab=waiting]').click();
+  assert.equal(await $('.task-row').count(),1);
+  await row('review').click();
+  await $('.review-banner').waitFor();
+  assert(await $('#stop-task').isHidden());
+  assert.equal(await $('#composer textarea, #composer button').count(),0);
+  assert.match(await $('.subtype-review_rejected').innerText(),/主脑打回返工/);
+  assert.equal(sent('inspect').length,0);
+  assert.match(await $('.evidence summary').innerText(),/文件 4.*拒绝 1.*命令 2.*失败 1.*范围偏离 1/s);
+  await shot('review-zh-dark');
+  await $('.evidence summary').click();
+  await $('.evidence-diff').waitFor();
+  assert.deepEqual(sent('inspect').map(p=>p.diffOffset),[undefined,42]);
+  assert.equal(await $('.evidence-diff').textContent(),diff);
+  assert.equal(await $('.evidence img').count(),0);
+  assert.match(await $('.evidence-body').innerText(),/已应用.*已拒绝.*失败.*移动.*退出码 0.*退出码 1.*37 ms/s);
+  await $('.evidence .event-copy').click();
+  assert.equal(await page.evaluate(()=>window.copied),diff);
+  await checkToast();
+  await $('.evidence-diff').scrollIntoViewIfNeeded();
+  assert(await $('.evidence-diff').evaluate(n=>n.scrollWidth>n.clientWidth &&
+    n.parentElement.getBoundingClientRect().right-n.getBoundingClientRect().right>=8),'长行滚动区域右侧应有留白');
+  await shot('evidence-zh-dark');
+  await select($('#evidence-turn'),'第 1 轮');
+  await page.getByText('历史补丁',{exact:true}).waitFor();
+  assert.match(await $('.evidence summary').innerText(),/历史证据.*第 1 轮.*文件 0/s);
+  await select($('#evidence-turn'),'第 2 轮');
+  await $('.evidence-diff').waitFor();
+  // 模拟上一轮读取迟到；用户已经切回当前轮时，不能用旧版覆盖。
+  release=null;
+  const pending=new Promise(resolve=>{notifyPending=resolve;});
+  await select($('#evidence-turn'),'第 1 轮');
+  await pending;
+  await page.getByText('正在读取证据…').waitFor();
+  await select($('#evidence-turn'),'第 2 轮');
+  await $('.evidence-diff').waitFor();
+  const oldResponse=page.waitForResponse(r=>r.url().endsWith('/api/action')&&r.request().postDataJSON().payload.turnNumber===1);
+  release();await oldResponse;
+  assert.equal(await $('.evidence-diff').textContent(),diff);
+  await $('#back').click();await $('[data-tab=all]').click();await row('live').click();
+  assert.match(await $('.detail-model').innerText(),/GPT-6.3-Astra.*持久模式.*Ultra Fast.*工作区可写.*第 2 轮/s);
+  assert.match(await $('.goal-card').innerText(),/3,150 \/ 9,000/);
+  assert.match(await $('.write-scope').innerText(),/test\/ui-browser/);
+  const steer=$('#steer-text');
+  await steer.fill('先别改接口');
+  await steer.evaluate(n=>{window.originalSteer=n;n.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));});
+  await steer.press('Control+Enter');
+  assert.equal(sent('steer').length,0);
+  await steer.evaluate(n=>n.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true})));
+  active.events[1].deliveryStatus='accepted';
+  await sync();
+  assert(await steer.evaluate(n=>n===window.originalSteer && n===document.activeElement));
+  assert.equal(await steer.inputValue(),'先别改接口');
+  await shot('steer-zh-dark');
+  delivery='unknown';
+  await action('steer',()=>steer.press('Control+Enter'));
+  await $('#composer .error').filter({hasText:'未自动重发'}).waitFor();
+  assert.deepEqual(sent('steer'),[{taskId:'live',turnId:'r2',text:'先别改接口'}]);
+  assert.equal(await steer.inputValue(),'先别改接口');
+  active.status='waiting';active.pending={requestId:0,kind:'question',text:'请确认输出格式。'};
+  await sync();
+  const reply=$('#followup-text');
+  assert.equal(await reply.inputValue(),'');
+  await reply.fill('列表');
+  await $('.extra-steer summary').click();
+  assert.equal(await steer.inputValue(),'先别改接口');
+  delivery='accepted';
+  await action('steer',()=>steer.press('Meta+Enter'));
+  assert.equal(await reply.inputValue(),'列表');
+  assert.equal(sent('reply').length,0);
+  await action('reply',()=>reply.press('Control+Enter'));
+  assert.deepEqual(sent('reply').at(-1),{taskId:'live',requestId:0,text:'列表'});
+  active.pending={kind:'approval',text:'允许修改文件？',options:['accept','decline'],requestId:'approval'};
+  await sync();await $('.extra-steer summary').click();await steer.fill('检查范围');
+  await shot('approval-zh-dark');
+  await action('steer',()=>steer.press('Control+Enter'));
+  assert.equal(sent('reply').length,1);
+  active.pending=null;active.status='running';active.stopRequested=true;
+  await sync();assert(await steer.isDisabled());assert.match(await $('#composer').innerText(),/正在停止/);
+  active.stopRequested=false;active.turnId=null;active.turnNumber=3;
+  await sync();assert(await steer.isDisabled());assert.match(await $('#composer').innerText(),/正在启动/);
+  active.turnId='r3';active.goal.tokenBudget=null;active.goal.status='paused';active.events[1].deliveryStatus='unknown';
+  await sync();assert.equal(await steer.inputValue(),'');assert.equal(await $('.goal-card progress').count(),0);
+  await page.emulateMedia({colorScheme:'light'});
+  state.uiPrefs.locale='ja';await sync();
+  assert.match(await $('.goal-card').innerText(),/一時停止中/);
+  assert.match(await $('.subtype-steer').innerText(),/自動再送/);
+  await shot('steer-ja-light');
+  await $('#back').click();await row('done').click();
+  await $('.next-turn').waitFor();await shot('followup-ja-light');
+  state.uiPrefs.locale='en';await sync();
+  await reply.fill('Continue');
+  await action('reply',()=>reply.press('Control+Enter'));
+  assert.deepEqual(sent('reply').at(-1),{taskId:'done',text:'Continue'});
+  await checkToast();
+  await shot('toast-en-light');
+  await select($('#next-effort'),'Persistent');
+  await select($('#next-serviceTier'),'Ultra Fast');
+  await reply.fill('Check tests');failReply=true;
+  await action('reply',()=>reply.press('Control+Enter'));
+  await $('#composer .error').filter({hasText:'本轮发送失败'}).waitFor();
+  assert.equal(await reply.inputValue(),'Check tests');
+  assert.deepEqual(sent('reply').at(-1),{taskId:'done',text:'Check tests',effort:'persistent',serviceTier:'ultrafast'});
+  assert(await $('#toast').isHidden(),'不能同时显示上次发送成功和本次失败');
+  await shot('followup-en-light');
+  await page.setViewportSize({width:320,height:780});
+  await shot('followup-en-wrap');
+  await page.setViewportSize({width:365,height:780});
+  failReply=false;
+  await select($('#next-model'),'Analysis Mini');
+  await select($('#next-effort'),'newEffort');
+  await select($('#next-serviceTier'),'Standard');
+  await action('reply',()=>reply.press('Control+Enter'));
+  assert.deepEqual(sent('reply').at(-1),{taskId:'done',text:'Check tests',model:'other',effort:'newEffort',serviceTier:''});
+  // 成功后回到继承；只有明确选择默认值的字段才传空串。
+  await page.waitForFunction(()=>!document.querySelector('.next-turn [data-changed]'));
+  await select($('#next-model'),'Default');
+  await select($('#next-effort'),'Default');
+  await reply.fill('Reset');
+  await action('reply',()=>reply.press('Control+Enter'));
+  assert.deepEqual(sent('reply').at(-1),{taskId:'done',text:'Reset',model:'',effort:''});
+  await page.setViewportSize({width:1120,height:800});
+  await row('review').click();await $('.evidence summary').click();await $('.evidence-diff').waitFor();
+  await shot('review-en-light');
+  await page.setViewportSize({width:365,height:780});
+  await $('#settings').click();await $('#tab-codex').click();
+  const settings=$('#settings-codex');
+  assert(await $('#toast').isHidden(),'设置页不应保留上一条续聊回执');
+  await select(settings.getByRole('combobox',{name:'Speed',exact:true}),'Fast');
+  await select(settings.getByRole('combobox',{name:'Reasoning Effort'}),'Persistent');
+  const boxes=await settings.locator('input[type=number]').evaluateAll(ns=>ns.map(n=>{
+    const {top,bottom}=n.getBoundingClientRect();
+    return [top,bottom];
+  }));
+  assert.equal(boxes.length,2);
+  assert.deepEqual(boxes[0],boxes[1],'不同高度的标签不应拉伸数字输入框');
+  t.diagnostic(`两个数字输入框的顶边和底边：${boxes[0].join(' / ')}px`);
+  await shot('settings-en-light');
+  await action('settings',()=>settings.locator('button[type=submit]').click());
+  assert.deepEqual(sent('settings').at(-1),{serviceTier:'priority',effort:'persistent'});
+  await $('#settings-back').click();await $('#task-actions button:last-child').click();
+  await $('#dialog details').first().locator('summary').click();
+  await $('#dialog textarea[required]').fill('New task');
+  await $('#write-paths').fill('ui/\n test/ui-browser.cjs ');
+  await $('#require-review').check();
+  await select($('#dialog').getByRole('combobox',{name:'Speed',exact:true}),'Ultra Fast');
+  await shot('dispatch-en-light');
+  assert(await $('#dialog .access-row .select-value').evaluateAll(ns=>ns.every(n=>n.scrollWidth<=n.clientWidth)));
+  await $('.dispatch-context > summary').click();
+  const sources=$('.dispatch-context .collab-choices').filter({hasText:'Include conclusions'});
+  assert.deepEqual(await sources.locator('input').evaluateAll(ns=>ns.map(n=>n.value)),['done']);
+  await action('dispatch',()=>$('#dialog button[type=submit]').click());
+  const request=sent('dispatch').at(-1);
+  assert.deepEqual(request.writePaths,['ui/','test/ui-browser.cjs']);assert.equal(request.requireReview,true);
+  assert.equal(request.serviceTier,'ultrafast');assert.equal(request.permission,undefined);
+  assert.deepEqual(errors,[]);
 });

@@ -112,7 +112,9 @@ test('API 校验正文和方法，只放行面板动作且探活不拉起调度�
     assert.equal((await handle(post('/api/action',{action,payload}))).status,200);
   assert.equal((await handle(post('/api/action',{action:'checkUpdate',payload:{remote:'bad'}}))).status,502);
   assert.deepEqual(updates,[['status'],['check',{force:true}],['apply','a'.repeat(40)]]);
-  for(const action of ['get','registerParent','noteParent','agentDispatch','agentReply','wait','stopIfIdle','health','constructor','__proto__'])
+  // 面板只能纠偏和取证，验收必须留在签名的主脑通道内。
+  for(const action of ['steer','inspect'])assert.ok(actions.includes(action));
+  for(const action of ['agentReview','review','agentSteer','capabilities','get','registerParent','noteParent','agentDispatch','agentReply','wait','stopIfIdle','health','constructor','__proto__'])
     assert.equal((await handle(post('/api/action',{action,payload:{}}))).status,403);
   for(const value of [null,[],1,{since:1.5},{taskId:4},{panelOpened:'true'},{parentId:''},{unspecified:1},
     {conversation:{id:'fake'}},{conversation:{id:null,workspaceUris:'/fixture'}},{conversation:{...conversation,cwd:'/fake'}}])
@@ -239,7 +241,7 @@ test('浏览器桥接：快照调度、重连、宿主主题和安全外链',asy
   queue.push({revision:4,tasks:[]});await run(0);
   assert.deepEqual(links,[true,false,true]);
   const scheduled=[...timers.keys()][0];
-  for(const action of ['snapshot','locate','listContext','updateStatus','checkUpdate','applyUpdate']){
+  for(const action of ['snapshot','inspect','locate','listContext','updateStatus','checkUpdate','applyUpdate']){
     queue.push({action});
     assert.equal((await bridge.action(action)).action,action);
     assert.equal([...timers.keys()][0],scheduled);
@@ -250,5 +252,10 @@ test('浏览器桥接：快照调度、重连、宿主主题和安全外链',asy
   queue.push({revision:5,tasks:[]});await run(0);
   queue.push({revision:6,tasks:[]});await bridge.reconnect();
   assert.deepEqual(seen.at(-1)[1],{taskId:'a',conversation});assert.deepEqual(states,[1,2,3,4,5,6]);
+  // 纠偏立即刷新；等待答复时快轮询，转待验收后降回普通频率。
+  queue.push({deliveryStatus:'accepted'},{revision:7,tasks:[{status:'waiting'}]});
+  await bridge.action('steer',{taskId:'a',text:'纠偏'});await run(0);
+  queue.push({revision:8,tasks:[{status:'review_pending'}]},{unchanged:true});
+  await run(750);await run(2200);
   stop();assert.equal(timers.size,0);
 });

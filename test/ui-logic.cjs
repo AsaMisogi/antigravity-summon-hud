@@ -3,7 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { eventKey, groupTimeline, stepStats, taskDuration, eventDuration, eventClock, pageTimeline, clipPinned,
-  isActiveTask, isLiveTask, TIMELINE_PAGE, updateLabels, updateNotice, defaultSelection,
+  isActiveTask, isLiveTask, needsReview, needsHumanInput, isDeliverable, isPendingTask, TIMELINE_PAGE, updateLabels, updateNotice, defaultSelection,
   taskOverview, quietMinutes, waitsForDeps, parseMarkdown, stripMarkdown, markdownLinkTarget, i18n } = require('../ui/components.js');
 i18n.setLocale('zh-CN');
 
@@ -288,7 +288,7 @@ test('进展子类型优先读协议字段，旧压缩事件和思考事件分�
     { current: undefined, completed: 4, tools: 1, thoughts: 1, compactions: 2, elapsed: 0 });
 });
 
-test('总览：依赖不重复算排队，续聊不撤销依赖，静默只看运行任务且严格超过三分钟', () => {
+test('总览：依赖不重复算排队，续聊撤销旧交付，静默只看运行任务且严格超过三分钟', () => {
   const now = Date.UTC(2026, 11, 8, 12);
   const tasks = [
     { id: 'silent', status: 'running', lastEventAt: now - 180_001, updatedAt: now },
@@ -300,12 +300,42 @@ test('总览：依赖不重复算排队，续聊不撤销依赖，静默只看�
     { id: 'ready', status: 'waiting', lastEventAt: now - 300_000 },
     { id: 'permit', status: 'approval', lastEventAt: now - 300_000 },
   ];
-  assert.deepEqual(taskOverview(tasks, now), { running: 2, queued: 2, blocked: 2, waiting: 2, quiet: 1 });
-  assert.equal(waitsForDeps(tasks[3], new Map(tasks.map(t => [t.id, t]))), false);
+  assert.deepEqual(taskOverview(tasks, now), { running: 2, queued: 1, blocked: 3, waiting: 2, review: 0, quiet: 1 });
+  assert.equal(waitsForDeps(tasks[3], new Map(tasks.map(t => [t.id, t]))), true);
   assert.equal(quietMinutes(tasks[0], now), 3);
   assert.equal(quietMinutes(tasks[1], now), 0);
   assert.equal(quietMinutes({status:'running', turnStartedAt:now - 245_000}, now), 4);
   assert.equal(quietMinutes({status:'running', lastEventAt:now - 245_000, turnStartedAt:now - 10_000}, now), 0);
   assert.equal(i18n.progressSubtype({kind:'progress', title:'Codex 正在重试', text:'retrying'}), 'retry');
   assert.equal(quietMinutes({ ...tasks[0], stopRequested: true }, now), 0);
+});
+
+// 验收与人工审批是两类待办，只有当前轮批准后才能作为来源。
+test('验收期间停表；交付资格与轮号绑定，旧版完成任务仍可引用', () => {
+  const item = {status:'review_pending',turnNumber:2,requireReview:true,reviewStatus:'pending',
+    turnStartedAt:10,finishedAt:50,completedOnce:true};
+  assert.ok(needsReview(item) && isPendingTask(item));
+  assert.ok(!needsHumanInput(item) && !isLiveTask(item) && !isActiveTask(item) && !isDeliverable(item));
+  assert.equal(taskDuration(item,9000).turn,40);
+  assert.equal(eventClock({phase:'started',time:15},item,9000).live,false);
+  assert.deepEqual(taskOverview([item,{status:'waiting'},{status:'queued',waitingReason:'dependency_review'}]),
+    {running:0,queued:0,blocked:1,waiting:1,review:1,quiet:0});
+  const done = {...item,status:'completed',reviewStatus:'approved'};
+  assert.ok(!isDeliverable({...done,approvedTurnNumber:1}));
+  assert.ok(isDeliverable({...done,approvedTurnNumber:2}));
+  assert.ok(isDeliverable({status:'completed'}));
+});
+
+test('三语事件以 subtype 为准，打回不误标为普通续聊', () => {
+  try {
+    for (const locale of i18n.SUPPORTED_LOCALES) {
+      i18n.setLocale(locale);
+      for (const subtype of ['goal','steer','review_rejected','review_approved']) {
+        const key='eventTitle.'+subtype;
+        assert.notEqual(i18n.t(key),key);
+        assert.equal(i18n.translateEventTitle({kind:'user',title:'继续任务',subtype}),i18n.t(key));
+      }
+      assert.equal(i18n.translateEventTitle({kind:'user',title:'反重力纠偏'}),i18n.t('eventTitle.steer'));
+    }
+  } finally { i18n.setLocale('zh-CN'); }
 });

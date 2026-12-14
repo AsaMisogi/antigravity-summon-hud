@@ -52,6 +52,14 @@
           <rect x="8" y="8" width="12" height="13" rx="2" />
           <path d="M16 8V3H3v13h5" />
         </symbol>
+        <!-- 实时纠偏与证据入口使用内联线稿，沿用旧安装器的三个脚本。 -->
+        <symbol id="icon-steer" viewBox="0 0 24 24">
+          <path d="M4 20 10 4l10 16-9-5zM11 15l-1-11" />
+        </symbol>
+        <symbol id="icon-evidence" viewBox="0 0 24 24">
+          <path d="M5 3h10l4 4v4M5 3v18h6M9 8h4M9 12h2" />
+          <circle cx="16" cy="16" r="4" /><path d="m19 19 3 3" />
+        </symbol>
         <symbol id="icon-update" viewBox="0 0 24 24">
           <path d="M12 16V4m-4 4 4-4 4 4M5 15v5h14v-5" />
         </symbol>
@@ -86,6 +94,7 @@
         <button id="update-notice" type="button" aria-controls="settings-view" hidden><span></span></button>
         <button id="settings" class="icon-btn" aria-label="调度设置" data-i18n-aria="topbar.settingsAria" title="调度设置" data-i18n-title="topbar.settingsAria"></button>
       </header>
+      <div id="toast" role="status" hidden></div>
       <!-- 原生 popover 负责 Esc、外部点击和触发器焦点恢复。 -->
       <section popover id="quota-pop" aria-labelledby="quota-title">
         <header>
@@ -156,6 +165,7 @@
           <div id="content" tabindex="-1"></div>
           <!-- 跳转胶囊固定在阅读区右下角，不随时间线滚动。 -->
           <div class="bottom-dock"><button id="bottom" hidden data-i18n="stage.toBottom">↓ 回到底部</button></div>
+          <!-- 问答和人工审批优先，纠偏始终使用单独的表单。 -->
           <div id="composer"></div>
         </main>
       </div>
@@ -182,7 +192,6 @@
         <header class="dialog-head"><h2 id="confirm-title"></h2></header>
         <div id="confirm-body"></div>
       </dialog>
-      <div id="toast" role="status" hidden></div>
     </div>
   </body>
 </html>
