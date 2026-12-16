@@ -34,7 +34,8 @@ function normalizeWritePaths(input = [], cwd) {
   return [...unique];
 }
 
-const isWriteTask = task => task.permission !== 'read-only';
+// 拥有写权限不等于本轮要写。没有意图字段的旧任务仍按实际权限推断。
+const isWriteTask = task => task.permission !== 'read-only' && task.workMode !== 'read';
 function effectiveScope(task) {
   if (!isWriteTask(task)) return [];
   // 空数组表示没有细分写范围，不能被解释为“不写文件”。
@@ -52,8 +53,9 @@ function scopesOverlap(pathsA, pathsB) {
 
 // 偏离是单向判断：获准写一个文件并不意味着可改它的父目录。保留协议中的原路径，
 // 方便验收者对照 diff。传入空范围（例如只读任务）时，任何实际修改都应提示。
-function findScopeDeviations(changedPaths, declaredPaths, cwd) {
-  const roots = normalizeWritePaths(declaredPaths,cwd);
+function findScopeDeviations(changedPaths, declaredPaths, cwd, {frozen = false} = {}) {
+  // 出队后新建的联接不能反向改变已授权的锁根；只解析实际改动一侧。
+  const roots = frozen ? declaredPaths : normalizeWritePaths(declaredPaths,cwd);
   const outside = new Map();
   for (const file of changedPaths) {
     const resolved = canonical(file,cwd);

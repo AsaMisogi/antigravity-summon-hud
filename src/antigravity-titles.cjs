@@ -149,10 +149,13 @@ class AntigravityTitles {
       const use = async candidate => {
         endpointReady = true;
         try {
-          const result = await fetchFrom(candidate,ids);
+          // 一个进程可能只管理本批中的部分会话。HTTP 成功不代表标题命中，
+          // 后续端点只查缺项，避免较旧的列表覆盖已从指定端点取到的标题。
+          const result = await fetchFrom(candidate,ids.filter(id => !titles.has(id)));
           for (const [id,title] of result) titles.set(id,title);
-          ok = true;
-          return true;
+          if (result.size) ok = true;
+          else lastError = '未找到目标会话标题。';
+          return ids.every(id => titles.has(id));
         } catch (err) { lastError = err.message; return false; }
       };
       if (target && await use(target)) return;

@@ -1,4 +1,4 @@
-# Codex 派单、续聊与验收协议（v2.4.0）
+# Codex 派单、续聊与验收协议（v2.5.0）
 
 同一项任务有三个标识：`taskId` 是 HUD 的任务，`threadId` 是可恢复的 Codex 会话，`turnId` 只标识一次实际执行。HUD 另用从 1 开始的 `turnNumber` 索引证据和验收版本。**运行中补充要求用 `codex_steer`，结束后续聊用 `codex_reply`，待验收时用 `codex_review`。**
 
@@ -7,7 +7,7 @@
 ## 一次派单怎样走到结果
 
 1. 调度器在出队转为 `running` 时递增 `turnNumber`。`CodexClient.connect()` 连接本机 CLI 的 app-server。登录由 Codex 负责，插件不打开认证文件。
-2. `open()` 调用 `thread/start`，把工作目录、模型和文件访问范围交给 Codex。这个线程另有一个 `summon_ask_parent` 工具：遇到必须向负责人确认的决定，Codex 可以调用它，停下来等答复。
+2. `open()` 调用 `thread/start`，把工作目录、模型和文件访问范围交给 Codex。新任务注册 `summon_ask_parent`（请示）、`summon_workspace_status`（查边界）、`summon_save_report`（交付报告）。资料板开关仅控制 `summon_read_context` 和 `summon_publish_note`。恢复原线程走 `thread/resume`，不重复注册，升级前的旧线程可能没有新增工具。
 3. `turn()` 把原始任务送入 `turn/start`，进展汇报要求和协作摘录放在独立的 `additionalContext` 中。可中断的轮次 ID 来自 `turn/started` 通知，不靠 RPC 应答推测；若完成通知先到，也会记录该轮的真实 ID。
 4. `item/started`、增量和 `item/completed` 更新同一条时间线记录。`turn/completed` 给出执行结果。轮次结束即退订，让 Codex 回收空闲运行时，不删除磁盘会话。下次用 `thread/resume` 恢复原会话，再启动新一轮。
 
@@ -15,7 +15,7 @@
 
 ## 运行中纠偏：只投递给指定轮次
 
-主脑调用 `codex_steer({taskId, text, turnId})`，或由用户在右栏「实时纠偏」中插话。仅 `running`、`waiting` 且已取得真实 `turnId` 的任务可接收；正在停止或收尾时拒绝。调用方可省略 `turnId`，传入时必须匹配当前轮。下发的 `turn/steer` 参数示例：
+主脑调用 `codex_steer({taskId, text, turnId, attachmentIds})`，或由用户在右栏「实时纠偏」中插话。仅 `running`、`waiting` 且已取得真实 `turnId` 的任务可接收；正在停止或收尾时拒绝。调用方可省略 `turnId`，传入时必须匹配当前轮。下发的 `turn/steer` 参数示例：
 
 ```json
 {
@@ -32,11 +32,11 @@
 - `accepted`：RPC 成功，或 `item/completed` 的 `userMessage.clientId` 与原事件 ID、轮次匹配。回显只更新原记录，不按相同文案猜测，也不重复插入。
 - `unknown`：20 秒超时、连接异常，或重启时发现未确认的发送。**不自动重发**；后续匹配的回显仍可确认。若服务端明确拒绝，撤销未确认记录并向调用方报错。
 
-纠偏不新开一轮、不改配置，也不消耗待答问题。回答普通问题仍须用 `codex_reply` 带对应的 `requestId`；人工审批仍由本人操作。
+纠偏不新开一轮、不改配置，也不消耗待答问题。回答普通问题仍须用 `codex_reply` 带对应的 `requestId`；人工审批仍由本人操作。每条连接最多保留 1024 个待回显的 `(threadId,turnId,clientId)`。即使已收到 `turn/completed` 并退订，也仅接受三者完全匹配的迟到回显；不重新接管线程。
 
 ## 续聊和返工：重新确认配置与权限
 
-终态续聊和打回返工共用入队逻辑。配置优先级为本次显式值、任务原设定、面板默认值。`model`、`effort`、`serviceTier` 传 `""` 表示清除该项覆盖，省略则继承。回答问题时禁止夹带这些配置、`permission` 或 `writePaths`。
+终态续聊和打回返工共用入队逻辑。模型、强度、速度和权限优先级为本次显式值、任务原设定、面板默认值。`model`、`effort`、`serviceTier` 传 `""` 表示清除该项覆盖，省略则继承。`workMode` 每轮单独声明，省略按本轮权限推断。回答问题时禁止夹带这些配置、`permission` 或 `writePaths`。
 
 | 请求 | HUD 发送的关键字段 |
 | --- | --- |
@@ -91,15 +91,63 @@
 - B 用 `fromTaskIds`：派单时就要求 A 可交付，冻结第 1 轮的轮号和最终回复事件 ID。A 后续返工不改这份引用。
 - B 用 `dependsOn`：每次调度都看 A 的**最新**交付资格。第 2 轮执行中或待验收时继续等；成功且按需通过验收后取第 2 轮结果。失败、取消或中断会级联取消仍在排队的下游，不回退到第 1 轮。同一来源同时出现时以 `dependsOn` 为准。
 
-## 写范围如何影响并行
+## 本轮工作模式和写范围
+
+`codex_dispatch`、终态 `codex_reply` 和 `codex_review(decision:"reject")` 共享下表。面板的 `dispatch`、`reply` 使用同名字段。**工作模式是行为约定，不是沙箱。** 纯分析、调研、审阅传 `workMode:"read"`，不会改变 `permission`。要求操作系统强制只读时仍须使用 `permission:"read-only"`，即使沙箱不可用也不会自动提权。`capabilities.sandboxNotice` 优先使用运行时确认的警告。
+
+| 本轮输入 | 视图的 `workMode` / `scopeMode` | `effectiveWritePaths` |
+| --- | --- | --- |
+| 只读权限，或显式声明只读意图 | `read` / `none` | `[]` |
+| 可写权限，写任务未细分范围 | `write` / `workspace` | 规范化工作目录组成的单项数组 |
+| 可写权限，写任务声明了目标 | `write` / `paths` | 规范化绝对路径数组 |
+
+旧数据和省略 `workMode` 的新请求都按权限推断：仅 `read-only` 推为读，其余推为写。只读权限显式配写模式、读任务传非空 `writePaths` 均报错。写转读清空范围，读转写重新确定；只有写转写省略 `writePaths` 才继承。视图直接展示这三个返回字段，不根据权限或空数组推测。
 
 [src/scope.cjs](../src/scope.cjs) 把 `writePaths` 当作调度约定，不是文件系统沙箱。相对路径按任务 `cwd` 解析，最多 128 项；解析已存在的最长祖先的真实路径，再拼回尚不存在的后缀。Windows 下统一大小写，目录联接也参与判断。
 
-只读任务不占写锁。可写任务默认锁整个工作目录，`[]` 表示清除细分范围；续聊省略则沿用原声明。不同父会话也共享调度器：路径相同或互为祖先时，后来的任务以 `scope_conflict` 排队，`blockedByTaskIds` 列出阻塞者。等待答复仍持锁；等待依赖或范围不占并发槽，调度器继续扫描不冲突的任务。已上报的实际写入若超出声明范围，列入 `scopeDeviations` 供验收核查。
+读任务不占写锁，仍受真实依赖、验收与并发名额限制。写任务传 `writePaths:[]` 清除细分范围。不同父会话共享调度器：写路径相同或互为祖先时，后来的任务以 `scope_conflict` 排队。等待答复仍持锁；排队不占执行槽。启动时冻结本轮模式与路径，锁和证据使用同一份范围；读任务上报的任何已应用改动均列入 `scopeDeviations`。
+
+## 会话标题与当前目录动态
+
+所有 `codex_*` 工具的成功结果、等待 CLI、`summon_read_context` 和执行上下文均返回 `parentId`、`parentTitle`、`parentTitleSource`。真实宿主标题或缓存的真实标题标记为 `antigravity`，其次为 `user_input`（用户输入定位词），最后为 `fallback`（短 ID）。后台等待跨父会话时分别看各任务的字段。模型端 `codex_context_list` 和 `summon_read_context` 返回 `{parentId,parentTitle,parentTitleSource,items:[...]}`，条目字段不变。面板和 IPC 的 `listContext` 仍返回数组。
+
+每轮 `turn/start` 前生成 `additionalContext["antigravity-summon:execution"]`（`kind:"application"`），含父会话信息、`taskId`、本轮三个范围字段和 `activePeers`。后者只看目录或路径重叠且处于 `running` / `waiting` 的其他任务。可用 `summon_workspace_status({})` 刷新，不发纠偏、不改变状态。
+
+- 同父条目：`{taskId,title,workMode,scopeMode,writePaths,status}`，其中 `writePaths` 是生效路径。
+- 跨父条目：改用仅本次有效的 `anonymousId`，省去任务 ID 和标题。父会话限定的 `blockedByTaskIds` 也只列同父 ID。
+- `codex_dispatch`、`codex_status`、`codex_wait`、`codex_capabilities` 有相关活动时附 `workspacePeers`；等待结果为任务数组时按任务查看。
+
+## 报告、附件和图片：面板对接
+
+### 报告只存一份正文
+
+`additionalContext["antigravity-summon:delivery"]` 引导短分析直接回复；长篇、多章节或代码证据较多的分析在允许写文件时调用 `summon_save_report({title,filename?,content})`，最终回复给出摘要、建议和路径。用户禁止写文件或指定仓库输出路径时遵从用户要求。工具绑定当前任务与轮次，在 `<home>/reports/<taskId>/turn-<n>/` 独占创建 Markdown，重名追加序号，正文按 UTF-8 最多 2 MiB。
+
+任务视图、状态和等待的 `reports` 为跨轮元数据数组，`inspect` 只列所查轮。每项 `{id,name,title,path,size,turnNumber,createdAt}`，大小为字节，时间为毫秒时间戳。时间线以 `{kind:"report",reportId,title,text}` 引用，`text` 为文件名。正文仅按 ID 获取。
+
+### 先上传，再把 ID 随消息发送
+
+1. 新任务用 `window.summonBridge.uploadAttachment(file,{parentId})`；已有任务用 `{taskId,parentId}`，有任务 ID 时父 ID 可省略。返回 `Attachment = {id,name,mime,size,isImage,width,height,previewable}`。非图片的宽高为 `null`。
+2. `bridge.action("dispatch",{parentId,prompt,attachmentIds,...})`、`bridge.action("reply",{taskId,text,attachmentIds,...})`、`bridge.action("steer",{taskId,text,attachmentIds,turnId?})`；对应 MCP 工具字段相同，父会话由宿主绑定。每次最多 10 个 ID；有附件时可空文本或省略文本。用户事件（含纠偏）的 `attachments?: Attachment[]` 不包含文件正文。
+3. `turn/start` 和 `turn/steer` 共用 `input`：文字为 `{type:"text",text,text_elements:[]}`，图片为 `{type:"localImage",path}`；纯图不发空文本。普通文件按名称、MIME、字节数、受控路径拼为参考说明。模型目录有 `inputModalities` 时原样保留。待答的普通文本问题使用文件引用；审批或结构化答题不能携带附件，可另用纠偏。
+4. 文件保存在 `<home>/attachments/<id><ext>`，随消息事务绑定任务，排队和重启均可恢复。启动及每 6 小时清理超过 24 小时的未提交草稿，不扫描删除已提交附件、报告或工具图片。
+
+### 预览只按登记 ID 读取
+
+原生 `imageView` 和 MCP / 动态工具的 `image`、`inputImage` 都投影为 `{kind:"tool",subtype:"imageView",title:"查看图片",text,media:[...]}`。每项 `{id,name,path,mime,size,width,height,source,available}`，来源为 `imageView`、`mcpToolCall` 或 `dynamicToolCall`。不可用字段可为 `null`。旧标题为 `imageView` 的事件按需转换，不改写历史；工具编码图片解码到 `attachments/media/`，不在时间线传 Base64。
+
+| `window.summonBridge` | Sidecar 同源 POST | 请求与成功结果 |
+| --- | --- | --- |
+| `uploadAttachment(file,meta)` | `/api/attachments/upload` | 单文件原始二进制，最大 20 MiB；URI 编码请求头 `X-Attachment-Name`、`X-Attachment-Mime`、`X-Task-Id`、`X-Parent-Id`，归属至少指定一项。返回 `Attachment` JSON。 |
+| `fetchMedia(params)` | `/api/media` | JSON `{taskId,eventId,mediaId,variant?}` 或 `{attachmentId}`，其中 `mediaId = media[i].id`。返回原图二进制，桥接返回 `Promise<Blob>`。`variant` 为展示提示，不转码。创建 Object URL 的视图负责释放。 |
+| `fetchReport(taskId,reportId)` | `/api/report` | JSON `{taskId,reportId}`，返回平铺的报告元数据及 `content` 字符串。 |
+
+三条路由沿用宿主令牌校验，不接受本机路径。预览解析已登记的真实文件，允许工作区外截图。按实际字节检查 PNG/JPEG/WebP/GIF，最大 20 MiB；返回对应 `Content-Type`、`Cache-Control: no-store` 和 `nosniff`。错误为非 2xx 的 `{error}`；面板应处理文件已移走或已改变的情况。
 
 ## 面板数字来自哪里
 
-- 上下文分子是 `thread/tokenUsage/updated.tokenUsage.last.totalTokens`，分母是 `modelContextWindow`；累计 Token 单独取 `total.totalTokens`。两者不能相加或互换。
+- 上下文分子是 `thread/tokenUsage/updated.tokenUsage.last.totalTokens`，分母是 `modelContextWindow`；累计 Token 单独取 `total.totalTokens`。视图为 `context: null | {used,limit,total,turnNumber}`。续聊入队即清空摘要，但保留上次用量。仅运行或等待中且轮号相符时按本轮实时显示；排队时 `turnNumber` 尚未递增。
+- `uiPrefs` 增加 `taskOpenPosition: "latest" | "top"`（默认 `"latest"`）和布尔值 `showTaskModel`、`showTaskEffort`、`showTaskSpeed`、`showTaskContext`（均默认 `true`）。用 `bridge.action("uiPrefs", patch)` 提交变更。
 - 模型目录、当前目录已启用的技能、已启用插件、可枚举的 MCP 工具分别读取。某一类读取失败不遮住其他类。MCP 工具不包括原生 shell 等内置工具，也不代表桌面窗口专用操作在 CLI 可用。
 
 协议升级时，用本机 `codex app-server generate-ts --experimental --out <临时目录>` 对照已安装版本的字段，再看 [官方 App Server 文档](https://developers.openai.com/codex/app-server/)。

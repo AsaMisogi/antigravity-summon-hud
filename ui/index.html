@@ -14,6 +14,14 @@
     <!-- 界面图标全在本文件定义。脚本只引用本地 symbol，不解析或拼接 SVG 文本。 -->
     <svg width="0" height="0" aria-hidden="true" style="position: absolute">
       <defs>
+        <symbol id="icon-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></symbol>
+        <symbol id="icon-jump" viewBox="0 0 24 24"><path d="M5 4h14M12 21V8m-6 6 6-6 6 6"/></symbol>
+        <symbol id="icon-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m4 17 4-4 3 3 5-6 5 6"/></symbol>
+        <symbol id="icon-report" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4"/></symbol>
+        <symbol id="icon-attach" viewBox="0 0 24 24"><path d="M20 11 11 20a5.3 5.3 0 0 1-7.5-7.5L13 3a3.5 3.5 0 0 1 5 5l-9.5 9.5a1.8 1.8 0 0 1-2.5-2.6L15 6"/></symbol>
+        <symbol id="icon-fit" viewBox="0 0 24 24"><path d="M4 10V5h5m6 0h5v5m0 4v5h-5m-6 0H4v-5"/></symbol>
+        <symbol id="icon-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+        <symbol id="icon-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
         <symbol id="icon-settings" viewBox="0 0 24 24">
           <path d="M4 7h6m4 0h6M4 17h10m4 0h2" />
           <circle cx="12" cy="7" r="2.2" />
@@ -131,7 +139,7 @@
                   type="search"
                   id="search"
                   placeholder="搜索项目、会话或任务" data-i18n-placeholder="directory.searchPlaceholder"
-                  aria-label="搜索项目、会话或任务" data-i18n-aria="directory.searchPlaceholder"
+                  aria-label="搜索项目、会话或任务" data-i18n-aria="directory.searchAria"
                 /><button id="clear-q" aria-label="清空搜索" data-i18n-aria="directory.clearSearch">×</button>
               </div>
               <button id="fold-all"></button>
@@ -160,11 +168,15 @@
         <main id="stage">
           <nav class="crumb">
             <button id="back" aria-label="返回会话目录" data-i18n-aria="stage.backAria"><span data-i18n="stage.back">返回目录</span></button><span id="crumb-text"></span>
+            <button id="crumb-status" hidden data-i18n-title="nav.top"></button>
             <div id="task-actions"></div>
           </nav>
           <div id="content" tabindex="-1"></div>
           <!-- 跳转胶囊固定在阅读区右下角，不随时间线滚动。 -->
-          <div class="bottom-dock"><button id="bottom" hidden data-i18n="stage.toBottom">↓ 回到底部</button></div>
+          <div class="bottom-dock"><div class="jump-pair">
+            <button id="top" hidden data-i18n-aria="nav.top" data-i18n-title="nav.top"></button>
+            <button id="bottom" hidden data-i18n-aria="nav.latest" data-i18n-title="nav.latest"></button>
+          </div></div>
           <!-- 问答和人工审批优先，纠偏始终使用单独的表单。 -->
           <div id="composer"></div>
         </main>
@@ -180,6 +192,7 @@
           <div id="settings-content"></div>
         </div>
       </main>
+      <dialog id="lightbox" aria-labelledby="image-name"></dialog>
       <dialog id="dialog" aria-labelledby="dialog-title">
         <header class="dialog-head">
           <h2 id="dialog-title"></h2>

@@ -35,4 +35,6 @@ function leaveInstallCwd(root) {
     process.chdir(os.homedir());
   }
 }
-module.exports = { dataDir, ipcDataDir, leaveInstallCwd };
+const reportsDir = (home = dataDir()) => path.join(home,'reports');
+const attachmentsDir = (home = dataDir()) => path.join(home,'attachments');
+module.exports = { dataDir, ipcDataDir, leaveInstallCwd, reportsDir, attachmentsDir };

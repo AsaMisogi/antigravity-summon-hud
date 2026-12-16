@@ -38,12 +38,16 @@ test('单次 IPC 等待携带两个相同超时值；摘要只摘本轮最终回
 
 // 单任务与批量唤醒共用同一摘要投影，不应将「待验收」降成普通完成。
 test('review_required 保留轮号和阻塞来源，不计入验收等待时间',async()=>{
-  const item={id:'a',status:'review_pending',turnNumber:2,reviewStatus:'pending',waitingReason:null,
+  const meta={parentId:'p',parentTitle:'父标题',parentTitleSource:'antigravity'};
+  const item={...meta,id:'a',status:'review_pending',turnNumber:2,reviewStatus:'pending',waitingReason:null,
+    workMode:'read',scopeMode:'none',effectiveWritePaths:[],reports:[{id:'report'}],
     blockedByTaskIds:[],turnStartedAt:10,finishedAt:50};
   for(const multi of [false,true]){
     const r=await runWait(parse('--tasks',multi?'a,b':'a','--timeout','20'),{call:async()=>({
       wakeReason:'review_required',timedOut:false,...(multi?{triggeredTaskId:'a',tasks:[item,
-        {id:'b',turnNumber:0,waitingReason:'dependency_review',blockedByTaskIds:['a']}]}:item)})});
+        {...meta,id:'b',turnNumber:0,waitingReason:'dependency_review',blockedByTaskIds:['a']}]}:item)})});
+    for(const [key,value] of Object.entries(meta)) assert.equal(r[key],value);
+    assert.equal(r.tasks[0].workMode,'read');assert.deepEqual(r.tasks[0].reports,item.reports);
     assert.equal(r.wakeReason,'review_required');assert.equal(r.triggeredTaskId,'a');
     assert.equal(r.tasks[0].turnNumber,2);assert.equal(r.tasks[0].reviewStatus,'pending');
     assert.equal(r.tasks[0].elapsedMs,40);

@@ -258,7 +258,7 @@ test('能力目录按服务端顺序保留完整模型信息、动态推理强�
   const model = {id:'catalog-id',model:'gpt-6.3-astra',displayName:'GPT-6.3-Astra',isDefault:true,
     description:'模型说明',defaultReasoningEffort:'medium',defaultServiceTier:'default',
     supportedReasoningEfforts:efforts.map(reasoningEffort => ({reasoningEffort,description:'说明：'+reasoningEffort})),
-    additionalSpeedTiers:['priority'],serviceTiers:tiers};
+    additionalSpeedTiers:['priority'],serviceTiers:tiers,inputModalities:['text','image']};
   client._rpc = async (method,p) => {
     if (method === 'model/list') return p.cursor === 'more'
       ? {data:[{model:'older',displayName:'旧模型'}]} : {data:[model,{hidden:true,model:'hidden'}],nextCursor:'more'};
@@ -269,11 +269,14 @@ test('能力目录按服务端顺序保留完整模型信息、动态推理强�
     if (method === 'plugin/list') throw Error('插件不可用');
     return {data:[{name:'local',tools:{read:{}}}]};
   };
+  client.connection.sandboxWarning='运行期诊断';
+  client.binaryInfo={sandboxNotice:'二进制推测'};
   const caps = await client.capabilities(cwd);
+  assert.equal(caps.sandboxNotice,'运行期诊断');
   assert.deepEqual(caps.models,[{
     id:model.model,name:model.displayName,description:'模型说明',isDefault:true,defaultEffort:'medium',efforts,
     effortDetails:efforts.map(value => ({value,description:'说明：'+value})),
-    defaultServiceTier:'default',serviceTiers:tiers,additionalSpeedTiers:['priority'],
+    defaultServiceTier:'default',serviceTiers:tiers,additionalSpeedTiers:['priority'],inputModalities:['text','image'],
   },{id:'older',name:'旧模型',description:'',isDefault:false,defaultEffort:null,efforts:[],effortDetails:[],
     defaultServiceTier:null,serviceTiers:[],additionalSpeedTiers:[]}]);
   assert.deepEqual([caps.skills,caps.plugins,caps.tools,caps.errors],[['开发'],[],['local/read'],{plugins:'插件不可用'}]);
@@ -542,4 +545,75 @@ test('握手错误可见且可重连；Windows 无包身份有中文提示，不
   assert.equal(fixed.status,'connected');
   assert.equal(fixed.reconnectCount,1);
   assert.match(fixed.lastError,/NO_PACKAGE/);
+});
+
+test('已退订线程仅接受同一纠偏三元组的迟到回显，不能串轮或重复确认',async ctx=>{
+  const {client,server,events}=wire();
+  ctx.mock.timers.enable({apis:['setTimeout']});
+  const pending=client.steer('a','t','修改',{clientUserMessageId:'c'});
+  ctx.mock.timers.tick(20001);
+  await assert.rejects(pending,{code:'ETIMEDOUT'});
+  server('turn/completed',{threadId:'a',turn:{id:'t',status:'completed'}});
+  assert.equal(client.owned.has('a'),false);
+  const echo=(threadId,turnId,clientId)=>server('item/completed',{threadId,turnId,item:{id:'u',type:'userMessage',clientId}});
+  echo('b','t','c'); echo('a','t2','c'); echo('a','t','other');
+  echo('a','t','c'); echo('a','t','c');
+  assert.deepEqual(events.map(e=>e.type),['done','steerConfirmed']);
+  assert.equal(client.unconfirmed.size,0);
+});
+
+test('工具注册不依赖资料板，启动与纠偏共用多模态输入，不把上下文混入正文',async()=>{
+  const {client,output,server}=wire(), calls=[];
+  client.connect=async()=>{};
+  client._rpc=async(method,params)=>{
+    calls.push({method,params});
+    if (method==='thread/start') return {thread:{id:'a'}};
+    if (method==='turn/start') server('turn/started',{threadId:'a',turn:{id:'t'}});
+    return {};
+  };
+  await client.open({cwd:process.cwd(),executionTool:(name,args,turnId)=>({name,args,turnId})});
+  assert.deepEqual(calls[0].params.dynamicTools.map(t=>t.name),['summon_ask_parent','summon_workspace_status','summon_save_report']);
+  const file={name:'图.png',mime:'image/png',size:20,isImage:true,path:'C:\\cache\\1.png'};
+  const doc={name:'记录.txt',mime:'text/plain',size:42,isImage:false,path:'C:\\cache\\2.txt'};
+  const execution={parentId:'p',parentTitle:'宿主标题',parentTitleSource:'antigravity',workMode:'read',effectiveWritePaths:[],activePeers:[]};
+  await client.turn('a','',{attachments:[file],execution});
+  const {input,additionalContext}=calls.at(-1).params;
+  assert.deepEqual(input,[{type:'localImage',path:file.path}]);
+  assert.match(additionalContext['antigravity-summon:execution'].value,/宿主标题/);
+  assert.match(additionalContext['antigravity-summon:delivery'].value,/summon_save_report/);
+  await client.steer('a','t','',{attachments:[doc,file]});
+  const mixed=calls.at(-1).params.input;
+  assert.deepEqual(mixed[1],input[0]);
+  for (const s of [doc.name,doc.mime,'42',JSON.stringify(doc.path)]) assert.ok(mixed[0].text.includes(s));
+  for(const tool of ['summon_workspace_status','summon_save_report']){
+    server('item/tool/call',{threadId:'a',turnId:'t',tool,arguments:{}},9);
+    assert.deepEqual(JSON.parse(output.at(-1).result.contentItems[0].text),{name:tool,args:{},turnId:'t'});
+  }
+});
+
+test('imageView、MCP、动态工具图片按魔数落盘并只投影元数据；无效图不回显编码',ctx=>{
+  const fs=require('node:fs'),path=require('node:path');
+  const home=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'hud-codex-images-'));
+  ctx.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const {client,server,events}=wire();
+  client.contextHandlers.set('a',{home,cwd:home});
+  const jpeg=fs.readFileSync(path.join(__dirname,'../ui/assets/wechat-reward.jpg'));
+  const data=jpeg.toString('base64');
+  fs.writeFileSync(path.join(home,'test.png'),jpeg);
+  for(const item of [
+    {type:'imageView',path:'test.png'},
+    {type:'mcpToolCall',result:{content:[{type:'image',data,mimeType:'image/png'}]}},
+    {type:'dynamicToolCall',tool:'image',contentItems:[{type:'inputImage',imageUrl:'data:image/jpeg;base64,'+data}]},
+    {type:'dynamicToolCall',tool:'invalid',contentItems:[{type:'inputImage',imageUrl:'data:image/svg+xml;base64,PHN2Zy8+'}]}
+  ]) server('item/completed',{threadId:'a',turnId:'t',item:{...item,id:item.type}});
+  assert.equal(events.length,4);
+  for(const e of events.slice(0,3)){
+    const [image]=e.media;
+    assert.deepEqual([e.kind,e.subtype,e.title,image.available,image.mime,image.size],
+      ['tool','imageView','查看图片',true,'image/jpeg',jpeg.length]);
+    assert.ok(image.width>0 && image.height>0 && image.id);
+    assert.deepEqual(fs.readFileSync(image.path),jpeg);
+  }
+  assert.equal(events[3].media[0].available,false);
+  assert.doesNotMatch(JSON.stringify(events),/base64|PHN2Zy8\+|\/9j\/4/);
 });

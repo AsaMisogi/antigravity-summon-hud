@@ -15,6 +15,9 @@ class Store {
       CREATE INDEX IF NOT EXISTS by_parent ON tasks(parent);
       CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), id TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(task,id));
       CREATE TABLE IF NOT EXISTS prefs(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS attachments(
+        id TEXT PRIMARY KEY, data TEXT NOT NULL, submitted_to TEXT REFERENCES tasks(id), created_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS draft_age ON attachments(created_at) WHERE submitted_to IS NULL;
       CREATE TABLE IF NOT EXISTS context_items(
         id TEXT PRIMARY KEY, parent_id TEXT NOT NULL REFERENCES parents(id), key TEXT,
         kind TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL, source_task_id TEXT,
@@ -49,6 +52,27 @@ class Store {
   }
   events(id) {
     return this.sql('SELECT id,data FROM events WHERE task=? ORDER BY seq').all(id).map(r => this.decode(r,'events')).filter(Boolean);
+  }
+  // 草稿可能早于父会话首笔历史；首次投递在事件事务内绑定到唯一任务。
+  // 提交标记独立于事件，清理时不扫描聊天内容，也不依赖任务是否还在排队。
+  addAttachment(row) {
+    this.sql('INSERT INTO attachments(id,data,created_at) VALUES(?,?,?)').run(row.id,JSON.stringify(row),Date.now());
+  }
+  attachment(id) {
+    const row = this.sql('SELECT id,data,submitted_to FROM attachments WHERE id=?').get(id);
+    const data = row && this.decode(row,'attachments');
+    return data && {...data,submittedTo:row.submitted_to};
+  }
+  submitAttachment(id,taskId) {
+    if (!this.sql('UPDATE attachments SET submitted_to=? WHERE id=? AND (submitted_to IS NULL OR submitted_to=?)')
+      .run(taskId,id,taskId).changes) throw Error('附件已失效或不属于此任务。');
+  }
+  expiredDrafts(before) {
+    return this.sql('SELECT id,data FROM attachments WHERE submitted_to IS NULL AND created_at<?').all(before)
+      .map(row => this.decode(row,'attachments')).filter(Boolean);
+  }
+  removeDraft(id) {
+    this.sql('DELETE FROM attachments WHERE id=? AND submitted_to IS NULL').run(id);
   }
   event(task, id) {
     const r = this.sql('SELECT id,data FROM events WHERE task=? AND id=?').get(task, id);
@@ -144,7 +168,15 @@ class Store {
   }
   // 只撤销明确提交失败的那一条答复；同一任务的并发事件保持原顺序。
   removeEvent(task,id) {
+    const files = this.event(task,id)?.attachments;
     this.sql('DELETE FROM events WHERE task=? AND id=?').run(task,id);
+    // 明确拒绝后，若该文件从未用于其他消息，恢复为可重试的草稿。
+    // 只在撤销带附件的事件时检查历史，不影响正常投递或状态更新。
+    if (files?.length) {
+      const used = new Set(this.events(task).flatMap(e => (e.attachments || []).map(f => f.id)));
+      for (const file of files) if (!used.has(file.id))
+        this.sql('UPDATE attachments SET submitted_to=NULL WHERE id=? AND submitted_to=?').run(file.id,task);
+    }
   }
   preference(k) {
     const r = this.sql('SELECT data FROM prefs WHERE id=?').get(k);

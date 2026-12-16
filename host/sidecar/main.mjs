@@ -8,7 +8,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { call as ipcCall } from '../../src/client.cjs';
 import { createUpdater, UPDATE_ACTIONS, updateAction } from '../../src/updater.cjs';
 import { panelMeta, panelScript } from '../../src/install-meta.cjs';
-import { leaveInstallCwd } from '../../src/paths.cjs';
+import { dataDir, leaveInstallCwd } from '../../src/paths.cjs';
+import media from '../../src/media.cjs';
 import actions from '../../host/ui-actions.cjs';
 import { uuid } from '../../src/antigravity-conversations.cjs';
 
@@ -45,7 +46,8 @@ const assets = new Map([
   ['/app.js', ['app.js', 'application/javascript']],
   ['/assets/wechat-reward.jpg', ['assets/wechat-reward.jpg', 'image/jpeg']]
 ]);
-const apiMethods = new Map([['/api/snapshot','POST'], ['/api/action','POST'], ['/api/health','GET']]);
+const apiMethods = new Map([['/api/snapshot','POST'], ['/api/action','POST'], ['/api/health','GET'],
+  ['/api/attachments/upload','POST'],['/api/media','POST'],['/api/report','POST']]);
 const result = (status, body, type) => ({status, body, contentType:Buffer.isBuffer(body) ? type : type + '; charset=utf-8',
   headers:{'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff'}});
 const json = (status, data) => result(status, JSON.stringify(data), 'application/json');
@@ -84,7 +86,28 @@ async function readBody(req) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-function sidecarRoutes({call=ipcCall,uiDir=uiRoot,bridgePath=bridgeFile,pin=false,updater=createUpdater({root:pluginRoot})}={}) {
+// 不接收路径、URL 或客户端给出的媒体类型作为读取依据。variant 是展示提示，
+// 无需缩放/转码即可预览，浏览器自行按缩略或原图布局显示同一份字节。
+function validFileRequest(data,report) {
+  if (!record(data)) return false;
+  const keys = report ? ['taskId','reportId'] : data.attachmentId !== undefined
+    ? ['attachmentId'] : ['taskId','eventId','mediaId'];
+  return keys.every(k => validId(data[k])) && Object.keys(data).every(k =>
+    keys.includes(k) || (!report && k === 'variant' && validId(data.variant)));
+}
+async function uploadAttachment(req,home,call) {
+  if (Number(header(req,'content-length')) > media.MAX_FILE) return json(413,{error:'文件超过 20 MiB。'});
+  try {
+    const read = key => decodeURIComponent(header(req,'x-'+key) || '') || undefined;
+    const meta = {name:read('attachment-name'),mime:read('attachment-mime'),taskId:read('task-id'),parentId:read('parent-id')};
+    if (!meta.taskId && !meta.parentId) throw Error('上传附件须指定任务或父会话。');
+    const chunks = req.iterator ? req.iterator({destroyOnReturn:false}) : req.body || [];
+    const file = await media.upload(home,chunks,meta,p => call('registerAttachment',p));
+    return json(200,file);
+  } catch (err) { return json(err.code === 'ETOOBIG' ? 413 : 400,{error:err.message}); }
+}
+
+function sidecarRoutes({call=ipcCall,home=dataDir(),uiDir=uiRoot,bridgePath=bridgeFile,pin=false,updater=createUpdater({root:pluginRoot})}={}) {
   const meta = panelScript(panelMeta(pluginRoot,'/assets/wechat-reward.jpg'));
   async function readAsset(pathname) {
     const [file,type] = assets.get(pathname);
@@ -110,9 +133,21 @@ function sidecarRoutes({call=ipcCall,uiDir=uiRoot,bridgePath=bridgeFile,pin=fals
         return json(200, {sidecar:{ok:true}, daemon:{...await call('health', {}, {start:false}), ok:true}});
       } catch { return json(503, {sidecar:{ok:true}, daemon:{ok:false}}); }
     }
+    if (pathname === '/api/attachments/upload') return uploadAttachment(req,home,call);
     let data;
     try { data = await readBody(req); }
     catch (err) { return json(400, {error:err instanceof SyntaxError ? '请求体不是有效 JSON。' : err.message}); }
+    if (pathname === '/api/report' || pathname === '/api/media') {
+      const report = pathname === '/api/report';
+      if (!validFileRequest(data,report)) return json(400,{error:'请只提供已登记的文件标识。'});
+      try {
+        if (report) return json(200,await call('readReport',data));
+        // IPC 仅传已核验的真实路径，不传大图；输出前对实际读到的字节再次验头。
+        const file = await call('resolveMedia',data);
+        const {bytes,mime} = await media.readImage(file.path);
+        return result(200,bytes,mime);
+      } catch { return json(404,{error:report ? '报告不存在或不可用。' : '图片不存在或不可预览。'}); }
+    }
     let action = 'snapshot', payload = data;
     if (pathname === '/api/action') {
       if (!record(data) || Object.keys(data).some(key => key !== 'action' && key !== 'payload'))

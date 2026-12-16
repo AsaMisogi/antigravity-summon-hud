@@ -101,3 +101,15 @@ test('不应答的回环服务器在 2500ms 后退出，且仍能诊断端点已
   assert.deepEqual([result.ok,result.endpointReady,result.titles.size],[false,true,0]);
   assert.match(result.lastError,/请求超时/);
 });
+
+test('提示端点正常但不含目标标题时，继续查询发现的有效端点',async t=>{
+  const miss=await serverFor(t,(_,res)=>send(res,{conversations:[]}));
+  const hit=await serverFor(t,(_,res)=>send(res,{conversation:{id:'p',annotations:{title:'后续命中'}}}));
+  fs.writeFileSync(path.join(miss.dir,'live.json'),JSON.stringify({pid:process.pid,httpPort:hit.port,csrfToken:token}));
+  const client=new AntigravityTitles(miss.dir);
+  client.setHint('p',{lsAddress:'127.0.0.1:'+miss.port,csrfToken:token});
+  const result=await client.fetch(['p']);
+  assert.equal(result.ok,true);
+  assert.equal(result.titles.get('p'),'后续命中');
+  assert.equal(hit.calls.length,1);
+});

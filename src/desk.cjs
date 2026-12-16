@@ -11,7 +11,8 @@ const {patchPrefs,knownPref} = require('./ui-prefs.cjs');
 const {homedir} = require('node:os');
 const {waitMs} = require('./ipc.cjs');
 const {ContextBoard,ContextInputError,ids,keyOf} = require('./context.cjs');
-const {RpcResponseError} = require('./codex.cjs');
+const {RpcResponseError,withReferences} = require('./codex.cjs');
+const media = require('./media.cjs');
 const {normalizeWritePaths,effectiveScope,scopesOverlap,findScopeDeviations} = require('./scope.cjs');
 const {AntigravityTitles} = require('./antigravity-titles.cjs');
 const {isSubagent,SUBAGENT,workspaceFromUris,readConversation} = require('./antigravity-conversations.cjs');
@@ -37,18 +38,25 @@ const BAD_DEPENDENCY = new Set(['cancelled','interrupted','failed']);
 // completedOnce 只为旧版读者保留。可交付性只由当前轮决定，历史成功不能盖过新失败。
 const isDeliverable = t => t?.status === 'completed' && (!t.requireReview ||
   (t.reviewStatus === 'approved' && t.approvedTurnNumber === t.turnNumber));
-const hasConfig = p => ['permission','model','effort','serviceTier','writePaths'].some(key => p[key] !== undefined);
+const hasConfig = p => ['permission','model','effort','serviceTier','workMode','writePaths'].some(key => p[key] !== undefined);
+// 旧任务和旧证据只在读取时推断；工作模式与访问权限是两条独立的轴。
+function scopeFields(t, paths = t.effectiveWritePaths) {
+  const workMode = t.permission === 'read-only' ? 'read' : t.workMode ?? 'write';
+  return {workMode,scopeMode:workMode === 'read' ? 'none' : t.writePaths?.length ? 'paths' : 'workspace',
+    effectiveWritePaths:workMode === 'read' ? [] : paths ?? effectiveScope(t)};
+}
 const emptyConnection = () => ({status:'idle',binaryPath:null,binaryKind:null,pid:null,connectedAt:null,
   lastActivityAt:null,lastError:null,lastErrorAt:null,reconnectCount:0,sandboxWarning:null});
 const clean = (v, n = 160) => (typeof v === 'string' ? v.trim().slice(0, n) : '');
 const fail = (msg) => {
   throw new Error(msg);
 };
-function content(v) {
-  if (typeof v !== 'string' || !v.trim()) fail('请填写任务或回复内容。');
+function content(v = '', files = []) {
+  if (typeof v !== 'string' || (!v.trim() && !files.length)) fail('请填写任务或回复内容。');
   if (v.length > 150000) fail('内容超过 150000 字符，请缩短后发送。');
   return v;
 }
+const attachmentFields = files => files.length ? {attachments:files.map(media.attachmentView)} : {};
 function options(input, base) {
   const out = { ...base };
   for (const k of ['model', 'effort', 'serviceTier', 'permission', 'maxConcurrent','sharedContextEnabled','defaultWaitCapSec'])
@@ -85,6 +93,7 @@ function newArtifact(t) {
   return {turnNumber:t.turnNumber,turnId:t.turnId,requestedModel:t.model,requestedEffort:t.effort,
     requestedServiceTier:t.serviceTier ?? '',actualServiceTier:t.actualServiceTier ?? null,goal:t.goal ?? null,
     requestedPermission:t.permission,cwd:t.cwd,writePaths:t.writePaths,startedAt:t.turnStartedAt,
+    ...scopeFields(t),
     actualModel:t.actualModel ?? null,actualEffort:t.actualEffort ?? null,actualPermission:t.actualPermission ?? null,
     approvalPolicy:t.approvalPolicy ?? null,status:t.status,finishedAt:t.finishedAt ?? null,
     durationMs:t.finishedAt == null || t.turnStartedAt == null ? null : Math.max(0,t.finishedAt-t.turnStartedAt),
@@ -127,8 +136,7 @@ function recordTool(a, e, entry) {
     }
     a.files = [...files.values()];
     const changed = a.files.filter(f => f.status === 'applied').flatMap(f => f.movePath ? [f.path,f.movePath] : [f.path]);
-    const roots = a.requestedPermission === 'read-only' ? [] : a.writePaths.length ? a.writePaths : ['.'];
-    a.scopeDeviations = findScopeDeviations(changed,roots,a.cwd);
+    a.scopeDeviations = findScopeDeviations(changed,a.effectiveWritePaths,a.cwd,{frozen:true});
   }
 }
 
@@ -171,6 +179,9 @@ class Desk extends EventEmitter {
     this.ephemeralParents = new Map();
     this.readConversation = conversationReader;
     this.tasks = new Map(store.tasks().map((x) => [x.id, x]));
+    this.cleanDrafts();
+    this.draftTimer = setInterval(() => this.cleanDrafts(),6*3600000);
+    this.draftTimer.unref();
     this.threads = new Map();
     this.busy = new Set();
     this.streams = new Map();
@@ -231,6 +242,10 @@ class Desk extends EventEmitter {
       // 老任务从未选过加速，不能在续聊时替它套用后来开启的面板加速设置。
       t.serviceTier ??= '';
       t.writePaths ??= [];
+      Object.assign(t,scopeFields(t));
+      t.reports ??= [];
+      if (t.context && t.context.turnNumber == null) t.context.turnNumber = t.turnNumber;
+      if (t.status === 'queued') setSummary(t);
       t.permissionEnforced ??= true;
       t.questions ??= [];
       if (t.threadId) this.threads.set(t.threadId, t.id);
@@ -268,6 +283,7 @@ class Desk extends EventEmitter {
       for (const e of entries) {
         // 续聊标记属于即将启动的新轮；迟到的纠偏状态更新则保留原事件的轮号。
         e.turnNumber ??= next.turnNumber;
+        if (e.kind === 'user') for (const file of e.attachments || []) this.store.submitAttachment(file.id,t.id);
         this.store.putEvent(t.id,e);
         if (eligible(e)) {
           // 晚到的增量仍更新原事件；不能把更晚创建的问题挤出摘要。
@@ -303,6 +319,44 @@ class Desk extends EventEmitter {
   parent(id) {
     return this.ephemeralParents.get(id) || this.parents.get(id) || fail('未找到父会话，请先从反重力会话调用插件。');
   }
+  // 每次取最新登记/同步的投影，而不是派单时复制标题。只挑出展示字段，
+  // 不把 Hook 的连接提示、定位语句或工作区列表混入模型上下文。
+  parentMeta(parentId,{live = true} = {}) {
+    const p = parentView(this.parent(parentId));
+    // 任务可能长时间排队或运行；开轮/动态查询时重新看一次宿主索引。
+    // 列表及刚经 Hook 验证的视图直接取缓存，避免按历史任务反复打开宿主数据库。
+    const title = live && clean(this.readConversation(parentId)?.title);
+    if (title) return {parentId,parentTitle:title,parentTitleSource:'antigravity'};
+    if (p.titleSource === 'antigravity' && p.title) return {parentId,parentTitle:p.title,parentTitleSource:'antigravity'};
+    return {parentId,parentTitle:p.locateText || '反重力会话 · '+parentId.slice(0,8),
+      parentTitleSource:p.locateText ? 'user_input' : 'fallback'};
+  }
+  workspacePeers(t,run = this.runs.get(t.id)) {
+    const own = run || scopeFields(t);
+    const roots = [run?.workspace ?? normalizeWritePaths(['.'],t.cwd)[0],...own.effectiveWritePaths];
+    const activePeers = [];
+    for (const id of this.busy) {
+      if (id === t.id) continue;
+      const peer = this.tasks.get(id), other = this.runs.get(id);
+      if (!other || !ACTIVE.has(peer.status) || !scopesOverlap(roots,[other.workspace,...other.effectiveWritePaths])) continue;
+      // 匿名编号仅在本次快照内有效，不提供跨父会话可追踪的任务标识。
+      activePeers.push({...(peer.parentId === t.parentId ? {taskId:id,title:peer.title} :
+        {anonymousId:'peer-'+(activePeers.length+1)}),workMode:other.workMode,scopeMode:other.scopeMode,
+        writePaths:other.effectiveWritePaths,status:peer.status});
+    }
+    return activePeers;
+  }
+  executionContext(t,run = this.runs.get(t.id)) {
+    const own = run || scopeFields(t);
+    return {...this.parentMeta(t.parentId),taskId:t.id,workMode:own.workMode,scopeMode:own.scopeMode,
+      effectiveWritePaths:own.effectiveWritePaths,activePeers:this.workspacePeers(t,run)};
+  }
+  // 只在查询单项、等待和能力发现时计算，面板全量快照不逐个扫描历史任务的目录。
+  workspaceInfo(t) {
+    if (!this.busy.size || (this.busy.size === 1 && this.busy.has(t.id))) return {};
+    const activePeers = this.workspacePeers(t);
+    return activePeers.length ? {workspacePeers:activePeers} : {};
+  }
   commitParent(parent) {
     this.parents.set(parent.id,parent);
     this.ephemeralParents.delete(parent.id);
@@ -314,13 +368,14 @@ class Desk extends EventEmitter {
       fail('当前父会话中没有这个任务。');
     return t;
   }
-  view(t, detail = false) {
-    const { nextText, questions, stopRequested, summaryEventId, sharedContextOverride, completedOutput,
+  view(t, detail = false, scoped = false) {
+    const { nextText, nextAttachmentIds, questions, stopRequested, summaryEventId, sharedContextOverride, completedOutput,
       frozenRefs, permissionEnforced, sendingSteers, resetServiceTier, ...v } = t;
     const {waitingReason,blockedByTaskIds} = t.status === 'queued' ? this.blockers(t)
       : {waitingReason:null,blockedByTaskIds:[]};
     return {
       ...v,
+      ...this.parentMeta(t.parentId,{live:false}),...scopeFields(t),
       model:t.model ?? '',effort:t.effort ?? '',serviceTier:t.serviceTier ?? '',
       actualServiceTier:t.actualServiceTier ?? null,goal:t.goal ?? null,
       actualModel:t.actualModel ?? null,actualEffort:t.actualEffort ?? null,actualPermission:t.actualPermission ?? null,
@@ -330,7 +385,9 @@ class Desk extends EventEmitter {
       finishedAt:t.finishedAt ?? null,
       priorDurationMs:t.priorDurationMs ?? 0,
       dependsOn:t.dependsOn ?? [],
-      waitingReason,blockedByTaskIds,
+      // 父会话绑定的模型查询也不能从旧的阻塞字段反推出匿名任务 ID。
+      // 本人跨会话面板仍保留完整跳转能力。
+      waitingReason,blockedByTaskIds:scoped ? blockedByTaskIds.filter(id => this.tasks.get(id)?.parentId === t.parentId) : blockedByTaskIds,
       waitingOnDeps:waitingReason === 'dependency' || waitingReason === 'dependency_review',
       lastEventAt:t.lastEventAt ?? null,
       contextIds:t.contextIds ?? [],
@@ -339,7 +396,7 @@ class Desk extends EventEmitter {
       sharedContextEnabled:t.sharedContextEnabled ?? false,
       stopRequested: Boolean(stopRequested),
       pending: questions?.[0] || null,
-      ...(detail ? { events: this.store.events(t.id) } : {}),
+      ...(detail ? { events: this.store.events(t.id).map(e => media.eventView(e,t.cwd)) } : {}),
     };
   }
   // 展示与出队共用这一个判定，避免面板解释和实际调度不一致。所有父会话共享 busy；
@@ -349,7 +406,7 @@ class Desk extends EventEmitter {
     if (deps.length) return {waitingReason:deps.some(id => this.tasks.get(id)?.status === 'review_pending')
       ? 'dependency_review' : 'dependency',blockedByTaskIds:deps};
     scope ??= effectiveScope(t);
-    const conflicts = scope.length ? [...this.busy].filter(id => scopesOverlap(scope,this.runs.get(id).scope)) : [];
+    const conflicts = scope.length ? [...this.busy].filter(id => scopesOverlap(scope,this.runs.get(id).effectiveWritePaths)) : [];
     if (conflicts.length) return {waitingReason:'scope_conflict',blockedByTaskIds:conflicts};
     if (this.busy.size >= this.settings.maxConcurrent) return {waitingReason:'concurrency',blockedByTaskIds:[...this.busy]};
     return {waitingReason:null,blockedByTaskIds:[]};
@@ -514,8 +571,8 @@ class Desk extends EventEmitter {
     const allowed = read ? ['id','key'] : ['title','content','key','tags'];
     if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(k => !allowed.includes(k)))
       fail('协作工具只接受资料参数，不能指定父会话。');
-    if (read) return this.board.list(t.parentId,{ids:args.id === undefined ? undefined : [args.id],key:args.key,
-      full:args.id !== undefined || args.key != null});
+    if (read) return {...this.parentMeta(t.parentId),items:this.board.list(t.parentId,{
+      ids:args.id === undefined ? undefined : [args.id],key:args.key,full:args.id !== undefined || args.key != null})};
     // 资料键属于整个父会话；同一父会话的其他执行者也不能趁验收前抢先发布。
     const key = keyOf(args.key);
     if (key && this.tasks.values().some(owner => owner.parentId === t.parentId && owner.requireReview &&
@@ -524,6 +581,60 @@ class Desk extends EventEmitter {
     const result = this.store.transaction(() => this.board.write(t.parentId,args,t.id,true));
     this.changed();
     return result;
+  }
+  executionTool(t,run,tool,args = {},turnId) {
+    if (this.closing || this.runs.get(t.id) !== run || !run.turnRequested || this.pendingFinishes.has(t.id) ||
+        (turnId && run.turnId && turnId !== run.turnId)) fail('当前任务轮次已失效。');
+    const allowed = tool === 'summon_save_report' ? ['title','filename','content'] : [];
+    if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(k => !allowed.includes(k)))
+      fail('工具参数无效，任务和轮次由调度器绑定。');
+    if (tool === 'summon_workspace_status') return this.executionContext(t,run);
+    if (tool !== 'summon_save_report') fail('未知执行工具。');
+    const report = media.saveReport(this.store.dir,t.id,t.turnNumber,args);
+    try {
+      this.save(t,[{...line('report',report.title,report.name,report.createdAt),reportId:report.id}],
+        {reports:[...t.reports,report]});
+    } catch (err) {
+      if (!t.reports.includes(report)) fs.rmSync(report.path,{force:true});
+      throw err;
+    }
+    return report;
+  }
+  cleanDrafts() {
+    // 只处理登记过且 24 小时未提交的草稿；工具图片与报告不在这张表里。
+    for (const row of this.store.expiredDrafts(Date.now()-86400000)) {
+      try {
+        fs.rmSync(media.attachmentPath(this.store.dir,row.id,row.name),{force:true});
+        this.store.removeDraft(row.id);
+      } catch (err) { console.error('附件草稿暂未清理：',err.message); }
+    }
+  }
+  registerAttachment(p) {
+    const parentId = p.taskId ? this.task(p).parentId : this.parent(p.parentId).id;
+    const row = media.attachment(this.store.dir,{...p,parentId});
+    this.store.addAttachment(row);
+    return media.attachmentView(row);
+  }
+  inputFiles({parentId,id},attachmentIds = []) {
+    if (!Array.isArray(attachmentIds) || attachmentIds.length > 10 ||
+        !attachmentIds.every(key => typeof key === 'string' && key.trim())) fail('attachmentIds 须为最多 10 个附件 ID。');
+    return attachmentIds.map(key => {
+      const row = this.store.attachment(key);
+      if (!row || row.parentId !== parentId || (row.taskId && row.taskId !== id) ||
+          (row.submittedTo && row.submittedTo !== id)) fail('附件不存在或不属于当前任务。');
+      return media.inputFile(this.store.dir,row);
+    });
+  }
+  resolveMedia(p) {
+    if (p.attachmentId !== undefined) {
+      const row = this.store.attachment(p.attachmentId);
+      if (!row?.previewable) fail('附件不存在或不支持预览。');
+      const {path,mime,size} = media.inputFile(this.store.dir,row);
+      return {path,mime,size};
+    }
+    const t = this.task(p);
+    const event = media.eventView(this.store.event(t.id,p.eventId),t.cwd);
+    return media.resolveImage(event?.media?.find(m => m.id === p.mediaId));
   }
   dependencies(parentId, incoming, newId) {
     // 新任务只能依赖已登记的节点，不能指定自己的 ID；DFS 也拒绝旧记录里的环。
@@ -599,8 +710,15 @@ class Desk extends EventEmitter {
     const {model,effort,serviceTier,permission} = options(p,{...this.settings,
       model:previous.model ?? this.settings.model,effort:previous.effort ?? this.settings.effort,
       serviceTier:previous.serviceTier ?? this.settings.serviceTier,permission:previous.permission ?? this.settings.permission});
+    const workMode = p.workMode === undefined ? (permission === 'read-only' ? 'read' : 'write') : p.workMode;
+    if (!['read','write'].includes(workMode)) fail('workMode 必须为 read 或 write。');
+    if (workMode === 'write' && permission === 'read-only') fail('只读权限不能用于写任务。');
+    // 仅写 → 写继承原声明。切为读时不用显式传 []，切回写也不复活旧锁。
+    const inherit = workMode === 'write' && previous.workMode === 'write';
+    const writePaths = normalizeWritePaths(p.writePaths === undefined && inherit ? previous.writePaths : p.writePaths,cwd);
+    if (workMode === 'read' && writePaths.length) fail('只读任务不能声明非空 writePaths。');
     const config = {model,effort,serviceTier,permission,permissionEnforced:Boolean(agent) || p.permission === undefined,
-      writePaths:normalizeWritePaths(p.writePaths === undefined ? previous.writePaths : p.writePaths,cwd)};
+      writePaths,...scopeFields({cwd,permission,workMode,writePaths})};
     const error = this.permissionError(config);
     if (error) fail(error);
     return config;
@@ -612,7 +730,8 @@ class Desk extends EventEmitter {
       if (current.parent?.id !== p.parentId || current.status !== 'ready')
         fail('无法确认当前对话，请从该对话重新打开右栏再派发。');
     }
-    const parent = this.parent(p.parentId), prompt = content(p.prompt);
+    const parent = this.parent(p.parentId), files = this.inputFiles({parentId:parent.id},p.attachmentIds);
+    const prompt = content(p.prompt,files);
     if (p.requireReview !== undefined && typeof p.requireReview !== 'boolean') fail('requireReview 必须为布尔值。');
     const id = randomUUID();
     const dependsOn = p.dependsOn === undefined ? [] : ids(p.dependsOn,'dependsOn');
@@ -639,10 +758,10 @@ class Desk extends EventEmitter {
       id,
       parentId: parent.id,
       cwd,
-      title: clean(p.title) || prompt.split(/\r?\n/)[0].slice(0, 70),
+      title: clean(p.title) || prompt.trim().split(/\r?\n/)[0].slice(0,70) || files[0].name,
       prompt,
       ...config,
-      turnNumber:0,requireReview:p.requireReview ?? false,reviewStatus:'none',approvedTurnNumber:null,
+      turnNumber:0,reports:[],requireReview:p.requireReview ?? false,reviewStatus:'none',approvedTurnNumber:null,
       completedOnce:false,deliverableTurn:null,frozenRefs,
       status: 'queued',
       createdAt: now,
@@ -656,11 +775,12 @@ class Desk extends EventEmitter {
       startedAt:null,turnStartedAt:null,priorDurationMs:0,finishedAt:null,
       questions: [],
       nextText: prompt,
+      nextAttachmentIds:files.map(f => f.id),
       revision: 0,
     };
-    this.save(t, [{...line('user', '任务说明', prompt, now),turnNumber:1}], {}, () => this.tasks.set(t.id, t));
+    this.save(t, [{...line('user', '任务说明', prompt, now),turnNumber:1,...attachmentFields(files)}], {}, () => this.tasks.set(t.id, t));
     this.schedule();
-    return { taskId: t.id, ...this.view(t) };
+    return { taskId: t.id, ...this.view(t,false,agent), ...this.workspaceInfo(t) };
   }
   schedule() {
     if (this.scheduled || this.scheduleRetry || this.closing) return;
@@ -700,22 +820,27 @@ class Desk extends EventEmitter {
       // 跳过冲突项继续扫描，而不是让队首阻塞后面互不相干的任务。
       const scope = effectiveScope(t);
       if (this.blockers(t,scope).waitingReason) continue;
-      const runId = {turnId:null,scope};
+      const frozen = scopeFields(t,scope);
+      const runId = {turnId:null,workspace:normalizeWritePaths(['.'],t.cwd)[0],...frozen};
       const prompt = t.nextText;
-      let sharedContext;
-      try { sharedContext = this.collaborationText(t); }
+      let sharedContext,attachments;
+      try {
+        sharedContext = this.collaborationText(t);
+        // 排队和重启只保留 ID；再次核对归属和文件后才打开 Codex 会话。
+        attachments = this.inputFiles(t,t.nextAttachmentIds);
+      }
       catch (err) { this.finish(t,'failed',err.message); continue; }
       const now = Date.now();
       // 未能持久化 running 时不能占名额或启动 Codex；留在队列等待下次调度。
       const sharedContextEnabled = t.threadId ? t.sharedContextEnabled ?? false
         : t.sharedContextOverride ?? this.settings.sharedContextEnabled;
       this.save(t, [], {status:'running', startedAt:t.startedAt ?? now, turnStartedAt:now, finishedAt:null,
-        stopRequested:false,turnId:null,turnNumber:t.turnNumber+1,nextText:null,sharedContextEnabled,
+        stopRequested:false,turnId:null,turnNumber:t.turnNumber+1,nextText:null,nextAttachmentIds:undefined,sharedContextEnabled,...frozen,
         actualModel:null,actualEffort:null,actualServiceTier:null,actualPermission:null,approvalPolicy:null}, () => {
           this.runs.set(t.id,runId);
           this.busy.add(t.id);
         },undefined,next => this.updateArtifact(next));
-      this.run(t,runId,prompt,sharedContext).catch(err => {
+      this.run(t,runId,prompt,sharedContext,attachments).catch(err => {
         if (!this.closing && this.runs.get(t.id) === runId)
           this.finishFromCodex(t,t.stopRequested ? 'cancelled' : 'failed',String(err.message || err));
       });
@@ -724,7 +849,7 @@ class Desk extends EventEmitter {
   cancelDependent(t,dep) {
     this.finish(t,'cancelled',`前置任务「${dep.title}」未成功（${dep.status}），已取消依赖任务。`);
   }
-  async run(t, runId, prompt, sharedContext) {
+  async run(t, runId, prompt, sharedContext,attachments) {
     const current = () => !this.closing && this.runs.get(t.id) === runId;
     await this.codex.connect();
     if (!current()) return;
@@ -735,6 +860,8 @@ class Desk extends EventEmitter {
       model: t.model || undefined,
       serviceTier: t.serviceTier || undefined,
       permission: t.permission,
+      home:this.store.dir,
+      executionTool:(tool,args,turnId) => this.executionTool(t,runId,tool,args,turnId),
       contextTool:t.sharedContextEnabled ? (tool,args) => this.contextTool(t,runId,tool,args) : undefined,
     });
     if (!current()) return;
@@ -767,7 +894,8 @@ class Desk extends EventEmitter {
       // 恢复线程可能沿用上轮加速状态；仅在明确清除加速时补发一次标准档。
       serviceTier: t.resetServiceTier ? 'default' : t.serviceTier || undefined,
       permission:t.permission,cwd:t.cwd,
-      sharedContext,
+      execution:this.executionContext(t,runId),
+      sharedContext,attachments,
     });
     // turn/completed 可能先于 turn/start 的应答；不得让迟到的应答复活任务。
     if (!current() || this.pendingFinishes.has(t.id)) return;
@@ -970,7 +1098,7 @@ class Desk extends EventEmitter {
       return;
     }
     if (e.type === 'usage') {
-      this.save(t, [], {lastEventAt:at,context:{used:e.used,limit:e.window,total:e.total}});
+      this.save(t, [], {lastEventAt:at,context:{used:e.used,limit:e.window,total:e.total,turnNumber:t.turnNumber}});
       return;
     }
     if (e.type === 'questionResolved') {
@@ -986,8 +1114,14 @@ class Desk extends EventEmitter {
       const timed = running || (['tool','progress'].includes(e.kind) && e.phase === 'completed');
       const startedAt = old?.startedAt ?? (timed ? e.startedAt ?? old?.time
         ?? (running ? at : Number.isFinite(e.durationMs) ? end - e.durationMs : undefined) : undefined);
+      // 原生查看通常先报 started 再报 completed。相同路径沿用首帧媒体标识，
+      // 避免面板刚取到的预览请求被完成帧意外作废。
+      const images = e.media ?? old?.media;
+      if (images?.[0]?.source === 'imageView' && old?.media?.[0]?.path === images[0].path)
+        images[0] = {...images[0],id:old.media[0].id};
       const entry = {
         id,kind:e.kind,subtype:e.subtype ?? old?.subtype,title:e.title,
+        media:images,attachments:e.attachments ?? old?.attachments,
         text:e.text || old?.text || '',phase:e.phase,status:e.status,
         // 首次运行时间不随增量刷新；完成才给时长，老事件的 time 字段仍保留。
         startedAt,
@@ -1040,13 +1174,13 @@ class Desk extends EventEmitter {
     if (!turnId) fail('任务仍在启动，尚无实际 turnId，请稍后再纠偏。');
     if (p.turnId !== undefined && p.turnId !== turnId) fail('纠偏轮次已变更，请先查看最新任务。');
     if (hasConfig(p)) fail('实时纠偏不能修改本轮配置。');
-    const text = content(p.text);
+    const files = this.inputFiles(t,p.attachmentIds), text = content(p.text,files);
     const event = {...line('user',agent ? '反重力纠偏' : '实时纠偏',text),
-      subtype:'steer',deliveryStatus:'sending',turnNumber:t.turnNumber,turnId};
+      subtype:'steer',deliveryStatus:'sending',turnNumber:t.turnNumber,turnId,...attachmentFields(files)};
     this.save(t,[event],{sendingSteers:[...(t.sendingSteers || []),event.id]});
     let status = 'accepted';
     try {
-      await this.codex.steer(t.threadId,turnId,text,{clientUserMessageId:event.id});
+      await this.codex.steer(t.threadId,turnId,text,{clientUserMessageId:event.id,...(files.length ? {attachments:files} : {})});
     } catch (err) {
       if (err instanceof RpcResponseError) {
         if (!this.closing) this.markSteer(t,event.id,'rejected');
@@ -1062,7 +1196,7 @@ class Desk extends EventEmitter {
   }
   // 续聊和打回共用唯一的入队转换。所有配置先验证，尤其不能让非法权限请求撤销
   // 已有的交付资格。计时只累加真实执行时段，排队及等待主脑验收的时间均不计入。
-  enqueueNext(t,p,agent,text,rejected = false) {
+  enqueueNext(t,p,agent,text,rejected = false,files = []) {
     const config = this.turnConfig(p,agent,t.cwd,t);
     // 区分“没有指定速度”和“主动从加速退回标准”。前者完全省略 RPC 字段；
     // 后者仍将用户的 "" 存为请求值，但在排队、重启和启动前失败时保留一次重置意图。
@@ -1075,10 +1209,11 @@ class Desk extends EventEmitter {
         this.cancelDependent(child,t);
     }
     const duration = t.turnStartedAt != null && t.finishedAt != null ? Math.max(0,t.finishedAt-t.turnStartedAt) : 0;
-    const entry = {...line('user','继续任务',text),turnNumber:t.turnNumber+1,
+    const entry = {...line('user','继续任务',text),turnNumber:t.turnNumber+1,...attachmentFields(files),
       ...(rejected ? {subtype:'review_rejected',reviewFeedback:text,reviewedTurnNumber:t.turnNumber} : {})};
     this.save(t,[entry],{...config,resetServiceTier,status:'queued',nextText:text,queuedAt:entry.time,finishedAt:null,
       turnId:null,turnStartedAt:null,priorDurationMs:t.priorDurationMs+duration,
+      summary:'',summaryEventId:null,nextAttachmentIds:files.map(f => f.id),
       reviewStatus:rejected ? 'changes_requested' : 'none',approvedTurnNumber:null,
       completedOnce:false,completedOutput:undefined,deliverableTurn:null,publishStatus:null,artifactSummary:null,
       actualModel:null,actualEffort:null,actualServiceTier:null,actualPermission:null,approvalPolicy:null},
@@ -1119,7 +1254,7 @@ class Desk extends EventEmitter {
       });
       this.schedule();
     } else fail('验收决定必须为 approve 或 reject。');
-    return {taskId:t.id,...this.view(t)};
+    return {taskId:t.id,...this.view(t,false,agent)};
   }
   async reply(p, agent) {
     const t = this.task(p),
@@ -1131,16 +1266,20 @@ class Desk extends EventEmitter {
       if (p.requestId == null || String(p.requestId) !== String(q.requestId))
         fail('问题已变更，请查看最新问题再回复。');
       if (agent && (q.kind === 'approval' || q.humanOnly)) fail('此请求必须由你本人在面板确认。');
-      const text = p.text ? content(p.text) : '',
+      const files = this.inputFiles(t,p.attachmentIds);
+      if (files.length && (q.humanOnly || q.kind === 'approval' || p.answers || q.questions?.length > 1))
+        fail('审批或结构化答题不能携带附件，请使用实时纠偏补充资料。');
+      const text = p.text ? content(p.text,files) : '',
         answers = p.answers;
-      if (!text && (!answers || typeof answers !== 'object')) fail('请填写答案。');
+      if (!text && !files.length && (!answers || typeof answers !== 'object')) fail('请填写答案。');
       this.finishing.add(t.id);
       try {
-        const entry = line('user', agent ? '反重力答复' : '你的答复', text || JSON.stringify(answers));
+        const entry = {...line('user', agent ? '反重力答复' : '你的答复', text || JSON.stringify(answers) || ''),
+          ...attachmentFields(files)};
         const questions = t.questions.slice(1);
         // 先记账再把答案送上管道。对端明确拒绝时恢复问题、撤销历史行，允许重试。
         this.save(t,[entry],{questions,status:questions.length ? 'waiting' : 'running'});
-        try { await this.codex.answer(t.threadId, q.requestId, text, answers); }
+        try { await this.codex.answer(t.threadId, q.requestId, withReferences(text,files), answers); }
         catch (err) {
           if (!this.closing) this.save(t,[],ACTIVE.has(t.status) ? {questions:[q,...t.questions],status:'waiting'} : {},undefined,entry.id);
           throw err;
@@ -1151,9 +1290,10 @@ class Desk extends EventEmitter {
     } else {
       if (p.requestId != null) fail('这个问题已经处理。');
       if (!TERMINAL.has(t.status)) fail('请等待执行完成，或在 Codex 提问时回复。');
-      this.enqueueNext(t,p,agent,content(p.text));
+      const files = this.inputFiles(t,p.attachmentIds);
+      this.enqueueNext(t,p,agent,content(p.text,files),false,files);
     }
-    return this.view(t);
+    return this.view(t,false,agent);
   }
   // 按需取一轮证据。默认只读当前轮，续聊排队/启动前被拦截时不把上轮当作本轮；
   // 调用方仍可显式指定历史轮号。老任务缺证据表时只提供能从任务和时间线还原的信息。
@@ -1182,7 +1322,8 @@ class Desk extends EventEmitter {
       if (p.includeDiff) diff = filterDiff(diff,matches);
     }
     const diffPage = p.includeDiff ? page(diff,p.diffOffset,p.diffLimit) : null;
-    return {taskId:t.id,...metadata,files,scopeDeviations,artifactSummary:artifactSummary(a),
+    return {taskId:t.id,...metadata,...scopeFields({...a,permission:a.requestedPermission}),
+      reports:t.reports.filter(r => r.turnNumber === number),files,scopeDeviations,artifactSummary:artifactSummary(a),
       // 历史轮次只从自己的证据取值。兼容旧版 requested* 字段，同时提供与 view
       // 同名的展示字段，不能把当前轮的速度或目标补到历史轮次中。
       model:a.requestedModel ?? '',effort:a.requestedEffort ?? '',serviceTier:a.requestedServiceTier ?? '',
@@ -1209,7 +1350,7 @@ class Desk extends EventEmitter {
         throw err;
       }
     }
-    return this.view(t);
+    return this.view(t,false,p.parentId !== undefined);
   }
   async cancelBatch({parentId,taskIds}) {
     this.parent(parentId);
@@ -1255,11 +1396,15 @@ class Desk extends EventEmitter {
     if (p.force !== undefined && typeof p.force !== 'boolean') fail('force 必须为布尔值。');
     const parent = p.parentId === undefined ? null : this.parent(p.parentId);
     const roots = workspacePaths(parent?.workspacePaths);
-    const cwd = parent?.cwd || (roots.length === 1 ? roots[0] : process.cwd());
-    const caps = await this.discover(cwd,p.force).pending;
+    const cwd = parent?.cwd || (roots.length === 1 ? roots[0] : null);
+    const caps = await this.discover(cwd || process.cwd(),p.force).pending;
+    const workspace = cwd || (parent && !roots.length &&
+      path.join(this.store.dir,'workspaces',Buffer.from(parent.id).toString('base64url')));
     // 某一类能力读取失败仍返回其他类别；配置不走目录缓存，总是返回当前默认值。
     return {models:caps.models ?? [],settings:{...this.settings},skills:caps.skills ?? [],
-      plugins:caps.plugins ?? [],tools:caps.tools ?? [],errors:caps.errors ?? {},sandboxNotice:caps.sandboxNotice ?? null};
+      plugins:caps.plugins ?? [],tools:caps.tools ?? [],errors:caps.errors ?? {},
+      ...(workspace ? this.workspaceInfo({parentId:parent.id,cwd:workspace,workMode:'read'}) : {}),
+      sandboxNotice:this.codex.statusSnapshot?.().sandboxWarning ?? caps.sandboxNotice ?? null};
   }
   // 状态外层保留五小时/周字段，旧面板无需跟随新状态机一起升级。
   limitsView() { return {...this.quotaState.data,...this.quotaState}; }
@@ -1372,7 +1517,7 @@ class Desk extends EventEmitter {
       revision: this.rev, parents,
       currentParent:current?.parent ? byId.get(current.parent.id) || describe(current.parent) : null,
       currentConversationStatus:current?.status ?? null, currentKey,
-      tasks: tasks.map(t => this.view(t,t === selected)),
+      tasks: tasks.map(t => this.view(t,t === selected,!!scoped)),
       detailTaskId: selected?.id || null,
       settings: { ...this.settings },
       contextCounts:Object.fromEntries(parents.map(v => [v.id,v.contextCount])),
@@ -1396,7 +1541,7 @@ class Desk extends EventEmitter {
   waitView(t,detail=false) {
     const final = isDeliverable(t) || t.status === 'review_pending' ? this.store.finalMessage(t.id) : '';
     const text = (final || t.summary || '').trim().replace(/\s+/g,' ');
-    return {...this.view(t,detail),waitSummary:text.length > 480 ? text.slice(0,479)+'…' : text};
+    return {...this.view(t,detail,true),...this.workspaceInfo(t),waitSummary:text.length > 480 ? text.slice(0,479)+'…' : text};
   }
   async wait(p, external) {
     const multi = p.taskIds !== undefined, mode = p.mode ?? 'change';
@@ -1436,8 +1581,10 @@ class Desk extends EventEmitter {
       signal.addEventListener('abort',aborted,{once:true});
     }) : timeout);
     const timedOut = wakeReason === 'timeout_checkin';
-    return multi ? {wakeReason,timedOut,triggeredTaskId,tasks:watched.map(t => this.waitView(t))}
-      : {...this.waitView(watched[0],true),timedOut,wakeReason};
+    const common = p.parentId || watched[0].parentId;
+    const meta = watched.every(t => t.parentId === common) ? this.parentMeta(common) : {};
+    return multi ? {wakeReason,timedOut,triggeredTaskId,...meta,tasks:watched.map(t => ({...this.waitView(t),...meta}))}
+      : {...this.waitView(watched[0],true),...meta,timedOut,wakeReason};
   }
   async call(action, p = {}, {signal} = {}) {
     this.lastClientAt = Date.now();
@@ -1452,13 +1599,23 @@ class Desk extends EventEmitter {
           if (p.writes && !live && p.nestingDepth !== 0 &&
               (!this.parents.has(p.id) || !this.store.contextCount(p.id) && !this.tasks.values().some(t => t.parentId === p.id)))
             fail('反重力尚未确认这是父会话，请在原对话稍后重试。');
+          return this.register(p,{hostTitle:live?.title || ''});
         }
         return this.register(p);
       case 'dispatch':
       case 'agentDispatch':
         return this.dispatch(p, action === 'agentDispatch');
-      case 'get':
-        return this.view(this.task(p), true);
+      // 仅由鉴权后的 Sidecar 专用路由调用，不加入通用 /api/action 白名单。
+      case 'registerAttachment': return this.registerAttachment(p);
+      case 'resolveMedia': return this.resolveMedia(p);
+      case 'readReport': {
+        const t = this.task(p);
+        return media.readReport(this.store.dir,t.id,t.reports.find(r => r.id === p.reportId));
+      }
+      case 'get': {
+        const t = this.task(p);
+        return {...this.view(t,true,p.parentId !== undefined),...this.workspaceInfo(t)};
+      }
       case 'wait':
         return this.wait(p,signal);
       case 'waitDefaults':
@@ -1531,6 +1688,7 @@ class Desk extends EventEmitter {
     this.lifetime.abort();
     clearTimeout(this.scheduleRetry);
     clearInterval(this.titleTimer);
+    clearInterval(this.draftTimer);
     clearImmediate(this.titleBatchTimer);
     for (const jobs of this.titleJobs.values()) for (const timer of jobs) clearTimeout(timer);
     this.quotaGen++;

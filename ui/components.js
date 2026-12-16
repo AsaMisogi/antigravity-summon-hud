@@ -37,6 +37,66 @@
   // ==================== 三语词典（由主脑统筹审定） ====================
   const messages = {
     'zh-CN': {
+      'iface.position': '进入会话时显示',
+      'iface.position.latest': '最新消息（底部）',
+      'iface.position.top': '最早内容（顶部）',
+      'iface.taskList': '任务列表显示',
+      'iface.modelName': '模型名称',
+      'nav.top': '回到顶部',
+      'nav.latest': '回到最新',
+      'nav.unread': '有新消息，回到最新',
+      'stage.full': '完全展开',
+      'stage.restore': '恢复高度',
+      'stage.context': '上下文',
+      'stage.used': '已用 {used} tokens',
+      'stage.previous': '上次上报',
+      'stage.total': '累计 {total} tokens',
+      'scope.sandbox': '只读 · 沙箱',
+      'scope.agreed': '只读 · 约定',
+      'scope.workspace': '整个工作目录',
+      'scope.paths': '写入 {count} 处',
+      'scope.depends': '依赖 {count}',
+      'scope.from': '引用结论 {count}',
+      'scope.notes': '引用资料 {count}',
+      'scope.board': '资料板 {count}',
+      'scope.boardTip': '父会话资料总数：{count}',
+      'scope.key': '发布键',
+      'scope.reports': '报告 {count}',
+      'scope.blocked': '正在等待：{tasks}',
+      'composer.routed': '本轮实际：{actual} · 下轮沿用：{next}',
+      'composer.empty': '请输入文字或添加附件。',
+      'file.add': '添加附件',
+      'file.drop': '松开添加附件',
+      'file.remove': '移除 {name}',
+      'file.large': '{name} 超过 20 MiB。',
+      'file.limit': '无法添加 {name}，每次最多 10 个附件。',
+      'file.uploading': '上传中…',
+      'file.error': '上传失败',
+      'file.wait': '请等待上传完成，或重试、移除失败的附件。',
+      'file.ready': '已上传',
+      'media.images': '查看图片 · {count}',
+      'media.preview': '预览 {name}',
+      'media.unavailable': '源文件不可用',
+      'media.failed': '无法读取图片，文件可能已更改或移走',
+      'media.prev': '上一张',
+      'media.next': '下一张',
+      'media.in': '放大',
+      'media.out': '缩小',
+      'media.fit': '适应窗口',
+      'media.actual': '原始尺寸（100%）',
+      'media.path': '复制路径',
+      'kind.report': '分析报告',
+      'report.view': '查看报告',
+      'report.failed': '报告不可用，文件可能已更改或移走。',
+      'work.start': '正在启动 Codex…',
+      'work.think': '正在思考…',
+      'work.command': '正在执行命令…',
+      'work.image': '正在查看图片…',
+      'work.reply': '正在生成回复…',
+      'work.compact': '正在整理上下文…',
+      'work.busy': 'Codex 正在工作中…',
+      'work.quiet': '运行中 · {minutes} 分钟无新进展',
+      'work.offline': '连接中断，正在重连',
       'app.title': 'agy召唤符 · Codex 调度台',
       'app.brand': 'agy召唤符',
       'app.tagline': '以此符召唤来自 Codex 的灵体们，为你而战',
@@ -132,6 +192,7 @@
       'directory.title': '历史目录',
       'directory.parentCount': '{count} 个会话',
       'directory.searchPlaceholder': '搜索项目、会话或任务',
+      'directory.searchAria': '搜索项目、会话或任务',
       'directory.clearSearch': '清空搜索',
       'directory.foldAll': '全部折叠',
       'directory.expandAll': '全部展开',
@@ -322,13 +383,13 @@
       'composer.steerExtra': '补充实时纠偏',
       'composer.steerHint': '纠偏不会代替回答或人工审批。',
       'composer.steerSend': '发送纠偏',
-      'composer.steerPlaceholder': '补充要求或调整方向…',
+      'composer.steerPlaceholder': '补充要求或纠偏…',
       'composer.steerStarting': '本轮正在启动，取得轮次 ID 后即可纠偏。',
       'composer.steerStopping': '任务正在停止，无法发送纠偏。',
       'composer.steerStale': '轮次已变更，请核对当前任务。',
       'composer.steerInactive': '仅运行中或等待答复的任务可实时纠偏。',
       'composer.next': '下次续聊',
-      'composer.keep': '保持当前',
+      'composer.keep': '沿用当前',
       'composer.default': '默认',
       'composer.speed': '速度',
       'composer.effort': '推理',
@@ -425,7 +486,7 @@
       'composer.answerRequired': '请回答：{question}',
       'composer.replyPlaceholder': '写下给 Codex 的回答…',
       'composer.yourReply': '你的答复',
-      'composer.followupPlaceholder': '给 Codex 下一条指令…',
+      'composer.followupPlaceholder': '下一条指令…',
       'composer.followupLabel': '续聊',
       'composer.ctrlEnterHint': 'Ctrl + Enter 发送',
       'composer.submitted': '已提交给 Codex',
@@ -685,6 +746,66 @@
     },
 
     en: {
+      'iface.position': 'Open conversations at',
+      'iface.position.latest': 'Latest message (bottom)',
+      'iface.position.top': 'Beginning (top)',
+      'iface.taskList': 'Task list details',
+      'iface.modelName': 'Model name',
+      'nav.top': 'Back to top',
+      'nav.latest': 'Jump to latest',
+      'nav.unread': 'New messages. Jump to latest',
+      'stage.full': 'Show in full',
+      'stage.restore': 'Restore height',
+      'stage.context': 'Context',
+      'stage.used': '{used} tokens used',
+      'stage.previous': 'Last reported',
+      'stage.total': '{total} tokens in total',
+      'scope.sandbox': 'Read-only · Sandbox',
+      'scope.agreed': 'Read-only · By agreement',
+      'scope.workspace': 'Entire workspace',
+      'scope.paths': 'Write targets: {count}',
+      'scope.depends': 'Dependencies: {count}',
+      'scope.from': 'Results: {count}',
+      'scope.notes': 'Notes used: {count}',
+      'scope.board': 'Board: {count}',
+      'scope.boardTip': 'All notes in this chat: {count}',
+      'scope.key': 'Publish key',
+      'scope.reports': 'Reports: {count}',
+      'scope.blocked': 'Waiting for: {tasks}',
+      'composer.routed': 'This turn: {actual} · Next turn inherits: {next}',
+      'composer.empty': 'Enter a message or add an attachment.',
+      'file.add': 'Add attachments',
+      'file.drop': 'Drop to attach',
+      'file.remove': 'Remove {name}',
+      'file.large': '{name} exceeds 20 MiB.',
+      'file.limit': 'Cannot add {name}. Limit: 10 attachments.',
+      'file.uploading': 'Uploading…',
+      'file.error': 'Upload failed',
+      'file.wait': 'Wait for uploads, or retry or remove failed files.',
+      'file.ready': 'Uploaded',
+      'media.images': 'Image preview · {count}',
+      'media.preview': 'Preview {name}',
+      'media.unavailable': 'Source unavailable',
+      'media.failed': 'Cannot load image. It may have changed or moved.',
+      'media.prev': 'Previous image',
+      'media.next': 'Next image',
+      'media.in': 'Zoom in',
+      'media.out': 'Zoom out',
+      'media.fit': 'Fit to window',
+      'media.actual': 'Actual size (100%)',
+      'media.path': 'Copy path',
+      'kind.report': 'Analysis report',
+      'report.view': 'View report',
+      'report.failed': 'Report unavailable. It may have changed or moved.',
+      'work.start': 'Starting Codex…',
+      'work.think': 'Thinking…',
+      'work.command': 'Running a command…',
+      'work.image': 'Viewing images…',
+      'work.reply': 'Writing a reply…',
+      'work.compact': 'Compacting context…',
+      'work.busy': 'Codex is working…',
+      'work.quiet': 'Running · No updates for {minutes} min',
+      'work.offline': 'Disconnected. Reconnecting…',
       'app.title': 'Antigravity Summon HUD · Codex Desk',
       'app.brand': 'Summon HUD',
       'app.tagline': 'Summon Codex spirits from this talisman to work alongside you.',
@@ -782,6 +903,7 @@
       'directory.parentCount': '{count} chats',
       'directory.parentCount.one': '{count} chat',
       'directory.searchPlaceholder': 'Search projects, chats, or tasks',
+      'directory.searchAria': 'Search projects, chats, or tasks',
       'directory.clearSearch': 'Clear search',
       'directory.foldAll': 'Collapse All',
       'directory.expandAll': 'Expand All',
@@ -972,7 +1094,7 @@
       'composer.steerExtra': 'Add live guidance',
       'composer.steerHint': 'Guidance does not answer a question or grant approval.',
       'composer.steerSend': 'Send guidance',
-      'composer.steerPlaceholder': 'Add instructions or change direction…',
+      'composer.steerPlaceholder': 'Guide Codex…',
       'composer.steerStarting': 'Starting this turn. Guidance will be available once it has an ID.',
       'composer.steerStopping': 'This task is stopping. Guidance is disabled.',
       'composer.steerStale': 'The turn has changed. Check the current task.',
@@ -1076,7 +1198,7 @@
       'composer.answerRequired': 'Please answer: {question}',
       'composer.replyPlaceholder': 'Write your reply to Codex…',
       'composer.yourReply': 'Your Reply',
-      'composer.followupPlaceholder': 'Send the next instruction to Codex…',
+      'composer.followupPlaceholder': 'Next instruction…',
       'composer.followupLabel': 'Follow-up',
       'composer.ctrlEnterHint': 'Ctrl + Enter to send',
       'composer.submitted': 'Sent to Codex',
@@ -1337,6 +1459,66 @@
     },
 
     ja: {
+      'iface.position': '会話を開いたときの表示',
+      'iface.position.latest': '最新のメッセージ（末尾）',
+      'iface.position.top': '先頭',
+      'iface.taskList': 'タスク一覧の表示',
+      'iface.modelName': 'モデル名',
+      'nav.top': '先頭へ',
+      'nav.latest': '最新へ',
+      'nav.unread': '新着あり。最新へ移動',
+      'stage.full': 'すべて展開',
+      'stage.restore': '高さを戻す',
+      'stage.context': 'コンテキスト',
+      'stage.used': '{used} トークン使用',
+      'stage.previous': '前回の報告',
+      'stage.total': '累計 {total} トークン',
+      'scope.sandbox': '読み取り専用 · サンドボックス',
+      'scope.agreed': '読み取り専用 · 合意',
+      'scope.workspace': '作業ディレクトリ全体',
+      'scope.paths': '書き込み先 {count} 件',
+      'scope.depends': '依存 {count}',
+      'scope.from': '参照結果 {count}',
+      'scope.notes': '参照資料 {count}',
+      'scope.board': '共有資料 {count}',
+      'scope.boardTip': '親会話の資料総数：{count}',
+      'scope.key': '公開キー',
+      'scope.reports': 'レポート {count}',
+      'scope.blocked': '待機対象：{tasks}',
+      'composer.routed': '今回の実行値：{actual} · 次回の引き継ぎ値：{next}',
+      'composer.empty': 'メッセージを入力するか、ファイルを添付してください。',
+      'file.add': 'ファイルを添付',
+      'file.drop': 'ドロップして添付',
+      'file.remove': '{name} を削除',
+      'file.large': '{name} は 20 MiB を超えています。',
+      'file.limit': '{name} を追加できません。添付は 10 件までです。',
+      'file.uploading': 'アップロード中…',
+      'file.error': 'アップロード失敗',
+      'file.wait': 'アップロードの完了を待つか、失敗した添付を再試行または削除してください。',
+      'file.ready': 'アップロード済み',
+      'media.images': '画像の確認 · {count}',
+      'media.preview': '{name} をプレビュー',
+      'media.unavailable': '元ファイルがありません',
+      'media.failed': '画像を読み込めません。変更または移動された可能性があります',
+      'media.prev': '前の画像',
+      'media.next': '次の画像',
+      'media.in': '拡大',
+      'media.out': '縮小',
+      'media.fit': 'ウィンドウに合わせる',
+      'media.actual': '原寸（100%）',
+      'media.path': 'パスをコピー',
+      'kind.report': '分析レポート',
+      'report.view': 'レポートを開く',
+      'report.failed': 'レポートを開けません。変更または移動された可能性があります。',
+      'work.start': 'Codex を起動中…',
+      'work.think': '思考中…',
+      'work.command': 'コマンドを実行中…',
+      'work.image': '画像を確認中…',
+      'work.reply': '返信を作成中…',
+      'work.compact': 'コンテキストを整理中…',
+      'work.busy': 'Codex が処理中…',
+      'work.quiet': '実行中 · {minutes} 分間更新なし',
+      'work.offline': '接続が切れました。再接続中…',
       'app.title': 'agy召喚符 · Codex ワークベンチ',
       'app.brand': 'agy召喚符',
       'app.tagline': 'この符を以て Codex の霊体を召喚し、共に戦わせよ。',
@@ -1431,7 +1613,8 @@
       'directory.aria': '会話一覧',
       'directory.title': '履歴一覧',
       'directory.parentCount': '{count} 件の会話',
-      'directory.searchPlaceholder': 'プロジェクト・会話・タスクを検索',
+      'directory.searchPlaceholder': '履歴を検索',
+      'directory.searchAria': 'プロジェクト・会話・タスクを検索',
       'directory.clearSearch': '検索をクリア',
       'directory.foldAll': 'すべて折りたたむ',
       'directory.expandAll': 'すべて展開',
@@ -1622,7 +1805,7 @@
       'composer.steerExtra': '追加指示を送る',
       'composer.steerHint': '追加指示は回答や承認の代わりにはなりません。',
       'composer.steerSend': '指示を送信',
-      'composer.steerPlaceholder': '要件の追加や方針の修正…',
+      'composer.steerPlaceholder': '方針を調整…',
       'composer.steerStarting': '開始処理中です。ターン ID の取得後に追加指示を送れます。',
       'composer.steerStopping': '停止処理中のため追加指示は送れません。',
       'composer.steerStale': 'ターンが変わりました。現在のタスクを確認してください。',
@@ -1725,7 +1908,7 @@
       'composer.answerRequired': '回答してください: {question}',
       'composer.replyPlaceholder': 'Codex への返信を入力…',
       'composer.yourReply': 'あなたの返信',
-      'composer.followupPlaceholder': 'Codex への次の指示を入力…',
+      'composer.followupPlaceholder': '次の指示を入力…',
       'composer.followupLabel': '継続チャット',
       'composer.ctrlEnterHint': 'Ctrl + Enter で送信',
       'composer.submitted': 'Codex に送信しました',
@@ -2318,15 +2501,21 @@
     return { live, elapsed };
   }
   // 历史数据的中文标题由 i18n 识别；压缩上下文和思考分别计数。
-  const isStep = (e) => e.kind === 'tool' || ['reasoning', 'compaction'].includes(progressSubtype(e));
+  // 图片在工具完成时才可能带上 media；普通步骤和图集使用不同的结构键。
+  const isImage = (e) => e.kind === 'tool' && (e.subtype === 'imageView' || !!e.media?.length);
+  const isStep = (e) => (e.kind === 'tool' && !isImage(e)) || ['reasoning', 'compaction'].includes(progressSubtype(e));
   // 同一条流式事件可原地更新；结构类别变了才重建，不能把旧工具按钮用来画正文。
-  const eventKey = (e) => JSON.stringify([e.id, e.kind]);
+  const eventKey = (e) => JSON.stringify([e.id, isImage(e) ? 'image' : e.kind]);
 
   // 以第一条步骤 ID 锚定分组：追加成员或变更运行状态不会改变组键。
   function groupTimeline(events) {
     const groups = [];
     for (const event of events) {
-      if (!isStep(event)) groups.push({ key: 'event:' + eventKey(event), event });
+      if (isImage(event)) {
+        // 只合并相邻查看事件，保留各自的 eventId 供桥接按原始归属取图。
+        if (groups.at(-1)?.images) groups.at(-1).images.push(event);
+        else groups.push({ key: 'event:' + eventKey(event), event, images: [event] });
+      } else if (!isStep(event)) groups.push({ key: 'event:' + eventKey(event), event });
       else if (groups.at(-1)?.steps) groups.at(-1).steps.push(event);
       else groups.push({ key: 'steps:' + event.id, steps: [event] });
     }
@@ -2894,6 +3083,70 @@
    * 仅替换/追加尾部发生变化的顶级块，稳定前缀节点原地保留，避免流式输出重置选区与滚动条。
    */
   const markdownState = new WeakMap();
+  function fadeBlock(node) {
+    node.classList.add('stream-in');
+    // 不在历史节点保留动画类，设置页返回或减弱动态效果切换时不能重播。
+    setTimeout(() => node.classList.remove('stream-in'), 220);
+  }
+  // 只对真实追加的字串做短暂淡入。尾部使用独立 span，原 Text 不换节点；
+  // 动画结束按原顺序合并。若选区落在尾巴上，等用户移开选区再回收它。
+  function appendTail(node, delta, animate) {
+    if (!delta) return;
+    if (!animate) {
+      if (node.lastChild?.nodeType === Node.TEXT_NODE) node.lastChild.appendData(delta);
+      else node.append(document.createTextNode(delta));
+      return;
+    }
+    const tail = el('span', 'stream-in', delta);
+    node.append(tail);
+    const merge = () => {
+      const selection = window.getSelection();
+      if (tail.isConnected && !selection?.isCollapsed && selection?.containsNode(tail, true)) {
+        document.addEventListener('selectionchange', merge, { once: true });
+        return;
+      }
+      const prev = tail.previousSibling;
+      if (prev?.nodeType === Node.TEXT_NODE) {
+        prev.appendData(delta);
+        tail.remove();
+      } else tail.replaceWith(document.createTextNode(delta));
+    };
+    // 即使后台标签页暂停动画，或系统中途开启减少动态效果，也能清理临时节点。
+    setTimeout(merge, 220);
+  }
+  function extendBlock(node, before, block, state, animate) {
+    if (!before || !block || before.type !== block.type) return false;
+    if (block.type === 'paragraph' && block.children.length === 1 && block.children[0].type === 'text' &&
+        before.children.length === 1 && before.children[0].type === 'text') {
+      const text = block.children[0].text, prefix = before.children[0].text;
+      if (!text.startsWith(prefix)) return false;
+      appendTail(node, text.slice(prefix.length), animate);
+      return true;
+    }
+    if (block.type === 'list' && block.items.length > before.items.length &&
+        JSON.stringify({ ...block, items: block.items.slice(0, before.items.length) }) === JSON.stringify(before)) {
+      const extra = renderBlock({ ...block, items: block.items.slice(before.items.length) }, state);
+      for (const item of [...extra.children]) {
+        if (animate) fadeBlock(item);
+        node.append(item);
+      }
+      return true;
+    }
+    // 未闭合围栏在下一帧仍可能继续增长，原位补齐以保住焦点、滚动条及复制内容。
+    if (block.type === 'code' && before.lang === block.lang && block.text.startsWith(before.text)) {
+      node.querySelector('code').firstChild?.appendData(block.text.slice(before.text.length));
+      if (!before.text) node.querySelector('code').textContent = block.text;
+      node.querySelector('button').onclick = () => state.options.onCopyCode?.(block.text);
+      return true;
+    }
+    if (block.type === 'table' && block.rows.length > before.rows.length &&
+        JSON.stringify({ ...block, rows: block.rows.slice(0, before.rows.length) }) === JSON.stringify(before)) {
+      const extra = renderBlock({ ...block, rows: block.rows.slice(before.rows.length) }, state);
+      node.querySelector('tbody').append(...extra.querySelector('tbody').children);
+      return true;
+    }
+    return false;
+  }
   function patchMarkdown(container, source, options = {}) {
     source = String(source ?? '');
     let state = markdownState.get(container);
@@ -2911,9 +3164,16 @@
     // 不重挂稳定前缀：保留浏览器管理的选区、焦点与代码/表格滚动位置。
     let keep = 0;
     while (sameControls && keep < signatures.length && signatures[keep] === state.signatures[keep]) keep++;
+    const animate = options.stream && !document.hidden && !matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (sameControls && extendBlock(container.children[keep], state.blocks?.[keep], blocks[keep], state, animate)) keep++;
     while (container.children.length > keep) container.lastElementChild.remove();
     const tail = document.createDocumentFragment();
-    for (let i = keep; i < blocks.length; i++) tail.append(renderBlock(blocks[i], state));
+    for (let i = keep; i < blocks.length; i++) {
+      const node = renderBlock(blocks[i], state);
+      if (animate && i >= state.signatures.length) fadeBlock(node);
+      tail.append(node);
+    }
+    state.blocks = blocks;
     container.append(tail);
     state.source = source;
     state.signatures = signatures;
@@ -3200,7 +3460,7 @@
   }
 
   window.summonUI = { symbol, createCustomSelect, createContextMenu, createToggleSwitch, isLiveTask, needsHumanInput, needsReview, isDeliverable,
-    isActiveTask, taskDuration, isRunningEvent, eventClock, groupTimeline, stepStats,
+    isActiveTask, taskDuration, isRunningEvent, eventClock, isImage, groupTimeline, stepStats,
     eventKey, pageTimeline, clipPinned, TIMELINE_PAGE, updateLabels, updateNotice, defaultSelection,
     taskOverview, quietMinutes, waitsForDeps, isPendingTask, parseMarkdown, stripMarkdown, renderMarkdown, patchMarkdown,
     closePopup: (restore) => activePopup?.(restore) };

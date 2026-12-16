@@ -339,3 +339,35 @@ test('三语事件以 subtype 为准，打回不误标为普通续聊', () => {
     }
   } finally { i18n.setLocale('zh-CN'); }
 });
+
+test('图片从步骤中独立出来：按连续事件合并，保留各自归属，报告中断图集', () => {
+  const tool = event('cmd', 'tool'), image = { ...tool, subtype:'imageView' };
+  const ready = { ...image, media:[{ id:'m1' }] }, second = event('mcp', 'tool', { media:[{ id:'m2' }] });
+  const report = event('doc', 'report', { reportId:'r' });
+  assert.notEqual(eventKey(tool), eventKey(image));
+  assert.equal(eventKey(image), eventKey(ready));
+  assert.equal(eventKey(report), eventKey({ ...report, title:'新版标题' }));
+  const groups = groupTimeline([event('a','tool'), ready, second, report, { ...image, id:'other' },
+    event('b','progress',{ subtype:'reasoning' })]);
+  assert.deepEqual(groups.map(g => (g.images || g.steps || [g.event]).map(e => e.id)),
+    [['a'],['cmd','mcp'],['doc'],['other'],['b']]);
+  assert.equal(groups[1].key, groupTimeline([image])[0].key);
+  assert.equal(groups[1].steps, undefined);
+  assert.equal(groups[2].event, report);
+  assert.deepEqual(pageTimeline(groups, 4).after[0].images, [ready, second]);
+});
+
+test('面板新增词条：三语的插值参数、设置和静态无障碍文案均可解析', () => {
+  const html = require('node:fs').readFileSync(require.resolve('../ui/index.html'), 'utf8');
+  const params = value => [...value.matchAll(/\{(\w+)\}/g)].map(m => m[1]).sort();
+  for (const [locale, dict] of Object.entries(i18n.messages)) {
+    for (const [, key] of html.matchAll(/data-i18n(?:-[a-z]+)?="([^"]+)"/g))
+      assert.ok(dict[key], locale + ': ' + key);
+    for (const [key, value] of Object.entries(i18n.messages['zh-CN'])) {
+      if (/^(media|file|scope|report|work|nav|iface|composer|stage)\./.test(key)) {
+        assert.ok(dict[key], locale + ': ' + key);
+        assert.deepEqual(params(dict[key]), params(value), locale + ': ' + key);
+      }
+    }
+  }
+});

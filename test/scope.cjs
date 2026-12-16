@@ -37,6 +37,8 @@ test('写任务默认占整个 cwd，只读无论是否声明范围都不占锁'
   const write = {cwd,permission:'workspace-write'}, read = {...write,permission:'read-only',writePaths:['.']};
   assert.equal(isWriteTask(read),false);
   assert.deepEqual(effectiveScope(read),[]);
+  assert.equal(isWriteTask({...write,workMode:'read'}),false);
+  assert.deepEqual(effectiveScope({...write,permission:'danger-full-access',workMode:'read'}),[]);
   assert.deepEqual(effectiveScope(write),roots('.'));
   assert.deepEqual(effectiveScope({...write,permission:'danger-full-access',writePaths:[]}),roots('.'));
   assert.ok(scopesOverlap(effectiveScope(write),roots('src/new')));
@@ -52,4 +54,7 @@ test('真实联接/软链下尚未创建的多层目录与原路径共用同一�
   assert.deepEqual(roots('alias/a/b/new.txt'),roots('target/a/b/new.txt'));
   assert.ok(scopesOverlap(roots('target/a'),normalizeWritePaths(['a/b'],alias)));
   assert.deepEqual(findScopeDeviations(['alias/a/b','alias/z'],['target/a'],cwd),['alias/z']);
+  const frozen=roots('future');
+  fs.symlinkSync(real,path.join(cwd,'future'),process.platform === 'win32' ? 'junction' : 'dir');
+  assert.deepEqual(findScopeDeviations(['future/x'],frozen,cwd,{frozen:true}),['future/x']);
 });

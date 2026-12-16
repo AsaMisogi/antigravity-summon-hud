@@ -173,6 +173,8 @@ test('SDK HTTP 入口保留 preload，业务请求必须通过宿主令牌和真
   assert.equal(reward.headers.get('content-type'),'image/jpeg');
   assert.deepEqual(Buffer.from(await reward.arrayBuffer()),fs.readFileSync(path.join(__dirname,'../ui/assets/wechat-reward.jpg')));
   assert.equal((await fetch(base+'/api/snapshot',options)).status,401);
+  for(const url of ['/api/media','/api/report','/api/attachments/upload'])
+    assert.equal((await fetch(base+url,options)).status,401);
   options.headers['X-Sidecar-Token']='test-token';
   const result=await fetch(base+'/api/snapshot',options);
   assert.deepEqual(await result.json(),{revision:1});assert.equal(result.status,200);
@@ -207,6 +209,29 @@ test('浏览器桥接：快照调度、重连、宿主主题和安全外链',asy
     MutationObserver:class{constructor(cb){events.mutation=cb;}observe(node,opts){assert.equal(node,root);assert.equal(opts.attributeFilter[0],'style');}},
     setTimeout:(fn,ms)=>{const id=Symbol();timers.set(id,{fn,ms});return id;},clearTimeout:id=>timers.delete(id)});
   const bridge=window.summonBridge;
+  const hostFetch=window.sidecar.fetch;
+  const blob=new Blob(['image']);
+  window.sidecar.fetch=async (url,options)=>{
+    const headers=options.headers;
+    if(url==='/api/attachments/upload'){
+      assert.equal(decodeURIComponent(headers['X-Attachment-Name']),'文件 #1.png');
+      assert.equal(decodeURIComponent(headers['X-Attachment-Mime']),'image/png');
+      assert.equal(headers['X-Task-Id'],'task'); assert.equal(headers['X-Parent-Id'],'p');
+      assert.equal(options.body.name,'文件 #1.png');
+      return {ok:true,json:async()=>({id:'file'})};
+    }
+    if(url==='/api/media'){
+      assert.deepEqual(JSON.parse(options.body),{attachmentId:'file'});
+      return {ok:true,blob:async()=>blob};
+    }
+    assert.equal(url,'/api/report');
+    assert.deepEqual(JSON.parse(options.body),{taskId:'task',reportId:'r'});
+    return {ok:true,json:async()=>({content:'内容'})};
+  };
+  assert.equal((await bridge.uploadAttachment({name:'文件 #1.png',type:'image/png'},{taskId:'task',parentId:'p'})).id,'file');
+  assert.equal(await bridge.fetchMedia({attachmentId:'file'}),blob);
+  assert.equal((await bridge.fetchReport('task','r')).content,'内容');
+  window.sidecar.fetch=hostFetch;
   assert.equal(bridge.mode,'sidecar');assert.equal(root.dataset.theme,'light');
   for(const unsafe of ['http://example.test','javascript:alert(1)','https://'])
     assert.equal(bridge.openLink(unsafe).opened,false);
@@ -258,4 +283,107 @@ test('浏览器桥接：快照调度、重连、宿主主题和安全外链',asy
   queue.push({revision:8,tasks:[{status:'review_pending'}]},{unchanged:true});
   await run(750);await run(2200);
   stop();assert.equal(timers.size,0);
+});
+
+test('文件专用接口串联真实 Desk、SQLite 和协议投影，支持项目外图片，不信任任意路径、伪 MIME 或跨任务 ID',async t=>{
+  const {createSidecarHandlers}=await sidecar;
+  const {Desk}=require('../src/desk.cjs'), {Store}=require('../src/store.cjs');
+  const {CodexClient}=require('../src/codex.cjs');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'hud-sidecar-media-')),home=path.join(root,'data'),cwd=path.join(root,'repo');
+  fs.mkdirSync(cwd);
+  const client=new CodexClient(), calls=[], output=[];
+  client.connect=async()=>{}; client._write=frame=>output.push(frame);
+  client._rpc=async(method,params)=>{
+    calls.push({method,params});
+    if (method==='thread/start') return {thread:{id:'thread'}};
+    if (method==='turn/start') client._receive({method:'turn/started',params:{threadId:'thread',turn:{id:'turn'}}});
+    return {};
+  };
+  const desk=new Desk(new Store(home),client,{projectsDir:path.join(root,'projects'),titleRetryMs:[]});
+  t.after(async()=>{await desk.close();fs.rmSync(root,{recursive:true,force:true});});
+  await desk.call('registerParent',{id:'p',cwd});
+  const handle=createSidecarHandlers({home,call:(...args)=>desk.call(...args)});
+  const send=(url,data)=>handle(post('/api/'+url,data));
+  const upload=(body,filename='图片.jpg',extra={})=>handle(request('/api/attachments/upload',body,{
+    'content-type':'application/octet-stream','x-attachment-name':encodeURIComponent(filename),
+    'x-attachment-mime':encodeURIComponent('image/jpeg'),'x-parent-id':'p',...extra}));
+  const jpeg=fs.readFileSync(path.join(__dirname,'../ui/assets/wechat-reward.jpg'));
+  assert.equal((await upload('bad','../file')).status,400);
+  assert.equal((await upload(jpeg,'too-big',{'content-length':String(20*1024*1024+1)})).status,413);
+  const svg=JSON.parse((await upload('<svg></svg>')).body);
+  assert.equal(svg.isImage,false); assert.equal(svg.previewable,false);
+  assert.equal((await send('media',{attachmentId:svg.id})).status,404);
+  const uploaded=await upload(jpeg);
+  assert.equal(uploaded.status,200);
+  const file=JSON.parse(uploaded.body);
+  assert.deepEqual(Object.keys(file).sort(),['id','name','mime','size','isImage','width','height','previewable'].sort());
+  assert.ok(file.previewable && file.isImage && file.width>0 && file.height>0);
+  assert.equal(file.name,'图片.jpg');
+  assert.deepEqual((await send('media',{attachmentId:file.id})).body,jpeg);
+  const dispatch=await send('action',{action:'dispatch',payload:{parentId:'p',attachmentIds:[file.id]}});
+  const {taskId}=JSON.parse(dispatch.body);
+  await new Promise(resolve=>setImmediate(resolve));
+  const {input}=calls.find(c=>c.method==='turn/start').params;
+  assert.equal(input.length,1);
+  assert.equal(input[0].type,'localImage');
+  assert.ok(input[0].path.endsWith(file.id+'.jpg'));
+  const other=await desk.call('dispatch',{parentId:'p',prompt:'排队'});
+  const external=path.join(root,'桌面截图.jpg');
+  fs.writeFileSync(external,jpeg);
+  const item=(id,fields)=>client._receive({method:'item/completed',params:{threadId:'thread',turnId:'turn',item:{id,...fields}}});
+  client._receive({method:'item/started',params:{threadId:'thread',turnId:'turn',
+    item:{id:'event',type:'imageView',path:external}}});
+  const firstId=desk.store.event(taskId,'event').media[0].id;
+  item('event',{type:'imageView',path:external});
+  assert.equal(desk.store.event(taskId,'event').media[0].id,firstId);
+  item('cached',{type:'dynamicToolCall',tool:'截图',contentItems:[
+    {type:'inputImage',imageUrl:'data:image/jpeg;base64,'+jpeg.toString('base64')}]});
+  desk.store.putEvent(taskId,{id:'old',kind:'tool',title:'imageView',text:external});
+  const events=(await desk.call('get',{taskId})).events;
+  assert.deepEqual(events[0].attachments,[file]);
+  assert.doesNotMatch(JSON.stringify(events),/base64|\/9j\/4/);
+  for(const eventId of ['event','cached','old']){
+    const event=events.find(e=>e.id===eventId);
+    assert.deepEqual([event.title,event.subtype],['查看图片','imageView']);
+    const query={taskId,eventId,mediaId:event.media[0].id,variant:'thumbnail'};
+    const image=await send('media',query);
+    assert.equal(image.status,200);
+    assert.equal(image.contentType,'image/jpeg');
+    assert.equal(image.headers['Cache-Control'],'no-store');
+    assert.deepEqual(image.body,jpeg);
+    assert.equal((await send('media',{...query,taskId:other.id})).status,404);
+    assert.equal((await send('media',{...query,path:external})).status,400);
+    assert.equal((await send('media',{...query,mediaId:'wrong'})).status,404);
+  }
+  assert.equal(desk.store.event(taskId,'old').media,undefined);
+  fs.writeFileSync(external,'<html>伪图片</html>');
+  assert.equal((await send('media',{taskId,eventId:'event',mediaId:events[1].media[0].id})).status,404);
+  client._receive({id:41,method:'item/tool/call',params:{threadId:'thread',turnId:'turn',tool:'summon_save_report',
+    arguments:{title:'验收报告',content:'# 文档正文'}}});
+  const report=JSON.parse(output.at(-1).result.contentItems[0].text);
+  const query={taskId,reportId:report.id};
+  assert.deepEqual(JSON.parse((await send('report',query)).body),{...report,content:'# 文档正文'});
+  assert.equal((await send('report',{...query,path:external})).status,400);
+  assert.equal((await send('report',{...query,taskId:other.id})).status,404);
+  for (const action of ['readReport','resolveMedia','registerAttachment'])
+    assert.equal((await send('action',{action,payload:query})).status,403);
+});
+
+test('PNG、GIF、WebP 三种编码头与畸形 JPEG、流式超限撤销',async t=>{
+  const {imageInfo,upload,MAX_FILE}=require('../src/media.cjs');
+  for(const [hex,mime] of [
+    ['89504e470d0a1a0a0000000d494844520000000300000002','image/png'],
+    ['47494638396103000200','image/gif'],
+    ['524946461600000057454250565038580a00000000000000020000010000','image/webp'],
+    ['5249464616000000574542505650384c0a0000002f024000000000000000','image/webp'],
+    ['524946461600000057454250565038200a0000000000009d012a03000200','image/webp']
+  ]) assert.deepEqual(imageInfo(Buffer.from(hex,'hex')),{mime,width:3,height:2});
+  for(const invalid of ['ffd8ffc00000','ffd8ffffffff','ffd8ffe0ffff','89504e47',''])
+    assert.equal(imageInfo(Buffer.from(invalid,'hex')),null);
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'hud-stream-'));
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const chunk=Buffer.alloc(1024*1024);
+  await assert.rejects(upload(home,Array(1+MAX_FILE/chunk.length).fill(chunk),{name:'test.bin'},
+    ()=>assert.fail('超限不得登记')),{code:'ETOOBIG'});
+  assert.deepEqual(fs.readdirSync(path.join(home,'attachments')),[]);
 });

@@ -118,7 +118,7 @@ test('协作工具要求验签并固定父会话；等待保留单任务和多�
   const dir=tmp(t), calls=[];
   const timeout={wakeReason:'timeout_checkin',timedOut:true,triggeredTaskId:null,tasks:[{id:'a'},{id:'b'}]};
   const {invoke}=createServer({dir,call:async(a,p,o)=>{
-    if(a==='registerParent')return;
+    if(a==='registerParent')return {id,title:'宿主标题',titleSource:'antigravity'};
     calls.push([a,p,o]);
     if(a==='wait')return p.taskIds ? timeout : {id:'a',wakeReason:'changed',timedOut:false,revision:3};
     if(a==='publishContext')return {id:'note',...p};
@@ -133,12 +133,13 @@ test('协作工具要求验签并固定父会话；等待保留单任务和多�
   // 即使调用方额外塞入 parentId，宿主也以已验证的会话为准。
   assert.equal((await signed('codex_context_publish',{...publish,parentId:'其他会话'})).parentId,id);
   assert.deepEqual(calls.pop(),['publishContext',{...publish,parentId:id},undefined]);
-  assert.deepEqual(await signed('codex_context_list',{ids:['note'],key:'contract',full:true}),[{id:'note'}]);
+  const meta={parentId:id,parentTitle:'宿主标题',parentTitleSource:'antigravity'};
+  assert.deepEqual(await signed('codex_context_list',{ids:['note'],key:'contract',full:true}),{...meta,items:[{id:'note'}]});
   assert.deepEqual(calls.pop(),['listContext',{ids:['note'],key:'contract',full:true,parentId:id},undefined]);
   const single=await signed('codex_wait',{taskId:'a',mode:'change',since:2,timeoutMs:0});
   assert.equal(single.wakeReason,'changed');assert.equal(single.timedOut,false);assert.equal(single.revision,3);
   assert.deepEqual(calls.pop(),['wait',{taskId:'a',mode:'change',since:2,timeoutMs:0,parentId:id},{timeoutMs:0,signal:undefined}]);
-  assert.deepEqual(await signed('codex_wait',{taskIds:['a','b'],mode:'actionable',timeoutMs:60000}),timeout);
+  assert.deepEqual(await signed('codex_wait',{taskIds:['a','b'],mode:'actionable',timeoutMs:60000}),{...timeout,...meta});
   assert.deepEqual(calls.pop(),['wait',{taskIds:['a','b'],mode:'actionable',timeoutMs:60000,parentId:id},{timeoutMs:60000,signal:undefined}]);
   await assert.rejects(signed('codex_wait',{taskId:'a',timeoutMs:60001}),/60000/);
   await assert.rejects(signed('codex_wait',{}),/至少一个/);
@@ -156,7 +157,11 @@ test('新版派单、等待和资料工具已在 MCP 清单公开，面板白名
   }
   const dispatch=schemas.codex_dispatch.properties;
   assert.ok(!schemas.codex_dispatch.required.includes('permission'));
-  assert.match(toolDefs.find(tool=>tool.name==='codex_dispatch').description,/省略 permission.*继承.*仅在纯只读.*permission: "read-only"/);
+  assert.match(toolDefs.find(tool=>tool.name==='codex_dispatch').description,/省略 permission.*继承.*workMode: "read".*不占写锁.*permission: "read-only"/);
+  for (const name of ['codex_dispatch','codex_reply','codex_review'])
+    assert.deepEqual(schemas[name].properties.workMode.enum,['read','write']);
+  for (const name of ['codex_dispatch','codex_reply','codex_steer'])
+    assert.equal(schemas[name].properties.attachmentIds.maxItems,10);
   for (const key of ['dependsOn','contextIds','fromTaskIds']) assert.equal(dispatch[key].items.type,'string');
   assert.equal(dispatch.publishKey.type,'string');assert.equal(dispatch.sharedContextEnabled.type,'boolean');
   const wait=schemas.codex_wait;
@@ -175,13 +180,14 @@ test('能力、纠偏、证据原样返回；验收绑定父会话，仅返工�
     if(a==='agentReview')return {taskId:'t',status:p.decision==='approve'?'completed':'queued',publishStatus:{ok:false,error:'原因'}};
     return raw[a];
   }});
-  const change={permission:'read-only',model:'m',effort:'persistent',serviceTier:'ultrafast',writePaths:['ui']};
+  const change={permission:'workspace-write',workMode:'write',model:'m',effort:'persistent',serviceTier:'ultrafast',writePaths:['ui']};
   const signed=async(name,action,args)=>{
     const schema=toolDefs.find(d=>d.name===name).inputSchema;
     assert.equal(schema.additionalProperties,false);
     for(const key of Object.keys(args))assert.ok(schema.properties[key],key);
     const {overwrite}=await handle(pre(direct(name),args),{dir});
-    const result=JSON.parse((await invoke(name,{...args,...overwrite})).content[0].text);
+    const {parentId,parentTitle,parentTitleSource,...result}=JSON.parse((await invoke(name,{...args,...overwrite})).content[0].text);
+    assert.deepEqual([parentId,parentTitle,parentTitleSource],[id,'反重力会话 · '+id.slice(0,8),'fallback']);
     const [[reg,binding],actual]=calls.splice(0);
     assert.equal(reg,'registerParent');assert.equal(binding.id,id);
     if(action==='capabilities')assert.equal(binding.writes,false);
@@ -387,7 +393,7 @@ test('离线暂存安装能加载发布产物；缺少 Sidecar 或残留外部�
   fs.writeFileSync(index,html.replace('</head>','<script src="https://example.invalid/external.js"></script></head>'));
   assert.throws(()=>verifyStage(stage),/只能引用本地脚本/);
   fs.writeFileSync(index,html);
-  for (const name of ['ui/components.js','ui/app.js','ui/assets/wechat-reward.jpg','sidecars/panel/sidecar-bridge.js']) {
+  for (const name of ['src/media.cjs','ui/components.js','ui/app.js','ui/assets/wechat-reward.jpg','sidecars/panel/sidecar-bridge.js']) {
     const bytes=fs.readFileSync(file(name));
     fs.unlinkSync(file(name));
     assert.throws(()=>verifyStage(stage),new RegExp(path.basename(name)));
@@ -412,4 +418,26 @@ test('离线暂存安装能加载发布产物；缺少 Sidecar 或残留外部�
   const reward=file('ui/assets/wechat-reward.jpg');
   fs.writeFileSync(reward,Buffer.from([0xff,0xd8,0,0]));
   assert.throws(()=>verifyStage(stage),/完整的 JPEG/);
+});
+
+test('每个模型接口均携带签名会话的标题和来源；状态分页保留报告与工作范围，不转发连接提示',async t=>{
+  const dir=tmp(t), meta={parentId:id,parentTitle:'最新标题',parentTitleSource:'antigravity'};
+  const scope={workMode:'read',scopeMode:'none',effectiveWritePaths:[],reports:[{id:'r'}],workspacePeers:[{anonymousId:'peer-1'}]};
+  const {invoke}=createServer({dir,call:async action=>{
+    if(action==='registerParent')return {id,title:meta.parentTitle,titleSource:meta.parentTitleSource,
+      lsHint:{lsAddress:'private-address',csrfToken:'private-hint'}};
+    if(action==='listContext')return [];
+    return {id:'t',...scope,events:[{id:'e',kind:'message',text:'结果'}]};
+  }});
+  for(const {name} of toolDefs.filter(d=>d.name.startsWith('codex_'))){
+    const args=name==='codex_status'?{taskId:'t',eventId:'e'}:name==='codex_dispatch'?
+      {attachmentIds:['file'],workMode:'read'}:{taskId:'t'};
+    const hostBinding=issue(pre(direct(name),args),name,args,dir);
+    const raw=(await invoke(name,{...args,hostBinding})).content[0].text;
+    assert.doesNotMatch(raw,/private-address|private-hint|lsHint/);
+    const parsed=JSON.parse(raw);
+    for(const [k,v] of Object.entries(meta))assert.equal(parsed[k],v,name);
+    if(['codex_dispatch','codex_status','codex_wait','codex_capabilities'].includes(name))
+      for(const [k,v] of Object.entries(scope))assert.deepEqual(parsed[k],v,name);
+  }
 });

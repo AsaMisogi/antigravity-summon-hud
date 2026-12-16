@@ -281,7 +281,8 @@ test('跨父会话写锁按路径层级互斥，waiting 持锁；跳过队首冲
   const parent = await dispatch('p','父目录',['src/app']);
   const whole = await dispatch('other','未声明');
   const next = await dispatch('other','相似前缀',['src/application']);
-  const read = await dispatch('p','读',['.'],'read-only');
+  await assert.rejects(dispatch('p','范围矛盾',['.'],'read-only'),/writePaths/);
+  const read = await dispatch('p','读',[],'read-only');
   await pump();
   assert.deepEqual(h.wire.turns.map(t => t.prompt),['占用','相似前缀','读']);
   h.wire.event(h.wire.turns[0],{type:'question',kind:'question',requestId:'q',text:'待答复'});
@@ -305,6 +306,12 @@ test('跨父会话写锁按路径层级互斥，waiting 持锁；跳过队首冲
   assert.equal((await h.get(read)).status,'running');
   const blocked = await dispatch('p','根锁内',['other']); await pump();
   assert.deepEqual((await h.get(blocked)).blockedByTaskIds,[whole]);
+  for (const action of ['get','wait']) {
+    const scoped = await h.call(action,{parentId:'p',taskId:blocked,timeoutMs:0});
+    assert.deepEqual(scoped.blockedByTaskIds,[]);
+    assert.ok(scoped.workspacePeers.some(peer => peer.anonymousId));
+    assert.ok(!JSON.stringify(scoped).includes(whole));
+  }
 });
 
 test('待验收释放锁和槽并停表；单等多等唤醒、重启保持，批准与自动发布原子提交才放行下游',async ctx => {
@@ -331,7 +338,8 @@ test('待验收释放锁和槽并停表；单等多等唤醒、重启保持，�
   assert.equal((await h.call('wait',{...p,mode:'actionable',timeoutMs:0})).wakeReason,'review_required');
   assert.equal(h.desk.busy.size,0);
   await pump();
-  const pending = await h.get(taskId), blocked = await h.get(child.id);
+  const {workspacePeers,...pending} = await h.get(taskId), blocked = await h.get(child.id);
+  assert.equal(workspacePeers[0].taskId,independent.id);
   assert.deepEqual([pending.status,pending.reviewStatus,pending.turnNumber,pending.completedOnce,pending.deliverableTurn,
     pending.finishedAt],['review_pending','pending',1,false,null,1060]);
   assert.equal(isDeliverable(pending),false);
@@ -947,7 +955,7 @@ test('首个任务可向空资料板发布；排队下游不抢名额，只摘�
   assert.equal(downstream.sharedContextEnabled,true);
   assert.equal(root.sharedContextEnabled,true);
   const tool = h.wire.opened[0].contextTool;
-  assert.deepEqual(tool('summon_read_context',{}),[]);
+  assert.deepEqual(tool('summon_read_context',{}),{parentId:'p',parentTitle:'同名父会话',parentTitleSource:'user_input',items:[]});
   const note = tool('summon_publish_note',{title:'接口',content:'第一个任务先发布接口约定。'});
   assert.equal(note.sourceTaskId,root.id);
   const first = h.wire.turns[0];
@@ -1134,7 +1142,7 @@ test('资料上限、删除和协作工具的父会话范围都在 Desk 生效',
   const t = await h.call('dispatch',{parentId:'p',prompt:'启用工具',sharedContextEnabled:true,publishKey:'at-cap'});
   await pump();
   const tool = h.wire.opened[0].contextTool;
-  assert.deepEqual(tool('summon_read_context',{id:foreign.id}),[]);
+  assert.deepEqual(tool('summon_read_context',{id:foreign.id}).items,[]);
   assert.throws(() => tool('summon_read_context',{parentId:'other'}),/不能指定父会话/);
   const add = p => h.call('publishContext',{parentId:'p',title:'补充',content:'x'.repeat(24000),...p});
   const technical = 'token: string\ncsrfToken: header\nsecret: env.KEY\npassword: hash';
@@ -1152,7 +1160,7 @@ test('资料上限、删除和协作工具的父会话范围都在 Desk 生效',
   const published = tool('summon_publish_note',{title:'说明',key:'note',content:longNote});
   assert.equal(published.id,kept.id);
   assert.equal(published.sourceTaskId,t.id);
-  assert.equal(tool('summon_read_context',{key:'note'})[0].content,longNote);
+  assert.equal(tool('summon_read_context',{key:'note'}).items[0].content,longNote);
   assert.equal((await h.get(t.id)).status,'running');
   await assert.rejects(add({content:'x'.repeat(24001)}),/24000/);
   for (let i = 1; i < 100; i++) await add({content:i === 1 ? 'x'.repeat(24000) : '普通说明'});
@@ -1925,3 +1933,156 @@ for (const failAt of ['刷盘','关库']) {
     assert.throws(()=>store.tasks());
   });
 }
+
+test('工作意图独立于沙箱，活跃范围按父会话脱敏，动态读取不打断执行',async ctx => {
+  const h = harness(ctx,{conversationReader:id => ({id,title:id === 'p' ? '真实父标题' : '另一个标题'})});
+  await h.setup(6,'p','other');
+  await h.call('registerParent',{id:'p',verifyHost:true,cwd:h.dir,title:'搜索词'});
+  await h.call('settings',{permission:'danger-full-access',sharedContextEnabled:false});
+  const dispatch = args => h.call('agentDispatch',{parentId:'p',prompt:'分析',...args});
+  for (const bad of [{workMode:'wrong'},{workMode:null},{workMode:'read',writePaths:['src']},
+    {workMode:'write',permission:'read-only'}]) await assert.rejects(dispatch(bad));
+  const a = await dispatch({title:'本父写入'}), b = await dispatch({title:'隐私标题',parentId:'other',workMode:'read'});
+  await pump();
+  const c = await dispatch({workMode:'read',requireReview:true}), taskId = c.id;
+  assert.deepEqual([c.permission,c.workMode,c.scopeMode,c.effectiveWritePaths,c.workspacePeers.length],
+    ['danger-full-access','read','none',[],2]);
+  assert.deepEqual([a.scopeMode,a.effectiveWritePaths],['workspace',normalizeWritePaths(['.'],h.dir)]);
+  await pump();
+  assert.equal(h.wire.turns.length,3);
+  const turn = h.wire.turns[2], tool = h.wire.opened[2].executionTool, execution = turn.options.execution;
+  assert.equal(h.wire.opened[2].contextTool,undefined);
+  assert.deepEqual([execution.parentId,execution.parentTitle,execution.parentTitleSource],['p','真实父标题','antigravity']);
+  assert.deepEqual(execution.activePeers[0],{taskId:a.id,title:a.title,status:'running',workMode:'write',
+    scopeMode:'workspace',writePaths:a.effectiveWritePaths});
+  const foreign = execution.activePeers[1];
+  assert.ok(foreign.anonymousId);
+  for (const value of [b.id,b.title,'另一个标题']) assert.ok(!JSON.stringify(execution).includes(value));
+  h.wire.event(h.wire.turns[0],{type:'question',kind:'question',text:'确认',requestId:'q'});
+  assert.equal(tool('summon_workspace_status',{}).activePeers[0].status,'waiting');
+  assert.throws(()=>tool('summon_workspace_status',{parentId:'other'}),/参数/);
+  assert.equal((await h.call('capabilities',{parentId:'p'})).workspacePeers.length,3);
+  const waited = await h.call('wait',{taskId,mode:'actionable',timeoutMs:0});
+  assert.deepEqual(waited.workspacePeers,tool('summon_workspace_status',{}).activePeers);
+  await assert.rejects(h.call('agentSteer',{taskId,text:'写入',workMode:'write'}),/配置/);
+  assert.equal(h.wire.steers.length,0);
+  h.wire.event(turn,{type:'item',kind:'tool',subtype:'fileChange',phase:'completed',status:'completed',
+    itemId:'x',changes:[{path:'inside.txt',movePath:'out.txt'}]});
+  h.wire.event(turn,{type:'done',status:'completed'});
+  const evidence = await h.call('inspect',{taskId});
+  assert.deepEqual([evidence.scopeDeviations,evidence.workMode,evidence.effectiveWritePaths],
+    [['inside.txt','out.txt'],'read',[]]);
+  assert.throws(()=>tool('summon_workspace_status',{}),/失效/);
+  const rejected = await h.call('agentReview',{taskId,decision:'reject',feedback:'修复',workMode:'write',writePaths:['src']});
+  assert.deepEqual([rejected.scopeMode,rejected.waitingReason],['paths','scope_conflict']);
+  h.wire.event(h.wire.turns[0],{type:'done',status:'completed'}); await pump();
+  assert.equal((await h.get(taskId)).status,'running');
+  h.wire.event(h.wire.turns.at(-1),{type:'done',status:'completed'});
+  await h.call('agentReview',{taskId,decision:'approve'});
+  const read = await h.call('reply',{taskId,text:'复核',workMode:'read'});
+  assert.deepEqual([read.writePaths,read.effectiveWritePaths,read.scopeMode],[[],[],'none']);
+  await pump(); h.wire.event(h.wire.turns.at(-1),{type:'done',status:'completed'});
+  const write = await h.call('agentReview',{taskId,decision:'reject',feedback:'修改',workMode:'write'});
+  assert.deepEqual([write.scopeMode,write.effectiveWritePaths],['workspace',a.effectiveWritePaths]);
+  assert.equal((await h.call('inspect',{taskId,turnNumber:1})).workMode,'read');
+});
+
+test('排队的续聊不泄露旧摘要，保留上次用量的所属轮号；偏好完整校验并持久化',async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  const flags=['showTaskModel','showTaskEffort','showTaskSpeed','showTaskContext'];
+  const prefs=(await h.call('snapshot')).uiPrefs;
+  assert.equal(prefs.taskOpenPosition,'latest');
+  for (const k of flags) {
+    assert.equal(prefs[k],true);
+    await assert.rejects(h.call('uiPrefs',{[k]:0}),/无效/);
+  }
+  await assert.rejects(h.call('uiPrefs',{taskOpenPosition:'middle'}),/无效/);
+  const saved=await h.call('uiPrefs',{taskOpenPosition:'top',...Object.fromEntries(flags.map(k=>[k,false]))});
+  const taskId=await h.dispatch('p','一'), second=await h.dispatch('p','占位'); await pump();
+  const turn=h.wire.turns[0];
+  h.wire.event(turn,{type:'usage',used:1,window:4,total:2});
+  h.wire.event(turn,{type:'item',kind:'message',itemId:'m',text:'旧回复'});
+  h.wire.event(turn,{type:'done',status:'completed'}); await pump();
+  const queued=await h.call('reply',{taskId,text:'二'}); await pump();
+  assert.equal((await h.get(second)).status,'running');
+  assert.equal(h.desk.tasks.get(taskId).summaryEventId,null);
+  assert.deepEqual([queued.summary,queued.context.turnNumber,queued.status],['',1,'queued']);
+  assert.equal((await h.call('wait',{taskId,timeoutMs:0})).waitSummary,'');
+  await h.restart(); await pump();
+  assert.deepEqual((await h.call('snapshot')).uiPrefs,saved);
+  assert.equal((await h.get(taskId)).context.turnNumber,1);
+  h.wire.event(h.wire.turns[0],{type:'usage',used:2,window:4,total:4});
+  assert.equal((await h.get(taskId)).context.turnNumber,2);
+});
+
+test('报告由本轮工具绑定，正文不进事件或快照；文件去重、回滚、拒绝穿越并按轮读取',async ctx => {
+  const h = harness(ctx); await h.setup(2,'p');
+  const taskId=await h.dispatch('p','长篇分析'), other=await h.dispatch('p','其他'); await pump();
+  const tool=h.wire.opened[0].executionTool;
+  const args={title:'设计:建议',filename:'报告.md',content:'只应留在文档中的证据'.repeat(1000)};
+  const save=extra=>tool('summon_save_report',{...args,...extra});
+  for (const bad of [{filename:'../evil'},{filename:'C:\\evil'},{taskId:other},{content:'大'.repeat(700000)}])
+    assert.throws(()=>save(bad));
+  assert.throws(()=>tool('summon_save_report',args,'错误轮次'),/失效/);
+  const one=save(),two=save();
+  assert.deepEqual([one.name,two.name,one.size],['报告.md','报告-2.md',Buffer.byteLength(args.content)]);
+  assert.equal(one.path,path.join(require('node:fs').realpathSync.native(h.dir),'reports',taskId,'turn-1',one.name));
+  const fault=ctx.mock.method(h.desk.store,'task',()=>{throw Error('模拟写入失败');});
+  assert.throws(()=>save(),/模拟写入失败/); fault.mock.restore();
+  assert.equal(require('node:fs').readdirSync(path.dirname(one.path)).length,2);
+  const state=await h.call('snapshot',{taskId});
+  assert.doesNotMatch(JSON.stringify(state),/只应留在文档中的证据/);
+  assert.deepEqual(state.tasks.find(t=>t.id===taskId).events.filter(e=>e.kind==='report').map(e=>e.reportId),[one.id,two.id]);
+  h.wire.event(h.wire.turns[0],{type:'done',status:'completed'});
+  assert.deepEqual((await h.call('wait',{taskId})).reports,[one,two]);
+  assert.throws(()=>save(),/失效/);
+  await assert.rejects(h.call('readReport',{taskId:other,reportId:one.id}),/报告/);
+  await h.restart();
+  assert.deepEqual(await h.call('readReport',{taskId,reportId:one.id}),{...one,content:args.content});
+  await h.call('reply',{taskId,text:'续聊'}); await pump();
+  assert.deepEqual((await h.call('inspect',{taskId,turnNumber:1})).reports,[one,two]);
+  assert.deepEqual((await h.call('inspect',{taskId})).reports,[]);
+});
+
+test('附件与事件原子提交：重启不丢排队附件，只清理未用草稿，纠偏和续聊可单独发文件',async ctx=>{
+  const h=harness(ctx); await h.setup(1,'p','other');
+  const media=require('../src/media.cjs');
+  const add = (name,taskId) => media.upload(h.dir,[Buffer.from('a'),Buffer.from('b')],
+    {name,mime:'text/plain',parentId:'p',taskId},p=>h.call('registerAttachment',p));
+  const live=await h.dispatch('p','占位'); await pump();
+  const file=await add('计划.txt'), unused=await add('草稿.txt'), specific=await add('任务内.txt',live);
+  const payload={parentId:'p',attachmentIds:[file.id]};
+  assert.equal(file.size,2);
+  await assert.rejects(h.call('dispatch',{...payload,parentId:'other'}),/附件/);
+  await assert.rejects(h.call('dispatch',{...payload,attachmentIds:[specific.id]}),/附件/);
+  await assert.rejects(h.call('dispatch',{...payload,attachmentIds:Array(11).fill(file.id)}),/10/);
+  const fault=ctx.mock.method(h.desk.store,'putEvent',()=>{throw Error('模拟事件写入失败');});
+  await assert.rejects(h.call('dispatch',payload),/模拟事件/); fault.mock.restore();
+  assert.equal(h.desk.store.attachment(file.id).submittedTo,null);
+  const {id:taskId}=await h.call('agentDispatch',payload);
+  await assert.rejects(h.call('dispatch',payload),/附件/);
+  h.desk.store.sql('UPDATE attachments SET created_at=0').run();
+  await h.restart(); await pump();
+  assert.ok(!h.desk.store.attachment(unused.id));
+  assert.equal(require('node:fs').existsSync(media.attachmentPath(h.dir,unused.id,unused.name)),false);
+  const turn=h.wire.turns[0];
+  assert.deepEqual([turn.prompt,turn.options.attachments[0].name],['',file.name]);
+  assert.equal(require('node:fs').readFileSync(turn.options.attachments[0].path,'utf8'),'ab');
+  assert.deepEqual((await h.get(taskId)).events[0].attachments,[file]);
+  const extra=await add('补充.txt',taskId);
+  const steer=await h.call('agentSteer',{taskId,attachmentIds:[extra.id]});
+  assert.equal(steer.deliveryStatus,'accepted');
+  assert.deepEqual((await h.get(taskId)).events.at(-1).attachments,[extra]);
+  assert.equal(h.wire.steers[0].options.attachments[0].id,extra.id);
+  const refused=await add('拒绝后可重试.txt',taskId);
+  h.wire.holdSteer=deferred();
+  const rejected=h.call('steer',{taskId,attachmentIds:[refused.id,file.id]});
+  h.wire.holdSteer.reject(new RpcResponseError('纠偏拒绝'));
+  await assert.rejects(rejected,/纠偏拒绝/);
+  assert.equal(h.desk.store.attachment(refused.id).submittedTo,null);
+  assert.equal(h.desk.store.attachment(file.id).submittedTo,taskId);
+  h.wire.event(turn,{type:'done',status:'completed'});
+  await h.call('agentReply',{taskId,text:'',attachmentIds:[file.id]}); await pump();
+  assert.equal(h.wire.turns[1].options.attachments[0].id,file.id);
+  assert.deepEqual((await h.get(taskId)).events.at(-1).attachments,[file]);
+});

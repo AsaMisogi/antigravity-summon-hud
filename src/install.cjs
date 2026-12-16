@@ -15,7 +15,7 @@ const sourceRoot = path.resolve(__dirname,'..');
 const destFor = (config = path.join(os.homedir(),'.gemini','config')) => path.resolve(config,'plugins','summon-hud');
 const hostFiles = ['server','binding','hook','ui-actions','wait'].map(n => 'host/' + n + '.cjs');
 const srcRequired = ['antigravity-conversations','antigravity-titles','client','codex','context','daemon','desk','install','install-meta',
-  'ipc','maintenance','paths','projects','scope','store','ui-prefs','updater'].map(n => 'src/' + n + '.cjs');
+  'ipc','maintenance','media','paths','projects','scope','store','ui-prefs','updater'].map(n => 'src/' + n + '.cjs');
 const uiFiles = ['index.html','style.css','components.js','app.js','assets/wechat-reward.jpg'].map(n => 'ui/' + n);
 const sidecarFiles = ['main.mjs','sidecar-bridge.js','sidecar.json'];
 const distFiles = ['sdk.cjs','sdk.cjs.licenses.txt'].map(n => 'host/dist/' + n);

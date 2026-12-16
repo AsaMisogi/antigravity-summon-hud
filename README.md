@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <img alt="Version 2.4.0" src="docs/badges/version.svg">
+  <img alt="Version 2.5.0" src="docs/badges/version.svg">
   <a href="LICENSE"><img alt="License MIT" src="docs/badges/license.svg"></a>
   <img alt="Node.js &gt;=22.13" src="docs/badges/node.svg">
   <img alt="Antigravity Plugin" src="docs/badges/platform.svg">
@@ -43,7 +43,7 @@
 
    > **提示**：仓库已内置打包好的宿主依赖（`host/dist/`），安装前**无需运行 `npm install`**。若直接下载 GitHub Release / 源码 ZIP 解压，在解压根目录运行 `npm run install:local` 即可，同样支持后续在面板中在线增量更新。
    >
-   > **从旧版本升级**：**v2.1.2 / v2.2.0 / v2.3.x** 用户均可点击顶栏「有更新」，或进入 **设置中心 → 协作与关于 → 版本与更新**，一键增量升级至 **v2.4.0**，保留任务历史、设置和协作资料。**v2.1.1 或更早版本**请等待运行中任务结束并退出 Antigravity，再用新版源码运行 `npm run install:local`。
+   > **从旧版本升级**：**v2.1.2 / v2.2.0 / v2.3.x / v2.4.0** 用户均可点击顶栏「有更新」，或进入 **设置中心 → 协作与关于 → 版本与更新**，一键增量升级至 **v2.5.0**，保留任务历史、设置和协作资料。**v2.1.1 或更早版本**请等待运行中任务结束并退出 Antigravity，再用新版源码运行 `npm run install:local`。
 
 2. 重新打开 Antigravity，在对话右侧选择 **+ → 插件 → agy召唤符**。也可以在对话里直接说「打开 agy召唤符」，点击回复中的 **agy召唤符** 链接即可唤出右栏。
 
@@ -81,6 +81,8 @@ npm run uninstall:local
 | --- | --- |
 | `%USERPROFILE%\.gemini\config\plugins\summon-hud` | 插件运行文件与安装元数据 |
 | `%LOCALAPPDATA%\SummonHUD\history.sqlite` | 任务历史、按轮证据、偏好设置与协作资料（SQLite WAL） |
+| `%LOCALAPPDATA%\SummonHUD\reports\` | 长篇只读/分析任务自动落盘的 Markdown 报告文档 |
+| `%LOCALAPPDATA%\SummonHUD\attachments\` | 手动纠偏、续聊和派单上传的图片与附件及工具查看缓存 |
 | `%LOCALAPPDATA%\SummonHUD\updater\` | Git 增量更新缓存与检查状态 |
 
 ### 隐私与故障排查
@@ -89,7 +91,23 @@ npm run uninstall:local
 
 ---
 
-## v2.4.0 新特性亮点
+## v2.5.0 新特性亮点
+
+- **工作意图与系统权限解耦，并发更自然**：新增 `workMode: "read" | "write"`。纯分析、调研、审阅声明 `workMode: "read"` 即可免占写锁（即使商店版无法启用 OS 只读沙箱也照常生效），读写之间自由并行，仅对重叠写范围互斥排队；同时向同目录活跃任务注入并发边界概况，并提供 `summon_workspace_status` 按需查询，让模型自主判断协作与避让。
+- **长篇分析自动落盘文档**：只读/分析内容较多时，Codex 可调用 `summon_save_report` 将详尽正文保存到独立受控报告目录（默认不污染项目 Git 状态），会话中只返回精炼摘要与文件路径；面板内直接展示报告卡片并支持一键复制路径与弹窗阅读，简短结论仍直接回复。
+- **模型也能看见反重力会话标题**：所有 MCP 工具返回、后台等待摘要、协作资料列表及子任务执行上下文统一带上 `parentId`、`parentTitle` 和 `parentTitleSource`，主脑与 Codex 跨会话协作不再盲猜 UUID。
+- **图片读取独立摘出 + 高清灯箱预览**：Codex 原生 `imageView` 与工具返回图片从普通折叠步骤中独立摘出，单图横卡、多图网格懒加载缩略图，点击即可打开原生 Lightbox 大图预览（支持缩放、原尺寸切换、键盘切图与一键复制路径）。
+- **实时纠偏、续聊与派单全面支持图片与附件**：支持剪贴板 `Ctrl+V` 直接粘贴截图、拖拽与多选上传（单文件最大 20 MiB，支持纯图或图文混发），图片走原生 `localImage` 多模态输入，普通文件提供受控路径引用，时间线气泡同步展示附件与缩略图。
+- **更顺手的阅读与视觉体验**：
+  - 设置中新增「进入会话时显示」配置（默认直达最新消息底部，可选顶部）与成对右下角「回顶 / 回底」悬浮胶囊，长任务滚底时顶部面包屑自动显示运行状态与上下文微标；
+  - 任务列表新增推理强度、速度与上下文占用进度条展示（支持三级预警色），并可在设置里逐项独立显隐；
+  - 详情顶部重构为三层信息结构，上下文 Token 移出折叠区常驻展示，写入范围、依赖、引用与资料板收敛为清爽摘要胶囊，排队阻塞直接显示具体阻塞任务名；
+  - 主脑消息与 Codex 回复均支持默认限高滚动 +「完全展开 / 恢复高度」，「下次续聊」直接展示当前生效的模型、推理强度与速度；
+  - 新增运行中底部活体工作状态条、最新活跃节点左侧呼吸动效，以及流式输出增量渐显过渡动画（尊重系统「减少动态效果」设置）。
+
+---
+
+## v2.4.0 核心能力回顾
 
 - **运行中直接插话**：在右栏用「实时纠偏」，或让主脑调用 `codex_steer`，不用停掉任务重派。送达状态不明时不会自动重发，答题和审批仍走原入口。
 - **交付前由主脑独立验收**：派单时设 `requireReview: true`。主脑核对成果后，调用 `codex_review` 并用 `expectedTurnNumber` 指定验收轮次，批准交付或打回原线程返工。过期轮号不能通过验收，下游任务要等到批准才会启动。

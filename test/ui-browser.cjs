@@ -119,6 +119,7 @@ async function checkHostThemes(t, browser, fixture) {
   }
   const state = structuredClone(fixture);
   state.tasks[0].contextIds = ['fixture-note'];
+  state.contextCounts = { [state.tasks[0].parentId]:2 };
   state.uiPrefs = { fontScale: 'lg' };
   state.revision = 1;
   const update = { status: 'update_available', checkedAt: '2026-12-07T08:00:00.000Z',
@@ -170,6 +171,7 @@ async function checkHostThemes(t, browser, fixture) {
     const values = [];
     const measure = async checks => values.push(...await measureContrast(page, checks));
     const shot = name => page.screenshot({path:path.join(captureDir(), `onyx-${theme}-${name}.png`), animations:'disabled'});
+    await page.locator('#task-context-tags').evaluate(n => { n.open = true; });
     await measure([
       ['已连接', '#connection.online'], ['会话计数', '.count'],
       ['已完成', '.status-tag.state-completed'], ['步骤摘要', '.step-summary'], ['步骤计时', '.step-stat'],
@@ -406,6 +408,7 @@ test(
         ],
         capabilities: { skills: ['测试技能'], plugins: ['测试插件'], tools: ['测试工具'] },
         detailTaskId: 'a',
+        uiPrefs: { taskOpenPosition:'top' },
         tasks: [
           {
             id: 'a',
@@ -1018,7 +1021,7 @@ test(
         event.text += '后半段。\n\n### 新增块';
         window.tick();
         return n.children[0] === heading && n.children[1] === paragraph && n.children[2] === table &&
-          n.children[3] === block && !oldTail.isConnected &&
+          n.children[3] === block && oldTail === n.lastElementChild.previousElementSibling && oldTail.textContent === '还在写后半段。' &&
           selection.anchorNode === text && selection.toString() === '稳定正文' &&
           document.activeElement === pre && pre.scrollLeft === 105 && pre.scrollTop === 42 && table.scrollLeft === 64 &&
           n.lastElementChild.textContent === '新增块';
@@ -1026,7 +1029,7 @@ test(
       await message.getByRole('button', { name: '复制回复内容' }).click();
       assert.equal(await page.evaluate(() => window.copied), reply + '后半段。\n\n### 新增块');
     });
-    await ctx.test('过程组、目录与详情在同一次快照后持续走秒，切任务先看顶部', async (sub) => {
+    await ctx.test('过程组、目录与详情在同一次快照后持续走秒，显式顶部偏好不自动跟随', async (sub) => {
       // 切换任务可能跨过多个整秒。固定快照时刻核对初值，再让页面自己的定时器更新原节点。
       await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 10_000)));
       sub.after(() => page.clock.resume());
@@ -1044,6 +1047,7 @@ test(
       const a = page.getByRole('button', { name: /分析应用启动时的依赖关系/ });
       await page.getByRole('button', { name: /检查配置示例/ }).click();
       await a.click();
+      await page.clock.runFor(20);
       assert.equal(await page.locator('#content').evaluate((n) => n.scrollTop), 0);
       assert.equal(await page.locator('#elapsed').textContent(), '本轮 12 秒 · 累计 1 分 05 秒');
       assert.match(await page.locator('.task-row .state-waiting').textContent(), /^待回复 · 18 秒/);
@@ -1068,6 +1072,7 @@ test(
         window.fixture.tasks[0].events.push({ id: 'following', kind: 'progress', text: '跟随底部时新到一条' });
         window.tick();
       });
+      await page.clock.runFor(20);
       assert(await page.locator('#content').evaluate((n) => n.scrollHeight - n.clientHeight - n.scrollTop < 2));
     });
     await ctx.test('右键菜单、键盘返回、协作资料增改删与派发引用', async () => {
@@ -1131,8 +1136,10 @@ test(
         Object.assign(window.fixture.tasks[1], { dependsOn: ['a'], contextIds: ['ctx-1'], publishKey: 'api-output' });
         window.tick();
       });
-      assert.match(await page.locator('#task-context-tags').textContent(), /依赖：分析应用启动时的依赖关系.*引用 1 份资料.*发布到 api-output/);
-      await page.getByRole('button', { name: '协作资料 1' }).click();
+      assert.match(await page.locator('#task-context-tags summary').innerText(), /依赖 1.*引用资料 1.*资料板 1.*发布键/);
+      await page.locator('#task-context-tags summary').click();
+      assert.match(await page.locator('.scope-groups').textContent(), /依赖：分析应用启动时的依赖关系.*ctx-1.*发布到 api-output/);
+      await page.locator('#context-board-btn').click();
       await item.locator('summary').click();
       await item.getByRole('button', { name: '删除' }).click();
       await page.getByRole('button', { name: '确认删除' }).click();
@@ -1854,12 +1861,13 @@ test('v2.3 工作台：紧凑总览、即时换语言、协作与竞态', { ...b
 
   const dep = page.locator('.task-context-tags .context-jump');
   assert.deepEqual(await dep.allTextContents(), ['Dep: Old result', 'From: Old result']);
+  await page.locator('#task-context-tags summary').click();
   await dep.first().click();
   await page.getByRole('heading', { name: completed.title, exact: true }).waitFor();
   await page.locator('#redispatch-task').click();
   const modal = page.locator('#dialog');
   assert.equal(await modal.locator('input').first().inputValue(), completed.title);
-  assert.equal(await modal.locator('textarea[required]').inputValue(), completed.prompt);
+  assert.equal(await modal.locator('#dispatch-prompt').inputValue(), completed.prompt);
   assert.equal(await modal.getByRole('combobox', { name: 'Model', exact: true }).innerText(), 'Fixture model');
   assert.equal(await modal.getByRole('combobox', { name: 'Reasoning Effort' }).innerText(), 'High');
   assert.equal(await modal.getByRole('combobox', { name: 'Permission Level' }).innerText(), 'Read-Only');
@@ -1867,6 +1875,7 @@ test('v2.3 工作台：紧凑总览、即时换语言、协作与竞态', { ...b
   await modal.locator('button[type=submit]').click();
   await dispatchStarted;
   await modal.locator('#close').click();
+  await page.locator('#task-context-tags summary').click();
   await page.locator('#context-board-btn').click();
   await modal.getByText('Related note', { exact: true }).click();
   const dispatched = page.waitForResponse((r) => r.url().endsWith('/api/action') && r.request().postDataJSON().action === 'dispatch');
@@ -1900,6 +1909,7 @@ test('v2.4 三语窄栏与宽屏：按轮纠偏、独立验收、证据和动态
     model:'astra',permission:'workspace-write',events:[],...extra});
   const active = item('live','梳理启动流程，精简首屏依赖','running',{
     actualModel:'astra',model:'other',turnNumber:2,turnId:'r2',actualEffort:'persistent',actualServiceTier:'ultrafast',
+    scopeMode:'paths',workMode:'write',effectiveWritePaths:['E:/Summon HUD/ui','E:/Summon HUD/test/ui-browser.cjs'],
     turnStartedAt:now-74000,summary:'逐一核对路由和配置加载顺序',cwd:'E:/Summon HUD',writePaths:['ui/','test/ui-browser.cjs'],
     goal:{objective:'保证首屏只加载必要模块，并验证三语布局。',status:'active',tokensUsed:3150,tokenBudget:9000,timeUsedSeconds:68},
     events:[{id:'g',kind:'progress',subtype:'goal',goalStatus:'active',title:'持久目标',text:'active'},
@@ -2033,9 +2043,12 @@ test('v2.4 三语窄栏与宽屏：按轮纠偏、独立验收、证据和动态
   release();await oldResponse;
   assert.equal(await $('.evidence-diff').textContent(),diff);
   await $('#back').click();await $('[data-tab=all]').click();await row('live').click();
-  assert.match(await $('.detail-model').innerText(),/GPT-6.3-Astra.*持久模式.*Ultra Fast.*工作区可写.*第 2 轮/s);
+  assert.match(await $('.detail-model').innerText(),/GPT-6.3-Astra.*持久模式.*Ultra Fast.*工作区可写.*写入 2 处/s);
+  assert.equal(await $('.identity .turn-number').innerText(),'第 2 轮');
   assert.match(await $('.goal-card').innerText(),/3,150 \/ 9,000/);
-  assert.match(await $('.write-scope').innerText(),/test\/ui-browser/);
+  await $('#task-context-tags summary').click();
+  assert.match(await $('.scope-groups').innerText(),/test\/ui-browser/);
+  await $('#task-context-tags summary').click();
   const steer=$('#steer-text');
   await steer.fill('先别改接口');
   await steer.evaluate(n=>{window.originalSteer=n;n.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));});
@@ -2135,7 +2148,7 @@ test('v2.4 三语窄栏与宽屏：按轮纠偏、独立验收、证据和动态
   assert.deepEqual(sent('settings').at(-1),{serviceTier:'priority',effort:'persistent'});
   await $('#settings-back').click();await $('#task-actions button:last-child').click();
   await $('#dialog details').first().locator('summary').click();
-  await $('#dialog textarea[required]').fill('New task');
+  await $('#dispatch-prompt').fill('New task');
   await $('#write-paths').fill('ui/\n test/ui-browser.cjs ');
   await $('#require-review').check();
   await select($('#dialog').getByRole('combobox',{name:'Speed',exact:true}),'Ultra Fast');
@@ -2148,5 +2161,489 @@ test('v2.4 三语窄栏与宽屏：按轮纠偏、独立验收、证据和动态
   const request=sent('dispatch').at(-1);
   assert.deepEqual(request.writePaths,['ui/','test/ui-browser.cjs']);assert.equal(request.requireReview,true);
   assert.equal(request.serviceTier,'ultrafast');assert.equal(request.permission,undefined);
+  assert.deepEqual(errors,[]);
+});
+
+// 固定桥接端控制详情返回次序与传输结果；页面仍使用真实的订阅、控件、解码、焦点和滚动。
+test('v2.5 阅读、协作、媒体和附件', { ...browserOptions, timeout: 90000 }, async t => {
+  const base = await serveSidecar(t, { call:async () => { throw Error('本组使用可控快照'); } });
+  const browser = await chromium.launch({ headless:true, executablePath:process.env.UI_CHROMIUM_PATH });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport:{ width:1120, height:800 }, locale:'zh-CN', colorScheme:'dark' });
+  page.setDefaultTimeout(4000);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.route('**/bridge.js', route => route.fulfill({ contentType:'text/javascript', body:'' }));
+  await page.addInitScript(() => {
+    const now = Date.now(), parent = { id:'p', title:'侧栏设计与验证', projectKey:'hud', projectName:'Summon HUD' };
+    const task = (id, title, status, extra) => ({ id, parentId:'p', title, status, createdAt:now, updatedAt:now,
+      model:'astra', effort:'high', permission:'workspace-write', workMode:'read', scopeMode:'none',
+      effectiveWritePaths:[], turnNumber:2, cwd:'E:/Summon HUD', events:[], ...extra });
+    const tasks = [
+      task('a','检查最新回复','running',{ turnId:'turn', turnStartedAt:now, serviceTier:'priority',
+        context:{ used:108360, limit:258000, total:443210, turnNumber:2 },
+        events:[{ id:'ask', kind:'user', text:'核对各个断点。\n'.repeat(28) },
+          ...Array.from({ length:30 }, (_, i) => ({ id:'e' + i, kind:'progress', text:'核对布局 ' + i })),
+          { id:'reply', kind:'message', phase:'started', text:'稳定前缀\n\n' + '逐项检查布局与交互。\n'.repeat(40) + '\n末段' }] }),
+      task('b','核对报告','completed',{ actualModel:'mini', actualEffort:'medium', actualServiceTier:'priority',
+        turnStartedAt:now-62000, finishedAt:now, summary:'已完成布局检查。',
+        context:{ used:76000, limit:100000, total:120000, turnNumber:2 }, events:[{ id:'short',kind:'message',text:'已确认。' }] }),
+      task('c','等待文件','queued',{ waitingReason:'scope_conflict', blockedByTaskIds:['a','private'],
+        context:{ used:9000, limit:10000, turnNumber:2 }, events:[{id:'task',kind:'user',text:'先核对范围。'}] }),
+    ];
+    window.fixture = { parents:[parent], tasks, models:[{ id:'astra', name:'GPT-6.3-Astra', efforts:['medium','high'],
+      serviceTiers:[{ id:'priority', name:'Fast' }] }, { id:'mini', name:'Mini', efforts:['medium'] }],
+      uiPrefs:{locale:'zh-CN', settingsTab:'interface'}, settings:{ permission:'workspace-write' } };
+    window.calls = [];
+    let push, detail = 'a';
+    window.tick = (id = detail) => {
+      detail = id;
+      push(structuredClone({ ...fixture, detailTaskId:detail, tasks:tasks.map(({events,...t}) =>
+        t.id === detail ? { ...t, events } : t) }));
+    };
+    const canvas = document.createElement('canvas');
+    canvas.width = 640;
+    canvas.height = 420;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#dfe9f6'; ctx.fillRect(0,0,640,420);
+    ctx.fillStyle = '#25509a'; ctx.fillRect(32,35,576,22);
+    ctx.fillStyle = '#fafcff'; ctx.fillRect(32,88,160,300); ctx.fillRect(216,88,392,300);
+    ctx.fillStyle = '#5080ae';
+    for (let i=0;i<4;i++) ctx.fillRect(242,126+i*55,285-i*34,9);
+    window.picture = () => new Promise(resolve => canvas.toBlob(resolve));
+    window.urls = new Set();
+    const create = URL.createObjectURL, revoke = URL.revokeObjectURL;
+    URL.createObjectURL = file => { const url = create(file); urls.add(url); return url; };
+    URL.revokeObjectURL = url => { urls.delete(url); revoke(url); };
+    Object.defineProperty(navigator, 'clipboard', { value:{ writeText:async text => { window.copied = text; } } });
+    window.summonBridge = {
+      subscribe(fn, connection) { push = fn; window.link = connection; connection(true); tick(); },
+      selectTask(id) { if (!window.delay) tick(id); },
+      async action(name, data) {
+        calls.push([name, data]);
+        if (name === 'uiPrefs') Object.assign(fixture.uiPrefs, data);
+        if (name === 'steer') return { deliveryStatus:window.delivery || 'accepted' };
+        if (name === 'dispatch') return { taskId:'b' };
+        return {};
+      },
+      async fetchReport(task, id) {
+        calls.push(['report', { task, id }]);
+        if (id !== 'doc') throw Error();
+        return { content:'# 布局结论\n\n**窄屏**通过。\n\n![只留说明](https://invalid.test/a.png)' };
+      },
+      async fetchMedia(params) {
+        calls.push(['media', params]);
+        if (params.mediaId === 'gone') throw Error();
+        return picture();
+      },
+      async uploadAttachment(file, meta) {
+        const id = 'upload-' + calls.length;
+        calls.push(['upload', { name:file.name, taskId:meta.taskId, parentId:meta.parentId, id }]);
+        if (window.failUpload) throw Error();
+        return { id, name:file.name, size:file.size, previewable:file.type === 'image/png' };
+      },
+    };
+  });
+  const $ = s => page.locator(s), row = id => $('.task-row[data-key="' + id + '"]');
+  const end = () => page.waitForFunction(() => {
+    const c = document.getElementById('content');
+    return c.scrollTop > 0 && Math.abs(c.scrollHeight - c.clientHeight - c.scrollTop) < 2;
+  });
+  const push = fn => page.evaluate(fn);
+  const sent = action => page.evaluate(k => calls.filter(([n]) => n === k).map(([,data]) => data), action);
+  // 浮层相对阅读区与输入框定位，不验死屏幕坐标；宽窄布局都要给末尾的工作提示留白。
+  const checkDock = async () => {
+    const gaps = await push(() => {
+      const box = sel => document.querySelector(sel).getBoundingClientRect();
+      const pair = box('.jump-pair'), content = box('#content'), composer = box('#composer');
+      const buttons = [...document.querySelectorAll('.jump-pair button:not([hidden])')];
+      return { right:content.right - pair.right, bottom:composer.top - pair.bottom,
+        clear:pair.top - box('#work-status').bottom,
+        stacked:buttons.every((button,i) => !i || button.getBoundingClientRect().top >= buttons[i-1].getBoundingClientRect().bottom) };
+    });
+    assert(gaps.right >= 10 && gaps.right <= 12 && gaps.bottom >= 10 && gaps.bottom <= 12, JSON.stringify(gaps));
+    assert(gaps.stacked);
+    return gaps;
+  };
+  const shot = async name => {
+    const overflow = await page.evaluate(() => [...document.querySelectorAll(
+      'html,.crumb,#task-actions,.task-row,.task-footer,#stage,#content,.identity,.detail-head,.event-body,#composer,.next-turn,.next-turn .select-value,#lightbox,.draft-file'
+    )].filter(n => n.clientWidth && n.scrollWidth > n.clientWidth + 1).map(n => n.id || n.className || n.tagName));
+    await page.screenshot({ path:path.join(captureDir(),'v250-' + name + '.png'), animations:'disabled' });
+    assert.deepEqual(overflow, [], name);
+  };
+  await page.goto(base);
+  await t.test('默认吸底、导航迟滞、未读和乱序详情', async () => {
+    await end();
+    assert.equal(await $('.stream-in').count(), 0);
+    assert.equal(await $('#top').isVisible(), true);
+    assert.equal(await $('#bottom').isVisible(), false);
+    assert.match(await $('#crumb-status').innerText(), /42%/);
+    assert.match(await $('#work-status').innerText(), /生成回复/);
+    assert.equal(await $('.glyph.working').count(), 1);
+    assert.equal(await $('.glyph.working').evaluate(n => getComputedStyle(n).animationName), 'hud-breathe');
+    assert((await checkDock()).clear >= 8);
+    assert(await row('c').evaluate(n => {
+      const box = sel => n.querySelector(sel).getBoundingClientRect();
+      const speed = box('.task-model > :last-child'), usage = box('.task-usage'), time = box('time');
+      return (usage.top >= speed.bottom || usage.left - speed.right >= 12) && time.left - usage.right >= 12;
+    }));
+    await shot('latest');
+    await $('#crumb-status').click();
+    await $('#top').waitFor({ state:'hidden' });
+    assert.equal(await $('#content').evaluate(n => n.scrollTop), 0);
+    await push(() => { fixture.tasks[0].events.at(-1).text += '增量'; tick(); });
+    await $('#bottom[data-unread]').waitFor();
+    await $('#content').evaluate(n => { n.scrollTop = 80; });
+    await $('#top').waitFor();
+    await $('#content').evaluate(n => { n.scrollTop = 62; });
+    await page.waitForFunction(() => document.getElementById('content').scrollTop === 62);
+    assert(await $('#top').isVisible() && await $('#bottom').isVisible());
+    await checkDock();
+    await $('#bottom').click();
+    await end();
+    assert.equal(await $('#bottom').getAttribute('data-unread'), null);
+    await push(() => { fixture.tasks[0].events.push({id:'new',kind:'progress',text:'补充结果'}); tick(); });
+    await end();
+    await $('#content').hover({ position:{x:14,y:200} });
+    await page.mouse.wheel(0,-230);
+    await $('#bottom').waitFor();
+    const position = await $('#content').evaluate(n => n.scrollTop);
+    await push(() => { fixture.tasks[0].events.push({id:'later',kind:'progress',text:'再补一条'}); tick(); });
+    await $('#bottom[data-unread]').waitFor();
+    assert.equal(await $('#content').evaluate(n => n.scrollTop), position);
+    await $('#top').click();
+    await push(() => { window.delay = true; });
+    await row('b').click(); await row('c').click(); await row('a').click();
+    await push(() => { tick('c'); tick('b'); });
+    await $('#event-empty').waitFor();
+    await push(() => { window.delay = false; tick('a'); });
+    await end();
+    assert.equal(await $('.stream-in').count(), 0);
+  });
+  await t.test('显式顶部、独立开关、上次上报、排队阻塞及续聊实值', async () => {
+    await $('#settings').click();
+    await page.getByRole('combobox',{ name:'进入会话时显示' }).click();
+    await page.getByRole('option',{ name:'最早内容（顶部）' }).click();
+    const fields = { showTaskModel:'.model-name', showTaskEffort:'.effort', showTaskSpeed:'.acceleration', showTaskContext:'.task-usage' };
+    for (const key of Object.keys(fields)) {
+      await $('#' + key).click();
+      assert.equal(await row('a').locator(fields[key]).evaluateAll(nodes => nodes.some(n => !n.hidden)), false);
+    }
+    await page.waitForFunction(() => fixture.uiPrefs.taskOpenPosition === 'top' && fixture.uiPrefs.showTaskContext === false);
+    for (const key of Object.keys(fields)) await $('#' + key).click();
+    await $('#settings-back').click();
+    await end();
+    for (const selector of Object.values(fields)) assert(await row('a').locator(selector).isVisible());
+    assert.match(await row('a').locator('.task-usage').getAttribute('title'), /108,360 \/ 258,000/);
+    assert.equal(await row('b').locator('.usage').getAttribute('data-level'), 'warn');
+    assert.equal(await row('c').locator('.usage').getAttribute('data-level'), 'high');
+    await row('c').click();
+    assert.match(await $('.task-notice').innerText(), /正在等待：检查最新回复/);
+    assert.doesNotMatch(await $('.task-notice').innerText(), /private/);
+    assert(await $('.previous').isVisible());
+    assert(await $('#top').isHidden() && await $('#bottom').isHidden());
+    await push(() => { fixture.tasks[2].context.limit = null; tick(); });
+    assert.equal(await $('.detail-usage progress').count(), 0);
+    assert.match(await $('.detail-usage').innerText(), /9k/);
+    await row('a').click();
+    await $('#bottom').waitFor();
+    assert.equal(await $('#content').evaluate(n => n.scrollTop), 0);
+    assert.equal(await $('.detail-usage .previous').count(), 0);
+    assert.match(await $('.detail-model').innerText(), /只读 · 约定/);
+    assert.equal(await $('.runtime progress').count(), 0);
+    await $('.runtime summary').click();
+    assert.match(await $('.runtime').innerText(), /443,210/);
+    await row('b').click();
+    assert.equal(await $('#next-model').innerText(), 'Mini');
+    assert.match(await $('#next-model').getAttribute('title'), /本轮实际：Mini.*下轮沿用：GPT-6.3-Astra/);
+    assert.equal(await $('#next-effort').innerText(), '中');
+    assert.equal(await $('#next-serviceTier').innerText(), 'Fast');
+    assert(await $('.kind-message .full-toggle').isHidden());
+    await $('#next-model').click();
+    assert.match(await page.getByRole('option').first().innerText(), /沿用当前 · GPT-6.3-Astra/);
+    await page.keyboard.press('Escape');
+    await row('a').click();
+  });
+  await t.test('三态说明、双态回复和流式前缀选区；静默、断线和停机', async () => {
+    const prompt = $('.kind-user'), reply = $('.kind-message');
+    await prompt.locator('.prompt-toggle').click();
+    await page.waitForFunction(() => document.querySelector('.prompt-scroll').clientHeight === 260);
+    for (const [bubble, selector] of [[prompt,'.prompt-scroll'],[reply,'.reply-scroll']]) {
+      const field = bubble.locator(selector);
+      const capped = await field.evaluate(n => { window.proseNode = n.querySelector('.prose'); return n.clientHeight; });
+      await bubble.locator('.full-toggle').click();
+      assert(await field.evaluate(n => n.clientHeight) > capped);
+      assert.equal(await bubble.locator('.full-toggle').innerText(),'恢复高度');
+      await bubble.locator('.full-toggle').click();
+      assert.equal(await field.evaluate(n => n.clientHeight), capped);
+      assert(await field.evaluate(n => n.querySelector('.prose') === window.proseNode));
+    }
+    assert.equal(await prompt.locator('.prompt-toggle').getAttribute('aria-expanded'),'true');
+    const animated = await push(() => {
+      const node = document.querySelector('.reply-scroll .prose');
+      window.prefix = node.lastElementChild.firstChild;
+      getSelection().setBaseAndExtent(prefix,0,prefix,2);
+      const task = fixture.tasks[0];
+      task.events.splice(-2);
+      task.events.at(-1).text += '新文字\n\n### 新标题';
+      tick();
+      return [...node.querySelectorAll('.stream-in')].map(n => [n.textContent,getComputedStyle(n).animationName]);
+    });
+    assert.deepEqual(animated, [['新文字','hud-stream-in'],['新标题','hud-stream-in']]);
+    await page.waitForFunction(() => !document.querySelector('.reply-scroll span.stream-in'));
+    assert(await push(() => prefix.isConnected && getSelection().anchorNode === prefix && getSelection().toString() === '末段'));
+    await push(() => { getSelection().removeAllRanges(); });
+    assert(await push(() => {
+      const event = fixture.tasks[0].events.at(-1);
+      event.text += '\n\n- 第一项';
+      tick();
+      const list = document.querySelector('.reply-scroll .prose ul'), first = list.firstElementChild;
+      event.text += '\n- 第二项';
+      tick();
+      return list.isConnected && first === list.firstElementChild && list.lastElementChild.classList.contains('stream-in');
+    }));
+    await page.emulateMedia({ reducedMotion:'reduce' });
+    await push(() => { fixture.tasks[0].events.at(-1).text += '\n\n静态段落'; tick(); });
+    assert.equal(await $('.reply-scroll .prose > :last-child').evaluate(n => getComputedStyle(n).animationName),'none');
+    assert.equal(await $('.glyph.working').evaluate(n => getComputedStyle(n).animationName),'none');
+    await push(() => { link(false); });
+    assert.match(await $('#work-status').innerText(), /重连/);
+    await push(() => { link(true); fixture.tasks[0].turnStartedAt = Date.now()-250000; tick(); });
+    assert.match(await $('#work-status').innerText(), /4 分钟无新进展/);
+    await push(() => { fixture.tasks[0].stopRequested = true; tick(); });
+    assert.match(await $('#work-status').innerText(), /正在停止/);
+    assert.equal(await $('.glyph.working').count(), 0);
+    await push(() => { Object.assign(fixture.tasks[0],{stopRequested:false,turnStartedAt:Date.now()}); tick(); });
+  });
+  await t.test('连续图片、附件、受控大图和按需报告', async () => {
+    await push(() => {
+      const report = { id:'doc', title:'断点验收', name:'验收.md', path:'E:/reports/验收.md', size:9800 };
+      const img = id => ({id, name:id+'.png', width:640, height:420, source:'imageView',
+        available:id !== 'missing', path:'E:/captures/'+id+'.png'});
+      Object.assign(fixture.tasks[0], { reports:[report], events:[
+        {id:'cmd',kind:'tool',title:'echo ready',phase:'completed'},
+        {id:'one',kind:'tool',subtype:'imageView',media:[img('first')]},
+        {id:'two',kind:'tool',media:[img('second'),img('missing'),img('gone')]},
+        {id:'report',kind:'report',reportId:'doc',title:report.title,text:report.name},
+        {id:'upload',kind:'user',subtype:'steer',deliveryStatus:'accepted',attachments:[
+          {id:'clip',name:'演示.png',previewable:true},{id:'text',name:'备注.txt',size:400}]},
+        {id:'current',kind:'tool',subtype:'imageView',phase:'started',media:[img('last')]},
+      ]});
+      tick();
+    });
+    await $('#top').evaluate(n => n.click());
+    await $('.kind-image').first().locator('img').first().waitFor();
+    assert.equal(await $('.step-group').count(),1);
+    assert.equal(await $('.kind-image').count(),2);
+    assert.equal(await $('.kind-image').first().locator('.thumbnail').count(),4);
+    await $('.kind-image').first().getByText(/无法读取图片/).waitFor();
+    assert.equal(await $('.media-error').count(),2);
+    assert.equal(await $('.thumbnail img').evaluateAll(ns => ns.every(n => n.naturalWidth === 640)),true);
+    assert.equal((await sent('report')).length,0);
+    assert.match(await $('#work-status').innerText(), /查看图片/);
+    assert(await push(() => {
+      const x = sel => document.querySelector(sel).getBoundingClientRect().left;
+      return Math.abs(x('#task-context-tags summary span') - x('.evidence summary strong')) < 1;
+    }), '摘要与证据标题左对齐');
+    await shot('media-wide');
+    const first = $('.kind-image .thumbnail').first();
+    const y = await $('#content').evaluate(n=>n.scrollTop);
+    await first.click();
+    await $('#lightbox img').waitFor();
+    await push(() => {
+      const first = document.querySelector('.kind-image .thumbnail');
+      window.previewOpener = first;
+      fixture.tasks[0].events.splice(3,0,{ id:'added',kind:'tool',subtype:'imageView',
+        media:[{id:'added',name:'新增.png',available:true,source:'imageView'}] });
+      tick();
+    });
+    assert(await first.evaluate(n => n === window.previewOpener));
+    await $('#lightbox .copy-path').click();
+    assert.equal(await page.evaluate(() => copied),'E:/captures/first.png');
+    await page.keyboard.press('ArrowRight');
+    await $('#lightbox img[alt="second.png"]').waitFor();
+    await page.keyboard.press('ArrowLeft');
+    await $('#lightbox img[alt="first.png"]').waitFor();
+    await $('#lightbox .actual').click();
+    assert.equal(await $('#lightbox img').evaluate(n => n.clientWidth),640);
+    await $('#lightbox [title="放大"]').click();
+    assert(await $('#lightbox img').evaluate(n => n.clientWidth) > 640);
+    await $('#lightbox [title="适应窗口"]').click();
+    await page.keyboard.press('Escape');
+    await $('#lightbox').waitFor({ state:'hidden' });
+    assert(await first.evaluate(n => n === document.activeElement));
+    assert.equal(await $('#content').evaluate(n=>n.scrollTop),y);
+    assert((await sent('media')).some(p => p.eventId === 'two' && p.mediaId === 'second' && p.variant === 'original'));
+    assert((await sent('media')).some(p => p.eventId === 'one' && p.mediaId === 'first' && p.variant === 'thumbnail'));
+    await $('.attachments .thumbnail').click();
+    await $('#lightbox img').waitFor();
+    const clipRequests = (await sent('media')).filter(p => p.attachmentId);
+    assert(clipRequests.length >= 2 && clipRequests.every(p => p.attachmentId === 'clip' && Object.keys(p).length === 1));
+    await $('.image-stage').click({ position:{x:3,y:3} });
+    assert.match(await $('.attachments .file-chip').innerText(),/备注.txt/);
+    await $('.report-card .copy-path').click();
+    assert.equal(await page.evaluate(() => copied),'E:/reports/验收.md');
+    await $('.view-report').click();
+    await $('.report-reader h1').waitFor();
+    assert.equal(await $('.report-reader img').count(),0);
+    assert.deepEqual(await sent('report'), [{task:'a',id:'doc'}]);
+    await $('#close').click();
+    await $('#task-context-tags summary').click();
+    await $('.scope-group .context-jump').click();
+    await $('.report-reader strong').waitFor();
+    await $('#close').click();
+    await $('#task-context-tags summary').click();
+    await page.setViewportSize({width:365,height:780});
+    await shot('media-narrow');
+    await $('.kind-image .thumbnail').first().click();
+    await $('#lightbox img').waitFor();
+    await shot('lightbox');
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({width:1120,height:800});
+    await row('b').click();
+    await page.waitForFunction(() => urls.size === 0);
+  });
+  await t.test('剪贴板、拖放、文件选择、重试与草稿归属；未知送达不清空', async () => {
+    const file = {name:'notes.txt',mimeType:'text/plain',buffer:Buffer.from('hello')};
+    const attach = target => target.locator('input[type=file]').setInputFiles(file);
+    const send = target => target.locator('textarea').first().press('Control+Enter');
+    const paste = async target => target.evaluate(async node => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([await picture()],'剪贴板.png',{type:'image/png'}));
+      node.dispatchEvent(new ClipboardEvent('paste',{clipboardData:transfer,bubbles:true,cancelable:true}));
+    });
+    const live = $('.compose-steer'), follow = $('.compose-followup');
+    await row('a').click();
+    await paste($('#steer-text'));
+    await live.locator('.draft-file img').waitFor();
+    await live.locator('.thumbnail').click();
+    await $('#lightbox img').waitFor();
+    await page.keyboard.press('Escape');
+    await row('b').click();
+    assert.equal(await $('.draft-file').count(),0);
+    await push(() => { window.failUpload = true; });
+    await attach(follow);
+    await follow.locator('.retry-file').waitFor();
+    await push(() => { window.failUpload = false; });
+    await follow.locator('.retry-file').click();
+    await follow.locator('[data-status=ready]').waitFor();
+    await send(follow);
+    assert.deepEqual((await sent('reply')).at(-1),{taskId:'b',text:'',attachmentIds:[(await sent('upload')).at(-1).id]});
+    await row('a').click();
+    await live.locator('.draft-file img').waitFor();
+    await push(() => { window.delivery = 'unknown'; });
+    await send(live);
+    await live.locator('.error').filter({hasText:'未自动重发'}).waitFor();
+    assert.equal((await sent('steer')).length,1);
+    assert.equal(await $('.draft-file').count(),1);
+    assert.equal((await sent('steer'))[0].attachmentIds[0], (await sent('upload'))[0].id);
+    await push(() => {
+      const form = document.querySelector('.compose-steer'), transfer = new DataTransfer();
+      transfer.items.add(new File([new Uint8Array(20*1024*1024+1)],'too-big.txt'));
+      for(let i=0;i<10;i++) transfer.items.add(new File(['a'],'note-'+i+'.txt'));
+      window.dropData = transfer;
+      form.dispatchEvent(new DragEvent('dragover',{dataTransfer:transfer,bubbles:true,cancelable:true}));
+    });
+    assert(await live.evaluate(n => n.hasAttribute('data-dragging')));
+    await live.evaluate(n => n.dispatchEvent(new DragEvent('drop',{dataTransfer:dropData,bubbles:true,cancelable:true})));
+    assert.equal(await $('.draft-file').count(),10);
+    assert.match(await $('.file-warning').innerText(), /too-big.txt.*20 MiB.*note-9.txt.*10/s);
+    await live.locator('.remove-file').last().click();
+    await page.setViewportSize({width:320,height:780});
+    await checkDock();
+    await shot('files');
+    // 检查真实滚动后的删除键，避免只留下上一张卡片的半个 ×。
+    assert(await live.locator('.file-strip').evaluate(n => {
+      const css = getComputedStyle(n), box = n.getBoundingClientRect();
+      const cards = [...n.querySelectorAll('.draft-file')];
+      return n.scrollLeft > 0 && /^x(?: proximity)?$/.test(css.scrollSnapType) && css.maskImage !== 'none' &&
+        getComputedStyle(cards[0]).scrollSnapAlign === 'start' && cards.every(card => {
+          const cross = card.querySelector('.remove-file').getBoundingClientRect();
+          return cross.right <= box.left || cross.left >= box.right ||
+            (card.getBoundingClientRect().left >= box.left && cross.right <= box.right);
+        });
+    }), '320px 附件条吸附且删除按钮不被裁切');
+    await push(() => { window.delivery = 'accepted'; });
+    await send(live);
+    assert.equal((await sent('steer')).at(-1).attachmentIds.length,9);
+    assert.equal(await $('.draft-file').count(),0);
+    await push(() => {
+      Object.assign(fixture.tasks[0], {status:'waiting',pending:{kind:'question',text:'补充截图？',requestId:'q1',questions:[{id:'q',text:'补充截图？'}]}});
+      tick();
+    });
+    assert.equal(await $('.glyph.working').count(),0);
+    await attach($('.compose-answer'));
+    await $('.extra-steer summary').click();
+    assert.equal(await live.locator('.draft-file').count(),0);
+    await paste($('#steer-text'));
+    await send(live);
+    assert.equal((await sent('steer')).at(-1).turnId,'turn');
+    await send($('.compose-answer'));
+    assert.equal((await sent('reply')).at(-1).requestId,'q1');
+    assert.equal((await sent('reply')).at(-1).attachmentIds.length,1);
+    await push(() => { fixture.tasks[0].pending = {kind:'approval',requestId:'q2',options:['accept']}; tick(); });
+    assert.equal(await $('.compose-approval .attach').count(),0);
+    await $('#task-actions button:last-child').click();
+    await paste($('#dispatch-prompt'));
+    await $('#dialog .draft-file img').waitFor();
+    await $('#dialog .thumbnail').click();
+    await $('#lightbox img').waitFor();
+    await page.keyboard.press('Escape');
+    await $('#dispatch-prompt').press('Control+Enter');
+    await $('#dialog').waitFor({state:'hidden'});
+    assert.equal((await sent('dispatch')).at(-1).prompt,'');
+    assert.deepEqual((await sent('dispatch')).at(-1).attachmentIds,[(await sent('upload')).at(-1).id]);
+    assert.equal((await sent('upload')).at(-1).taskId,undefined);
+    await $('#redispatch-task').click();
+    await attach($('#dialog'));
+    await $('#dialog button[type=submit]').click();
+    assert.equal((await sent('dispatch')).length,2);
+    await page.waitForFunction(() => urls.size === 0);
+  });
+  await t.test('320 / 365 / 780 / 1120 断点、三语深浅色与阅读空间', async () => {
+    await push(() => { document.querySelector('#toast').hidden = true; });
+    for (const [width,locale,theme] of [[320,'en','light'],[780,'ja','dark'],[1120,'en','light'],[365,'zh-CN','dark']]) {
+      await page.setViewportSize({width,height:780});
+      await page.emulateMedia({colorScheme:theme});
+      await page.evaluate(lang => { fixture.uiPrefs.locale = lang; tick(); },locale);
+      await $('html[lang="'+locale+'"]').waitFor();
+      await shot(width+'-'+locale+'-'+theme);
+      assert.equal(await $('.stream-in').count(),0);
+      if (width >= 780) {
+        assert(await $('button.overview-waiting .ico').isVisible());
+        assert(await push(() => {
+          const color = sel => getComputedStyle(document.querySelector(sel)).color;
+          return color('button.overview-waiting') !== color('.overview-chip.overview-waiting');
+        }));
+      }
+      if (locale === 'ja') {
+        assert.equal(await $('.signature strong').innerText(),'agy召喚符');
+        assert.match(await page.title(),/^agy召喚符/);
+        assert.equal(await $('#search').getAttribute('aria-label'),'プロジェクト・会話・タスクを検索');
+        assert(await $('#search').evaluate(n => {
+          const css = getComputedStyle(n), ctx = document.createElement('canvas').getContext('2d');
+          ctx.font = css.font;
+          return ctx.measureText(n.placeholder).width <= n.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight);
+        }), '780px 日文搜索提示应完整显示');
+        assert(await row('b').evaluate(n => {
+          const model = n.querySelector('.task-model').getBoundingClientRect();
+          return n.querySelector('.task-readings').getBoundingClientRect().top < model.bottom;
+        }), '短模型名与用量应能同排');
+      }
+      if (width === 1120) {
+        const fields = await measureContrast(page, [
+          ['搜索框', '.search', 'borderTopColor', null, true],
+          ['下拉框', '.select-trigger', 'borderTopColor', null, true],
+          ['续聊框', '#composer textarea', 'borderTopColor', null, true],
+        ]);
+        for (const { label, ratio, threshold } of fields) assert(ratio >= threshold, label + ' 浅色边框对比度 ' + ratio);
+      }
+    }
+    const ratio = await page.evaluate(() => (document.getElementById('content').getBoundingClientRect().bottom -
+      document.querySelector('.section-title').getBoundingClientRect().top)/innerHeight);
+    t.diagnostic('365×780 完成任务（含轮次、上下文和证据）时间线高度：'+(100*ratio).toFixed(1)+'%');
+    assert(ratio > .55);
+  });
   assert.deepEqual(errors,[]);
 });

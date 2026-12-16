@@ -50,11 +50,12 @@
     connected = on;
     for (const s of subscriber) s.onConnection(on);
   }
-  async function post(url, body, signal) {
-    const options = {method:'POST', mode:'same-origin', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify(body), signal};
+  async function post(url, body, signal, uploadHeaders) {
+    const options = {method:'POST', mode:'same-origin', headers:uploadHeaders || {'Content-Type':'application/json'},
+      body:uploadHeaders ? body : JSON.stringify(body), signal};
     // preload 提供同源 fetch 封装，自动附带宿主令牌；离线预览用原生 fetch。
     const response = await (window.sidecar?.fetch ? window.sidecar.fetch(url,options) : window.fetch(url,options));
+    if (response.ok && url === '/api/media') return response.blob();
     const data = await response.json();
     // bridge.js 先于词典加载；请求发出时再读取当前语言。
     if (!response.ok) {
@@ -132,6 +133,18 @@
       return () => { subscriber.delete(entry); if (!subscriber.size) abortRefresh(); };
     },
     selectTask,
+    uploadAttachment(file,meta={}) {
+      const headers = {'Content-Type':'application/octet-stream',
+        'X-Attachment-Name':encodeURIComponent(file.name || 'attachment'),
+        'X-Attachment-Mime':encodeURIComponent(file.type || 'application/octet-stream')};
+      if (meta.taskId) headers['X-Task-Id'] = encodeURIComponent(meta.taskId);
+      const parentId = meta.parentId || (!meta.taskId && conversation.id);
+      if (parentId) headers['X-Parent-Id'] = encodeURIComponent(parentId);
+      return post('/api/attachments/upload',file,meta.signal,headers);
+    },
+    // 返回 Blob；创建 ObjectURL 的视图负责在替换或销毁时 revoke。
+    fetchMedia(params) { return post('/api/media',params); },
+    fetchReport(taskId,reportId) { return post('/api/report',{taskId,reportId}); },
     async action(name,payload={}) {
       if (name === 'dispatch' && payload.useCurrentConversation) {
         const {useCurrentConversation:unused,...rest} = payload;
