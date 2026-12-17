@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <img alt="Version 2.5.1" src="docs/badges/version.svg">
+  <img alt="Version 2.5.2" src="docs/badges/version.svg">
   <a href="LICENSE"><img alt="License MIT" src="docs/badges/license.svg"></a>
   <img alt="Node.js &gt;=22.13" src="docs/badges/node.svg">
   <img alt="Antigravity Plugin" src="docs/badges/platform.svg">
@@ -43,7 +43,7 @@ Antigravity の会話から解析・実装・リファクタリング・検証�
 
    > **ヒント**：ビルド済みホスト依存（`host/dist/`）を同梱しているため、**事前の `npm install` は不要**です。GitHub Release やソース ZIP を展開してルートで `npm run install:local` を実行しても同様に導入できます。
    >
-   > **旧バージョンからの更新**：**v2.1.2 / v2.2.0 / v2.3.x / v2.4.0 / v2.5.0** をお使いの場合は、**設定センター → 連携と情報 → バージョンと更新** からワンクリックで **v2.5.1** に差分更新できます。履歴・設定・共有資料は引き継がれます。**v2.1.1 以前**の場合は、実行中のタスクが終わってから Antigravity を終了し、最新ソースで `npm run install:local` を実行してください。
+   > **旧バージョンからの更新**：**v2.1.2 / v2.2.0 / v2.3.x / v2.4.0 / v2.5.x** をお使いの場合は、**設定センター → 連携と情報 → バージョンと更新** からワンクリックで **v2.5.2** に差分更新できます。履歴・設定・共有資料は引き継がれます。**v2.1.1 以前**の場合は、実行中のタスクが終わってから Antigravity を終了し、最新ソースで `npm run install:local` を実行してください。
 
 2. Antigravity を再起動し、会話右上の **+ → プラグイン → agy召唤符** から開きます（チャットで「agy召喚符を開いて」と伝えてリンクをクリックしても開けます）。
 
@@ -91,7 +91,9 @@ npm run uninstall:local
 
 ---
 
-## v2.5.1 / v2.5.0 の主な新機能
+## v2.5.2 / v2.5.x の主な新機能
+
+- **Windows ストア版 Codex 更新時の自動再接続**：ストア版アプリ更新で旧ディレクトリが削除されても、アイドル時の接続確認やヘルスチェックで自動的に新版へ切り替え、実行中タスクを中断することなく `codex-code-mode-host.exe` 欠落エラーを防ぎます。
 
 - **作業意図と権限を分離し、自然な並列実行に対応**：`workMode: "read" | "write"` を追加。分析・調査・レビューで `workMode: "read"` を指定すれば書き込みロックを占有せず（OS 読み取り専用サンドボックスが使えない環境でも有効）、読み取りと書き込みが自由に並走します。同一ディレクトリで稼働中の他タスク情報も実行コンテキストへ注入され、`summon_workspace_status` で随時確認できます。
 - **長文分析を自動で Markdown レポート保存**：出力が長い分析・調査タスクでは `summon_save_report` により管理ディレクトリへレポートを保存（Git 作業ツリーを汚しません）し、チャットには要約とファイルパスのみ返します。短い結論は従来どおり直接返信します。

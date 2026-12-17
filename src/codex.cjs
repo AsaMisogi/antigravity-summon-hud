@@ -5,7 +5,7 @@
 const { EventEmitter } = require('node:events');
 const { spawn, execFile } = require('node:child_process');
 const { createInterface } = require('node:readline');
-const { access } = require('node:fs/promises');
+const { access, realpath, stat } = require('node:fs/promises');
 const path = require('node:path');
 const { promisify } = require('node:util');
 const runFile = promisify(execFile);
@@ -21,7 +21,7 @@ async function findBinary(given) {
   const override = process.env.SUMMON_CODEX_BINARY;
   if (override !== undefined) {
     try {
-      if ((await require('node:fs/promises').stat(override)).isFile()) {
+      if ((await stat(override)).isFile()) {
         await access(override, require('node:fs').constants.X_OK);
         return path.resolve(override);
       }
@@ -78,6 +78,9 @@ const EXECUTION_TOOLS = [
       required:['title','content'],additionalProperties:false}},
 ];
 const STORE_WARNING = '商店版 Codex 缺少 Windows 包身份，无法使用只读或工作区沙箱。请安装独立 Codex CLI 后重连。';
+const STORE_HOST_MISSING = '找不到 Codex 工具宿主程序，可能是 Windows 商店更新了 Codex。请在当前任务结束后点击「健康检测」，插件会尝试自动重连新版。';
+const missingStoreHost = text => typeof text === 'string' && /host executable was not found/i.test(text)
+  && /[\\/]WindowsApps[\\/]/i.test(text);
 // 用单独的“应用说明”字段表达协作约定；用户交办的原文保持原样，也不替换本机
 // AGENTS.md、技能或用户自己配置的 developerInstructions。
 const DELEGATION_CONTEXT = {
@@ -193,22 +196,29 @@ function windows(pool = {}, prior, credits) {
   return result;
 }
 
-// Win32 包身份由进程决定，不能把二进制恰好位于 WindowsApps 当成已有身份。
-// 直接查询当前 Node 进程；只有明确返回无包身份（15700）才作诊断。
-async function binaryDetails(exe) {
-  // PATH 后备入口也记录为真实路径（含符号链接目标），方便定位具体安装版本。
+// 只跟踪确实命中过的可执行文件。PATH 命令可能由系统另行解析，测试也可以
+// 只模拟管道；找不到它们的本机文件，并不等于有一份安装刚刚被删除。
+async function binaryFile(exe) {
   const candidates = path.basename(exe) === exe
     ? (process.env.PATH || '').split(path.delimiter).filter(Boolean).map(dir => path.resolve(dir,exe))
     : [exe];
   for (const candidate of candidates) {
     try {
       await access(candidate, require('node:fs').constants.X_OK);
-      if (!(await require('node:fs/promises').stat(candidate)).isFile()) continue;
-      exe = await require('node:fs/promises').realpath(candidate);
-      break;
+      if (!(await stat(candidate)).isFile()) continue;
+      const resolved = await realpath(candidate);
+      if (path.isAbsolute(resolved)) return resolved;
     } catch { /* 未命中，继续按 PATH 顺序查找。 */ }
   }
-  const info = { path: exe, isWindowsStorePackage: process.platform === 'win32' && /[\\/]WindowsApps[\\/]/i.test(exe), sandboxNotice: null };
+  return null;
+}
+
+// Win32 包身份由进程决定，不能把二进制恰好位于 WindowsApps 当成已有身份。
+// 直接查询当前 Node 进程；只有明确返回无包身份（15700）才作诊断。
+async function binaryDetails(exe) {
+  const resolved = await binaryFile(exe);
+  const info = { path: resolved ?? exe, fileVerified: resolved !== null,
+    isWindowsStorePackage: process.platform === 'win32' && /[\\/]WindowsApps[\\/]/i.test(resolved ?? exe), sandboxNotice: null };
   if (info.isWindowsStorePackage) {
     const script = `Add-Type -Name Package -Namespace Summon -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll", ExactSpelling=true, CharSet=System.Runtime.InteropServices.CharSet.Unicode)] public static extern int GetPackageFullName(System.IntPtr h, ref uint n, System.Text.StringBuilder s);'; $n=[uint32]0; [Summon.Package]::GetPackageFullName((Get-Process -Id ${process.pid}).Handle,[ref]$n,$null)`;
     try {
@@ -297,11 +307,13 @@ function userInput(text = '',attachments = []) {
 const steerKey = (threadId,turnId,clientId) => JSON.stringify([threadId,turnId,clientId]);
 
 class CodexClient extends EventEmitter {
-  constructor({ binary, spawnProcess = spawn } = {}) {
+  constructor({ binary, spawnProcess = spawn, resolveBinary = findBinary, checkBinaryExists = access } = {}) {
     super();
     this.binary = binary;
-    // 允许离线测试替换管道对端；生产仍直接启动真实二进制，不经过 shell。
+    // 离线测试可模拟商店切换安装目录和管道对端，无需改动系统 PATH 或真实安装。
     this.spawnProcess = spawnProcess;
+    this.resolveBinary = resolveBinary;
+    this.checkBinaryExists = checkBinaryExists;
     this.pending = new Map();
     this.starting = new Map();
     this.questions = new Map();
@@ -335,17 +347,71 @@ class CodexClient extends EventEmitter {
 
   _connectionError(status, reason) {
     this._sandboxWarning(reason);
-    this._status({status,lastError:reason,lastErrorAt:Date.now()});
+    this._status({status,lastError:missingStoreHost(reason) ? STORE_HOST_MISSING : reason,lastErrorAt:Date.now()});
   }
 
-  async connect() { return this.restarting || this._ensureConnection(); }
+  _toolWarning(text) {
+    // 只更新诊断里的「最近错误」，不改变连接状态，也不吞掉原始工具输出。
+    if (this.connection.lastError !== STORE_HOST_MISSING && missingStoreHost(text))
+      this._status({lastError:STORE_HOST_MISSING,lastErrorAt:Date.now()});
+  }
 
-  async _ensureConnection(manual = false) {
+  isIdle() { return !this.owned.size && !this.starting.size && !this.releasing.size; }
+
+  async connect({deep = false} = {}) {
+    if (this.restarting) return this.restarting;
+    const {child, binaryInfo:info} = this;
+    const ready = this.connection.status === 'connected' || (deep && this.connection.status === 'error');
+    const checkable = info?.fileVerified || (deep && info?.isWindowsStorePackage);
+    if (!child || !ready || !checkable || !this.isIdle()) return this._ensureConnection();
+
+    // 派单、额度刷新和探活可能同时到达；同一进程只检查一次。探活若赶上
+    // 普通检查尚在等待磁盘，就把这一次升级为深检，避免漏掉新旧目录并存的情况。
+    if (this.binaryCheck?.child === child) {
+      this.binaryCheck.deep ||= deep;
+      return this.binaryCheck.promise;
+    }
+    const check = {child,deep};
+    check.promise = this._reuseConnection(check,info).finally(() => {
+      if (this.binaryCheck === check) this.binaryCheck = null;
+    });
+    this.binaryCheck = check;
+    return check.promise;
+  }
+
+  async _reuseConnection(check,info) {
+    // 日常复用只做一次异步 access，不为每次派单启动 PowerShell。只有确定
+    // 文件或其上级目录消失才换进程；临时权限错误不能当成一次商店更新。
+    let missing = false;
+    if (info.fileVerified) {
+      try { missing = await this.checkBinaryExists(info.path) === false; }
+      catch (err) { missing = err.code === 'ENOENT' || err.code === 'ENOTDIR'; }
+    }
+    let exe;
+    if (!missing && check.deep && info.isWindowsStorePackage) {
+      // account/read 由内存中的旧进程直接回答，不能证明同目录的工具还可用。
+      // 比较真实路径而非 PATH 别名；商店查询暂时回退到未命中的命令时保留可用连接。
+      try {
+        const candidate = await this.resolveBinary(this.binary);
+        const resolved = await binaryFile(candidate);
+        // path.relative 按当前平台规范化，Windows 上只差大小写时返回空串。
+        if (resolved && path.relative(info.path,resolved) !== '') exe = candidate;
+      } catch (err) {
+        if (this.child === check.child) this._status({lastError:'检查 Codex 安装位置失败：'+err.message,lastErrorAt:Date.now()});
+      }
+    }
+    if (this.restarting) return this.restarting;
+    if ((missing || exe) && this.child === check.child && this.isIdle())
+      return this._restart({updateOf:check.child,exe});
+    return this._ensureConnection();
+  }
+
+  async _ensureConnection(manual = false, exe) {
     if (this.closed) throw new Error('Codex 连接已经关闭。');
     if (!this.connecting) {
       const reconnectCount = this.connection.reconnectCount + Number(!!this.attempted || manual);
       this.attempted = true;
-      const attempt = this._connect().catch(err => {
+      const attempt = this._connect(exe).catch(err => {
         if (this.connecting === attempt) {
           this.connecting = null;
           if (!this.closed) this._connectionError('error',err.message);
@@ -358,8 +424,9 @@ class CodexClient extends EventEmitter {
     return this.connecting;
   }
 
-  async _connect() {
-    const exe = await findBinary(this.binary);
+  async _connect(exe) {
+    // 深检已找到的新入口直接复用；原目录被删除时则在重启中重新查找一次。
+    exe ??= await this.resolveBinary(this.binary);
     if (this.closed) throw new Error('Codex 连接已经关闭。');
     this.binaryInfo = await binaryDetails(exe);
     if (this.closed) throw new Error("Codex 连接已经关闭。");
@@ -374,7 +441,10 @@ class CodexClient extends EventEmitter {
     // 保持 stderr 畅通；只留启动诊断的末尾，不写进会话历史。
     let diagnostic = '';
     child.stderr.setEncoding('utf8');
-    child.stderr.on('data', b => { diagnostic = (diagnostic + b).slice(-2048); });
+    child.stderr.on('data', b => {
+      diagnostic = (diagnostic + b).slice(-2048);
+      if (child === this.child) this._toolWarning(diagnostic);
+    });
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     lines.on('line', line => {
       if (child !== this.child || !line.trim()) return;
@@ -390,7 +460,8 @@ class CodexClient extends EventEmitter {
       const result = await this._rpc('initialize', { clientInfo: { name: 'antigravity_summon_hud', title: 'agy召唤符', version: '1.0.0' },
         capabilities: { experimentalApi: true, requiredHumanApproval: true, requestAttestation: false } });
       this._write({ method: 'initialized' });
-      this._status({status:'connected',connectedAt:Date.now()});
+      this._status({status:'connected',connectedAt:Date.now(),
+        ...(this.connection.lastError === STORE_HOST_MISSING ? {lastError:null,lastErrorAt:null} : {})});
       this.event('connected');
       return result;
     } catch (err) {
@@ -399,7 +470,7 @@ class CodexClient extends EventEmitter {
     }
   }
 
-  _lost(child, reason, graceful = false) {
+  _lost(child, reason, {graceful = false, updating = false} = {}) {
     if (this.child !== child) return;
     const duringHandshake = this.connection.status === 'connecting';
     this.child = null;
@@ -409,7 +480,7 @@ class CodexClient extends EventEmitter {
     this.unconfirmed.clear();
     this.releasing.clear();
     this.questions.clear();
-    for (const gate of this.starting.values()) gate.reject(new Error(reason));
+    for (const gate of this.starting.values()) gate?.reject(new Error(reason));
     this.starting.clear();
     for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error(reason)); }
     this.pending.clear();
@@ -425,13 +496,15 @@ class CodexClient extends EventEmitter {
     this.connection.pid = null;
     if (graceful) this._status({status:'disconnected'});
     else this._connectionError(duringHandshake ? 'error' : 'disconnected',reason);
-    if (!this.closed) this.event('disconnect', { error: reason });
+    // 调度器在 connect() 之前就登记了正在派发的任务。空闲换版没有丢失轮次，
+    // 不能广播 disconnect，否则等待新连接的任务也会被调度器判作中断。
+    if (!this.closed && !updating) this.event('disconnect', { error: reason });
   }
 
-  // 只查管道是否应答，不刷新登录令牌、不启动模型，也不碰当前轮次。
+  // 空闲时先核对安装位置，再查管道是否应答；不刷新令牌、不启动模型。
   async healthCheck() {
     try {
-      await this.connect();
+      await this.connect({deep:true});
       const child = this.child;
       try { await this._rpc('account/read',{refreshToken:false},5000); }
       catch (err) {
@@ -445,13 +518,30 @@ class CodexClient extends EventEmitter {
 
   async reconnect({force = false} = {}) {
     if (this.closed) throw new Error('Codex 连接已经关闭。');
-    if (this.restarting) return this.restarting;
-    if (!force && (this.connection.status === 'connected' || this.owned.size || this.starting.size)) return this.healthCheck();
+    if (!force && (this.connection.status === 'connected' || !this.isIdle())) return this.healthCheck();
+    try {
+      // 上一次 account/read 报错也可能留下活管道。先检查换版，只有仍是原
+      // 进程时才沿用普通重连的故障恢复流程，不能把刚换好的进程再重启一次。
+      if (!force && this.child && this.connection.status === 'error') {
+        const child = this.child;
+        await this.connect({deep:true});
+        if (this.child !== child) return this.statusSnapshot();
+      }
+      await (this.restarting || this._restart({force}));
+    }
+    catch { /* 握手失败已写入状态，保留明确的错误给 HUD。 */ }
+    return this.statusSnapshot();
+  }
+
+  _restart({force = false, updateOf, exe}) {
     // 正在握手的连接直接复用；强制重连时先等它结束，保证只有一个子进程所有者。
     const pending = this.connecting;
     const restart = Promise.resolve().then(async () => {
+      // 磁盘检查期间可能已经换过进程，或有新线程开始。最后一次检查与
+      // _lost 之间不让出事件循环；只有用户明确要求的强制重连能中断任务。
+      if (!force && (!this.isIdle() || updateOf && this.child !== updateOf)) return this._ensureConnection();
       if (this.connection.status === 'connecting') {
-        if (!force) { await pending; return; }
+        if (!force) return pending;
         // 已经起了子进程即可中止握手；若还在查找二进制，等启动流程交出句柄。
         if (!this.child) await pending?.catch(() => {});
       }
@@ -465,7 +555,8 @@ class CodexClient extends EventEmitter {
           timer = setTimeout(() => resolve(false), 5000);
         });
         try {
-          this._lost(child,'用户手动重连 Codex，原轮次已中断。',true);
+          this._lost(child,updateOf ? '检测到 Codex 安装版本已更新，正在重连。' : '用户手动重连 Codex，原轮次已中断。',
+            {graceful:true,updating:!!updateOf});
           // 给旧进程优雅退出的时间；假死或管道迟迟不关时，不再阻塞队列。
           if (!(await exited)) {
             if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL');
@@ -478,9 +569,10 @@ class CodexClient extends EventEmitter {
           child.off('close',onClose);
         }
       }
-      await this._ensureConnection(true);
-    }).catch(() => { /* 握手失败已写入状态，保留明确的错误给 HUD。 */ })
-      .then(() => this.statusSnapshot()).finally(() => { this.restarting = null; });
+      const result = await this._ensureConnection(true,exe);
+      if (updateOf) this.emit('diagnostic','检测到 Codex 安装版本已更新，已自动重连新版本。');
+      return result;
+    }).finally(() => { this.restarting = null; });
     this.restarting = restart;
     return restart;
   }
@@ -521,6 +613,7 @@ class CodexClient extends EventEmitter {
       if (frame.error) {
         const reason = frame.error.message || printable(frame.error);
         this._sandboxWarning(reason);
+        this._toolWarning(reason);
         p.reject(new RpcResponseError(reason));
       }
       else if (Object.hasOwn(frame,'result')) p.resolve(frame.result);
@@ -558,6 +651,7 @@ class CodexClient extends EventEmitter {
       return;
     }
     if (!this.owned.has(p.threadId)) return;
+    if (method === 'error') this._toolWarning(p.error?.message);
     if (method === 'turn/started' || method === 'turn/completed') {
       if (!identifier(ids.turnId) || (method === 'turn/completed' &&
           !['completed','failed','interrupted','cancelled'].includes(p.turn?.status))) return this._badFrame(method);
@@ -599,6 +693,7 @@ class CodexClient extends EventEmitter {
     if (method === 'item/started' || method === 'item/completed') {
       if (!validItem(p.item)) return this._badFrame(method);
       const i = p.item, view = presentItem(i,this.contextHandlers.get(p.threadId));
+      if (view?.kind === 'tool') this._toolWarning(view.text);
       if (method === 'item/completed') {
         if (i.type === 'commandExecution') Object.assign(view,{subtype:i.type,
           command:i.command,cwd:i.cwd,source:i.source,exitCode:i.exitCode ?? null,
@@ -612,10 +707,12 @@ class CodexClient extends EventEmitter {
         durationMs: i.durationMs ?? (i.completedAtMs != null && i.startedAtMs != null ? i.completedAtMs - i.startedAtMs : null) });
     } else if (DELTAS.has(method)) {
       if (!identifier(p.itemId) || typeof p.delta !== 'string') return this._badFrame(method);
+      if (DELTAS.get(method) === 'tool') this._toolWarning(p.delta);
       this.event('delta', { ...ids, itemId: p.itemId, text: p.delta, kind:DELTAS.get(method),
         ...(method === 'item/reasoning/summaryTextDelta' ? {subtype:'reasoning'} : {}) });
     } else if (method === 'item/mcpToolCall/progress') {
       if (!identifier(p.itemId) || typeof p.message !== 'string') return this._badFrame(method);
+      this._toolWarning(p.message);
       this.event('delta', { ...ids, itemId: p.itemId, text: p.message + '\n',kind:'tool' });
     } else if (method === 'turn/plan/updated') {
       if (!listOf(p.plan,s => record(s) && typeof s.step === 'string')) return this._badFrame(method);
@@ -630,6 +727,7 @@ class CodexClient extends EventEmitter {
       const id = String(p.requestId);
       if (this.questions.delete(id)) this.event('questionResolved', { ...ids, requestId: id });
     } else if (method === 'turn/completed') {
+      this._toolWarning(p.turn.error?.message);
       for (const [id, q] of this.questions) if (q.params.threadId === p.threadId && q.params.turnId === ids.turnId) this.questions.delete(id);
       this.releaseThread(p.threadId);
       this.event('done', { ...ids, status: p.turn.status, error: p.turn.error?.message || undefined });
@@ -711,14 +809,28 @@ class CodexClient extends EventEmitter {
   async open({ threadId, cwd, model, serviceTier, permission = 'danger-full-access', contextTool,executionTool,home }) {
     if (!PERMISSIONS.has(permission)) throw new Error('未知的 Codex 访问权限。');
     await this.connect();
-    if (threadId) await this.releasing.get(threadId);
+    if (threadId && this.releasing.has(threadId)) {
+      await this.releasing.get(threadId);
+      // 刚才因退订未完成而跳过文件检查，现在可能已经空闲。
+      await this.connect();
+    }
+    if (this.restarting) await this.restarting;
     const params = { cwd, model: model || undefined, ...speedOption(serviceTier), sandbox: permission,
       approvalPolicy: approvalPolicyFor(permission) };
-    const result = threadId ? await this._rpc('thread/resume', { ...params, threadId, excludeTurns: true })
-      : await this._rpc('thread/start', { ...params, dynamicTools: [ASK_TOOL,...(contextTool ? CONTEXT_TOOLS : []),
-          ...(executionTool ? EXECUTION_TOOLS : [])] });
-    if (!identifier(result?.thread?.id)) throw Error('Codex 响应缺少会话 ID。');
-    this.owned.add(result.thread.id);
+    // thread/start、resume 回包之前还没有可登记到 owned 的线程 ID。用独立
+    // 标记占住启动期，不与 turn/start 的字符串键冲突；断线时由 RPC 自身拒绝。
+    const opening = Symbol('thread/open');
+    this.starting.set(opening,null);
+    let result;
+    try {
+      result = threadId ? await this._rpc('thread/resume', { ...params, threadId, excludeTurns: true })
+        : await this._rpc('thread/start', { ...params, dynamicTools: [ASK_TOOL,...(contextTool ? CONTEXT_TOOLS : []),
+            ...(executionTool ? EXECUTION_TOOLS : [])] });
+      if (!identifier(result?.thread?.id)) throw Error('Codex 响应缺少会话 ID。');
+      this.owned.add(result.thread.id);
+    } finally {
+      this.starting.delete(opening);
+    }
     this.contextHandlers.set(result.thread.id,{contextTool,executionTool,cwd,home});
     return {threadId:result.thread.id,model:result.model,actualPermission:permissionFrom(result.sandbox),
       approvalPolicy:result.approvalPolicy ?? null,reasoningEffort:result.reasoningEffort ?? null,
@@ -860,8 +972,8 @@ class CodexClient extends EventEmitter {
     if (this.closePromise) return this.closePromise;
     this.closed = true;
     const child = this.child;
-    this.closePromise = child ? new Promise(resolve => child.once('close', resolve)) : this.restarting || Promise.resolve();
-    if (child) this._lost(child, 'Codex 连接已经关闭。',true);
+    this.closePromise = child ? new Promise(resolve => child.once('close', resolve)) : this.restarting?.catch(() => {}) || Promise.resolve();
+    if (child) this._lost(child, 'Codex 连接已经关闭。',{graceful:true});
     return this.closePromise;
   }
 }

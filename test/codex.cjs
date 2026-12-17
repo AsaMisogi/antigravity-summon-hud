@@ -1,6 +1,8 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
 const { CodexClient, RpcResponseError, sandboxPolicyFor, approvalPolicyFor } = require('../src/codex.cjs');
 
 // 使用真实协议形状但不启动模型，覆盖最容易串线的地方：两个方向的请求编号、
@@ -133,6 +135,43 @@ test('工具事件保持线程和项目标识，保留耗时，不输出隐式�
   server('item/reasoning/textDelta',{threadId:'a',turnId:'t',itemId:'i',delta:'raw'});
   server('item/completed',{...p,threadId:'elsewhere'});
   assert.equal(events.length,1);
+});
+
+test('商店版工具宿主丢失只提示诊断，不吞原始错误、不影响其他线程',async () => {
+  const error = 'failed to spawn code-mode host C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.4238.0_x64__2p2nqsd0c76g0\\app\\resources\\codex-code-mode-host.exe: host executable was not found';
+  const p = {threadId:'a',turnId:'t'};
+  const {client,server,events,output} = wire();
+  client.connection.status = 'connected';
+  server('item/commandExecution/outputDelta',{...p,itemId:'c',delta:error.replace('WindowsApps','local')});
+  server('item/completed',{...p,item:{id:'msg',type:'agentMessage',text:error}});
+  server('error',{threadId:'external',error:{message:error}});
+  assert.equal(client.statusSnapshot().lastError,null);
+  server('item/completed',{...p,item:{id:'c',type:'commandExecution',aggregatedOutput:error}});
+  assert.equal(events.at(-1).text,error);
+  const {lastError,lastErrorAt,status} = client.statusSnapshot();
+  assert.match(lastError,/商店.*更新.*任务结束.*重连/);
+  assert.ok(lastErrorAt);
+  assert.equal(status,'connected');
+  server('item/agentMessage/delta',{threadId:'b',turnId:'other',itemId:'m',delta:'继续交付'});
+  assert.equal(events.at(-1).text,'继续交付');
+  assert.deepEqual([...client.owned],['a','b']);
+
+  // 工具、重试通知与 RPC 拒绝走不同分支，诊断不能改写原始错误类型。
+  for (const [method,params] of [
+    ['item/completed',{item:{id:'node',type:'mcpToolCall',tool:'node_repl',error:{message:error}}}],
+    ['item/commandExecution/outputDelta',{itemId:'c',delta:error}],
+    ['error',{willRetry:true,error:{message:error}}],
+  ]) {
+    client.connection.lastError = null;
+    server(method,{...p,...params});
+    assert.equal(client.statusSnapshot().lastError,lastError);
+    assert.equal(events.at(-1).text,error);
+  }
+  client.connection.lastError = null;
+  const rpc = client._rpc('model/list',{});
+  client._receive({id:output.at(-1).id,error:{message:error}});
+  await assert.rejects(rpc,err => err instanceof RpcResponseError && err.message === error);
+  assert.equal(client.statusSnapshot().lastError,lastError);
 });
 
 test('进展、思考摘要、压缩上下文都有稳定子类型，并保留旧标题', () => {
@@ -407,7 +446,11 @@ test('二进制覆盖与路径诊断对应实际安装文件', async t=>{
   t.after(()=>{if(before===undefined)delete process.env.SUMMON_CODEX_BINARY;else process.env.SUMMON_CODEX_BINARY=before;});
   process.env.SUMMON_CODEX_BINARY=process.execPath;
   assert.equal(await findBinary('fallback'),process.execPath);
-  assert.equal((await binaryDetails(process.execPath)).path, await require('node:fs/promises').realpath(process.execPath));
+  const info = await binaryDetails(process.execPath);
+  assert.equal(info.path,await fs.realpath(process.execPath));
+  assert.equal(info.fileVerified,true);
+  assert.equal((await binaryDetails(__dirname)).fileVerified,false);
+  assert.equal((await binaryDetails(process.execPath+'.missing')).fileVerified,false);
   process.env.SUMMON_CODEX_BINARY=process.execPath+'.missing';
   await assert.rejects(findBinary('fallback'),/SUMMON_CODEX_BINARY.*missing/);
 });
@@ -449,9 +492,9 @@ function mockProcess({ failFirst = false, hangFirst = false } = {}) {
   const {PassThrough} = require('node:stream');
   const {EventEmitter} = require('node:events');
   const children = [], requests = [];
-  const spawnProcess = () => {
+  const spawnProcess = exe => {
     const child = Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough(),
-      pid:1000+children.length,exitCode:null,killed:false});
+      exe,pid:1000+children.length,exitCode:null,killed:false});
     children.push(child);
     let exitScheduled = false, input = '';
     const exit = code => {
@@ -478,6 +521,165 @@ function mockProcess({ failFirst = false, hangFirst = false } = {}) {
   };
   return {spawnProcess,children,requests};
 }
+
+// 只模拟 app-server 和商店返回的当前入口；路径解析、文件消失与优雅关闭都走真实代码。
+async function installedClient(ctx,options = {}) {
+  const dir = await fs.mkdtemp(path.join(require('node:os').tmpdir(),'hud-codex-update-'));
+  ctx.after(() => fs.rm(dir,{recursive:true,force:true}));
+  const files = [];
+  for (const version of ['26.1212.4238.0','26.1212.5555.0']) {
+    const exe = path.join(dir,'OpenAI.Codex_'+version,'app','resources','codex.exe');
+    await fs.mkdir(path.dirname(exe),{recursive:true});
+    await fs.writeFile(exe,'mock',{mode:0o755});
+    files.push(await fs.realpath(exe));
+  }
+  const [old,next] = files, store = {current:old,lookups:0};
+  const mock = mockProcess();
+  const client = new CodexClient({spawnProcess:mock.spawnProcess,
+    resolveBinary:async () => { store.lookups++; return store.current; },...options});
+  ctx.after(() => client.close());
+  await client.connect();
+  assert.equal(client.binaryInfo.fileVerified,true);
+  return {client,store,old,next,...mock};
+}
+
+test('空闲时旧文件消失：并发派单与探活只换一次进程，不向调度器广播任务中断',async ctx => {
+  const {client,store,old,next,children,requests} = await installedClient(ctx);
+  const events = [], diagnostics = [];
+  client.on('event',e => events.push(e.type));
+  client.on('diagnostic',message => diagnostics.push(message));
+  store.current = next;
+  await fs.unlink(old);
+  const [,opened] = await Promise.all([client.connect(),client.open({cwd:process.cwd()}),client.healthCheck(),client.connect()]);
+  assert.equal(opened.threadId,'running');
+  assert.deepEqual(children.map(c => c.exe),[old,next]);
+  assert.equal(children[0].exitCode,0);
+  assert.equal(children[0].killed,false);
+  assert.equal(client.statusSnapshot().binaryPath,next);
+  assert.equal(client.statusSnapshot().reconnectCount,1);
+  assert.equal(store.lookups,2);
+  assert.deepEqual(events,['connected']);
+  assert.deepEqual(diagnostics,['检测到 Codex 安装版本已更新，已自动重连新版本。']);
+  assert.equal(requests.filter(f => f.method === 'thread/start').length,1);
+});
+
+test('旧文件被删除时，不打断正在打开、运行或退订的线程；空闲后 connect 立即切换',async ctx => {
+  const {client,store,old,next,children} = await installedClient(ctx);
+  const [child] = children;
+  // 暂缓 thread/start 的回包，覆盖还没拿到线程 ID 的启动空窗。
+  child.stdout.pause();
+  const sent = require('node:events').once(child.stdin,'data');
+  const opening = client.open({cwd:process.cwd()});
+  await sent;
+  assert.equal(client.isIdle(),false);
+  store.current = next;
+  await fs.unlink(old);
+  await client.connect();
+  assert.equal(child.stdin.writable,true);
+  child.stdout.resume();
+  const {threadId} = await opening;
+  assert.ok(client.owned.has(threadId));
+  await client.connect();
+  assert.equal((await client.healthCheck()).pid,child.pid);
+  assert.equal((await client.reconnect({force:false})).pid,child.pid);
+  assert.ok(client.owned.has(threadId));
+  child.stdout.pause();
+  const releasing = client.releaseThread(threadId);
+  assert.equal(client.isIdle(),false);
+  await client.connect();
+  assert.equal(child.exitCode,null);
+  assert.equal(child.killed,false);
+  assert.equal(store.lookups,1);
+  child.stdout.resume();
+  await releasing;
+  assert.equal(client.isIdle(),true);
+  await client.connect();
+  assert.deepEqual(children.map(c => c.exe),[old,next]);
+  assert.equal(child.exitCode,0);
+});
+
+test('异步文件检查返回前已有新线程接管，放弃这次换版',async ctx => {
+  const checking = Promise.withResolvers();
+  const {client,store,next,children} = await installedClient(ctx,{checkBinaryExists:() => checking.promise});
+  store.current = next;
+  const pending = client.connect();
+  client.owned.add('racing');
+  checking.resolve(false);
+  await pending;
+  assert.equal(children.length,1);
+  assert.equal(children[0].stdin.writable,true);
+  assert.ok(client.owned.has('racing'));
+  await client.releaseThread('racing');
+  await client.connect();
+  assert.equal(client.statusSnapshot().binaryPath,next);
+});
+
+test('探活失败但旧管道仍在，普通重连只执行一次换版',async ctx => {
+  const {client,store,old,next,children} = await installedClient(ctx);
+  const events = [];
+  client.on('event',e => events.push(e.type));
+  client._connectionError('error','Codex 请求超时：account/read');
+  store.current = next;
+  await fs.unlink(old);
+  const status = await client.reconnect({force:false});
+  assert.deepEqual([status.status,status.binaryPath,status.reconnectCount],['connected',next,1]);
+  assert.equal(children.length,2);
+  assert.deepEqual(events,['connected']);
+});
+
+test('旧文件已消失但新版暂时不可用：报告真实错误，不虚报成功，下次连接可恢复',async ctx => {
+  const {client,old,next,children} = await installedClient(ctx);
+  const diagnostics = [];
+  client.on('diagnostic',s => diagnostics.push(s));
+  await fs.unlink(old);
+  client.resolveBinary = async () => { throw Error('新版安装尚未就绪'); };
+  await assert.rejects(client.connect(),/安装尚未就绪/);
+  assert.equal(client.statusSnapshot().status,'error');
+  assert.match(client.statusSnapshot().lastError,/安装尚未就绪/);
+  assert.deepEqual(diagnostics,[]);
+  client.resolveBinary = async () => next;
+  await client.connect();
+  assert.equal(client.statusSnapshot().status,'connected');
+  assert.deepEqual(children.map(c => c.exe),[old,next]);
+});
+
+for (const method of ['healthCheck','reconnect']) {
+  test('商店新旧文件并存时，普通 connect 不查商店，空闲 '+method+' 会切换新版',async ctx => {
+    const {client,store,old,next,children,requests} = await installedClient(ctx);
+    // 只设置包来源标记，非 Windows 也能离线验证深检，无需查询本机包身份。
+    client.binaryInfo.isWindowsStorePackage = true;
+    store.current = process.platform === 'win32' ? old.toUpperCase() : old;
+    assert.equal((await client.healthCheck()).pid,1000);
+    assert.equal(store.lookups,2);
+    store.current = next;
+    await client.connect();
+    assert.equal(store.lookups,2);
+    assert.equal(children.length,1);
+    const result = method === 'healthCheck' ? await client.healthCheck() : await client.reconnect({force:false});
+    assert.deepEqual([result.status,result.pid,result.binaryPath],['connected',1001,next]);
+    assert.equal(store.lookups,3);
+    assert.equal(children[0].exitCode,0);
+    assert.equal(children[0].killed,false);
+    assert.equal(requests.at(-1).method,'account/read');
+    await fs.access(old);
+  });
+}
+
+test('未验证的 PATH 命令和模拟二进制不会被误判为安装消失',async ctx => {
+  const mock = mockProcess();
+  let checks = 0;
+  const client = new CodexClient({binary:'fake-codex',spawnProcess:mock.spawnProcess,
+    resolveBinary:async binary => binary,checkBinaryExists:async () => { checks++; return false; }});
+  ctx.after(() => client.close());
+  await client.connect();
+  assert.equal(client.binaryInfo.fileVerified,false);
+  for (let i = 0; i < 3; i++) await client.connect();
+  await client.healthCheck();
+  await client.reconnect({force:false});
+  assert.equal(checks,0);
+  assert.equal(mock.children.length,1);
+  assert.equal(client.statusSnapshot().reconnectCount,0);
+});
 
 test('连接状态覆盖握手、无损探活、子进程退出及优雅强制重连', async ctx => {
   const mock = mockProcess();
