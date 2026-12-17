@@ -1237,7 +1237,8 @@
           i18n.isPromptEvent(e) ? tr('stage.promptLabel') : tr('eventTitle.promptWith', { title: translateEventTitle(e) }),
       );
       if (raw === lastRaw && e.title === lastTitle) return;
-      area.hidden = copyText.hidden = !raw;
+      area.hidden = copyText.hidden = !raw.trim();
+      if (area.hidden) area.setSize(false, false, false);
       const answers = answerHistory(e, raw);
       if (answers) text.replaceChildren(answers);
       else {

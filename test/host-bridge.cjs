@@ -160,8 +160,21 @@ test('新版派单、等待和资料工具已在 MCP 清单公开，面板白名
   assert.match(toolDefs.find(tool=>tool.name==='codex_dispatch').description,/省略 permission.*继承.*workMode: "read".*不占写锁.*permission: "read-only"/);
   for (const name of ['codex_dispatch','codex_reply','codex_review'])
     assert.deepEqual(schemas[name].properties.workMode.enum,['read','write']);
-  for (const name of ['codex_dispatch','codex_reply','codex_steer'])
+  for (const name of ['codex_dispatch','codex_reply','codex_steer','codex_review']) {
     assert.equal(schemas[name].properties.attachmentIds.maxItems,10);
+    const {attachments}=schemas[name].properties;
+    assert.equal(attachments.type,'array');
+    assert.equal(attachments.maxItems,10);
+    assert.deepEqual(attachments.items,{type:'string',pattern:'\\S',maxLength:32767});
+    assert.match(toolDefs.find(tool=>tool.name===name).description,/attachments/);
+  }
+  for (const [name,key] of [['codex_dispatch','prompt'],['codex_steer','text']]) {
+    assert.deepEqual(schemas[name].anyOf.map(x=>x.required),[[key],['attachmentIds'],['attachments']]);
+    assert.equal(schemas[name].anyOf[2].properties.attachments.minItems,1);
+    assert.ok(!schemas[name].required.includes(key));
+  }
+  const approve=schemas.codex_review.anyOf.find(branch=>branch.properties.decision.enum.includes('approve'));
+  for(const key of ['attachmentIds','attachments']) assert.ok(approve.not.anyOf.some(x=>x.required.includes(key)));
   for (const key of ['dependsOn','contextIds','fromTaskIds']) assert.equal(dispatch[key].items.type,'string');
   assert.equal(dispatch.publishKey.type,'string');assert.equal(dispatch.sharedContextEnabled.type,'boolean');
   const wait=schemas.codex_wait;
@@ -174,6 +187,7 @@ test('新版派单、等待和资料工具已在 MCP 清单公开，面板白名
 test('能力、纠偏、证据原样返回；验收绑定父会话，仅返工返回后台命令',async t=>{
   const dir=tmp(t),calls=[];
   const raw={capabilities:{models:[{id:'m',efforts:['persistent']}],settings:{serviceTier:''}},
+    agentDispatch:{taskId:'t',status:'queued'},agentReply:{id:'t',status:'running'},
     agentSteer:{deliveryStatus:'unknown',eventId:'e'},inspect:{files:[],diff:'<raw>',nextDiffOffset:42}};
   const {invoke}=createServer({dir,call:async(a,p)=>{
     calls.push([a,p]);
@@ -196,12 +210,23 @@ test('能力、纠偏、证据原样返回；验收绑定父会话，仅返工�
   };
   assert.deepEqual(await signed('codex_capabilities','capabilities',{force:true}),raw.capabilities);
   assert.deepEqual(await signed('codex_steer','agentSteer',{taskId:'t',turnId:'r',text:'纠偏'}),raw.agentSteer);
+  const attachments=[path.join(dir,'.user_uploaded','截图 #1.png'),'参考资料/说明.md'];
+  await signed('codex_dispatch','agentDispatch',{attachments});
+  await signed('codex_steer','agentSteer',{taskId:'t',attachments});
+  await signed('codex_reply','agentReply',{taskId:'t',requestId:2,attachments});
+  await signed('codex_reply','agentReply',{taskId:'t',text:'继续',attachments});
   assert.deepEqual(await signed('codex_inspect','inspect',{taskId:'t',turnNumber:2,pathFilter:'a',includeDiff:true,
     diffOffset:3,diffLimit:10,messageOffset:1,messageLimit:2}),raw.inspect);
   const review={taskId:'t',expectedTurnNumber:2};
   const ok=await signed('codex_review','agentReview',{...review,decision:'approve',note:'通过'});
   assert.equal(ok.watchCommand,undefined);assert.equal(ok.publishStatus.error,'原因');
-  const retry=await signed('codex_review','agentReview',{...review,decision:'reject',feedback:'修复',...change});
+  for(const extra of [{attachments},{attachmentIds:['uploaded']}]) {
+    const args={...review,decision:'approve',...extra};
+    const {overwrite}=await handle(pre(direct('codex_review'),args),{dir});
+    await assert.rejects(invoke('codex_review',{...args,...overwrite}),/不能携带附件/);
+    assert.deepEqual(calls,[]);
+  }
+  const retry=await signed('codex_review','agentReview',{...review,decision:'reject',feedback:'修复',attachments,attachmentIds:['uploaded'],...change});
   assert.ok(retry.watchCommand.endsWith('--task t --parent '+id));
   for(const name of ['codex_dispatch','codex_reply']){
     const schema=toolDefs.find(d=>d.name===name).inputSchema;

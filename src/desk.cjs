@@ -602,8 +602,13 @@ class Desk extends EventEmitter {
   }
   cleanDrafts() {
     // 只处理登记过且 24 小时未提交的草稿；工具图片与报告不在这张表里。
-    for (const row of this.store.expiredDrafts(Date.now()-86400000)) {
+    this.discardDrafts(this.store.expiredDrafts(Date.now()-86400000));
+  }
+  discardDrafts(rows) {
+    for (const row of rows) {
       try {
+        // 事务可能已提交，或发送途中另一条消息已引用同一附件。
+        if (this.store.attachment(row.id)?.submittedTo) continue;
         fs.rmSync(media.attachmentPath(this.store.dir,row.id,row.name),{force:true});
         this.store.removeDraft(row.id);
       } catch (err) { console.error('附件草稿暂未清理：',err.message); }
@@ -624,6 +629,25 @@ class Desk extends EventEmitter {
           (row.submittedTo && row.submittedTo !== id)) fail('附件不存在或不属于当前任务。');
       return media.inputFile(this.store.dir,row);
     });
+  }
+  resolveInputFiles({parentId,id,cwd},p,agent) {
+    if (p.attachments !== undefined && agent !== true)
+      fail('只有主脑可通过 attachments 传本机路径；请在面板上传附件。');
+    const {attachments = []} = p;
+    if (!Array.isArray(attachments)) fail('attachments 须为本机文件路径数组。');
+    const files = this.inputFiles({parentId,id},p.attachmentIds);
+    if (files.length + attachments.length > 10) fail('attachmentIds 和 attachments 合计最多 10 个附件。');
+    // 已上传的 ID 不归本次调用清理。先记下新副本，登记本身失败也能撤销。
+    const imported = [], rollback = () => this.discardDrafts(imported);
+    try {
+      for (const filePath of attachments) {
+        const row = media.importFile(this.store.dir,filePath,{cwd,parentId,taskId:id});
+        imported.push(row);
+        this.store.addAttachment(row);
+        files.push(media.inputFile(this.store.dir,row));
+      }
+      return {files,rollback};
+    } catch (err) { rollback(); throw err; }
   }
   resolveMedia(p) {
     if (p.attachmentId !== undefined) {
@@ -730,8 +754,7 @@ class Desk extends EventEmitter {
       if (current.parent?.id !== p.parentId || current.status !== 'ready')
         fail('无法确认当前对话，请从该对话重新打开右栏再派发。');
     }
-    const parent = this.parent(p.parentId), files = this.inputFiles({parentId:parent.id},p.attachmentIds);
-    const prompt = content(p.prompt,files);
+    const parent = this.parent(p.parentId);
     if (p.requireReview !== undefined && typeof p.requireReview !== 'boolean') fail('requireReview 必须为布尔值。');
     const id = randomUUID();
     const dependsOn = p.dependsOn === undefined ? [] : ids(p.dependsOn,'dependsOn');
@@ -753,32 +776,37 @@ class Desk extends EventEmitter {
     if (!workdir) fs.mkdirSync(cwd, { recursive: true });
     if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory())
       fail('原项目目录已不可用；请在反重力重新打开该项目。');
-    const config = this.turnConfig(p,agent,cwd), now = Date.now();
-    const t = {
-      id,
-      parentId: parent.id,
-      cwd,
-      title: clean(p.title) || prompt.trim().split(/\r?\n/)[0].slice(0,70) || files[0].name,
-      prompt,
-      ...config,
-      turnNumber:0,reports:[],requireReview:p.requireReview ?? false,reviewStatus:'none',approvedTurnNumber:null,
-      completedOnce:false,deliverableTurn:null,frozenRefs,
-      status: 'queued',
-      createdAt: now,
-      updatedAt: now,
-      queuedAt: now,
-      threadId: null,
-      turnId: null,
-      context: null,
-      dependsOn,contextIds,fromTaskIds,publishKey,sharedContextEnabled,
-      sharedContextOverride:p.sharedContextEnabled,
-      startedAt:null,turnStartedAt:null,priorDurationMs:0,finishedAt:null,
-      questions: [],
-      nextText: prompt,
-      nextAttachmentIds:files.map(f => f.id),
-      revision: 0,
-    };
-    this.save(t, [{...line('user', '任务说明', prompt, now),turnNumber:1,...attachmentFields(files)}], {}, () => this.tasks.set(t.id, t));
+    const config = this.turnConfig(p,agent,cwd);
+    const {files,rollback} = this.resolveInputFiles({parentId:parent.id,id,cwd},p,agent);
+    let t;
+    try {
+      const prompt = content(p.prompt,files), now = Date.now();
+      t = {
+        id,
+        parentId: parent.id,
+        cwd,
+        title: clean(p.title) || prompt.trim().split(/\r?\n/)[0].slice(0,70) || files[0].name,
+        prompt,
+        ...config,
+        turnNumber:0,reports:[],requireReview:p.requireReview ?? false,reviewStatus:'none',approvedTurnNumber:null,
+        completedOnce:false,deliverableTurn:null,frozenRefs,
+        status: 'queued',
+        createdAt: now,
+        updatedAt: now,
+        queuedAt: now,
+        threadId: null,
+        turnId: null,
+        context: null,
+        dependsOn,contextIds,fromTaskIds,publishKey,sharedContextEnabled,
+        sharedContextOverride:p.sharedContextEnabled,
+        startedAt:null,turnStartedAt:null,priorDurationMs:0,finishedAt:null,
+        questions: [],
+        nextText: prompt,
+        nextAttachmentIds:files.map(f => f.id),
+        revision: 0,
+      };
+      this.save(t, [{...line('user', '任务说明', prompt, now),turnNumber:1,...attachmentFields(files)}], {}, () => this.tasks.set(t.id, t));
+    } catch (err) { rollback(); throw err; }
     this.schedule();
     return { taskId: t.id, ...this.view(t,false,agent), ...this.workspaceInfo(t) };
   }
@@ -1174,16 +1202,22 @@ class Desk extends EventEmitter {
     if (!turnId) fail('任务仍在启动，尚无实际 turnId，请稍后再纠偏。');
     if (p.turnId !== undefined && p.turnId !== turnId) fail('纠偏轮次已变更，请先查看最新任务。');
     if (hasConfig(p)) fail('实时纠偏不能修改本轮配置。');
-    const files = this.inputFiles(t,p.attachmentIds), text = content(p.text,files);
-    const event = {...line('user',agent ? '反重力纠偏' : '实时纠偏',text),
-      subtype:'steer',deliveryStatus:'sending',turnNumber:t.turnNumber,turnId,...attachmentFields(files)};
-    this.save(t,[event],{sendingSteers:[...(t.sendingSteers || []),event.id]});
+    const {files,rollback} = this.resolveInputFiles(t,p,agent);
+    let event;
+    try {
+      event = {...line('user',agent ? '反重力纠偏' : '实时纠偏',content(p.text,files)),
+        subtype:'steer',deliveryStatus:'sending',turnNumber:t.turnNumber,turnId,...attachmentFields(files)};
+      this.save(t,[event],{sendingSteers:[...(t.sendingSteers || []),event.id]});
+    } catch (err) { rollback(); throw err; }
     let status = 'accepted';
     try {
-      await this.codex.steer(t.threadId,turnId,text,{clientUserMessageId:event.id,...(files.length ? {attachments:files} : {})});
+      await this.codex.steer(t.threadId,turnId,event.text,{clientUserMessageId:event.id,...(files.length ? {attachments:files} : {})});
     } catch (err) {
       if (err instanceof RpcResponseError) {
-        if (!this.closing) this.markSteer(t,event.id,'rejected');
+        if (!this.closing) {
+          this.markSteer(t,event.id,'rejected');
+          rollback();
+        }
         throw err;
       }
       status = 'unknown';
@@ -1241,8 +1275,12 @@ class Desk extends EventEmitter {
     if (p.decision === 'reject') {
       const feedback = typeof p.feedback === 'string' && p.feedback.trim() ? p.feedback : p.note;
       if (typeof feedback !== 'string' || !feedback.trim()) fail('打回返工须提供 feedback 或 note。');
-      this.enqueueNext(t,p,agent,content(feedback),true);
+      const {files,rollback} = this.resolveInputFiles(t,p,agent);
+      try { this.enqueueNext(t,p,agent,content(feedback),true,files); }
+      catch (err) { rollback(); throw err; }
     } else if (p.decision === 'approve') {
+      if (p.attachments !== undefined || p.attachmentIds !== undefined)
+        fail('验收通过不能携带附件；请在打回返工时提供。');
       if (hasConfig(p)) fail('验收通过不能修改配置；返工时可指定下一轮配置。');
       const note = p.note === undefined || p.note === '' ? `第 ${t.turnNumber} 轮已验收通过。` : content(p.note);
       const event = {...line('progress','主脑验收通过',note),subtype:'review_approved'};
@@ -1266,14 +1304,14 @@ class Desk extends EventEmitter {
       if (p.requestId == null || String(p.requestId) !== String(q.requestId))
         fail('问题已变更，请查看最新问题再回复。');
       if (agent && (q.kind === 'approval' || q.humanOnly)) fail('此请求必须由你本人在面板确认。');
-      const files = this.inputFiles(t,p.attachmentIds);
-      if (files.length && (q.humanOnly || q.kind === 'approval' || p.answers || q.questions?.length > 1))
+      if ((p.attachments?.length || p.attachmentIds?.length) &&
+          (q.humanOnly || q.kind === 'approval' || p.answers || q.questions?.length > 1 || q.questions?.[0]?.options?.length))
         fail('审批或结构化答题不能携带附件，请使用实时纠偏补充资料。');
-      const text = p.text ? content(p.text,files) : '',
-        answers = p.answers;
-      if (!text && !files.length && (!answers || typeof answers !== 'object')) fail('请填写答案。');
+      const {files,rollback} = this.resolveInputFiles(t,p,agent);
       this.finishing.add(t.id);
       try {
+        const text = p.text ? content(p.text,files) : '', answers = p.answers;
+        if (!text && !files.length && (!answers || typeof answers !== 'object')) fail('请填写答案。');
         const entry = {...line('user', agent ? '反重力答复' : '你的答复', text || JSON.stringify(answers) || ''),
           ...attachmentFields(files)};
         const questions = t.questions.slice(1);
@@ -1284,14 +1322,18 @@ class Desk extends EventEmitter {
           if (!this.closing) this.save(t,[],ACTIVE.has(t.status) ? {questions:[q,...t.questions],status:'waiting'} : {},undefined,entry.id);
           throw err;
         }
+      } catch (err) {
+        if (!this.closing) rollback();
+        throw err;
       } finally {
         this.finishing.delete(t.id);
       }
     } else {
       if (p.requestId != null) fail('这个问题已经处理。');
       if (!TERMINAL.has(t.status)) fail('请等待执行完成，或在 Codex 提问时回复。');
-      const files = this.inputFiles(t,p.attachmentIds);
-      this.enqueueNext(t,p,agent,content(p.text,files),false,files);
+      const {files,rollback} = this.resolveInputFiles(t,p,agent);
+      try { this.enqueueNext(t,p,agent,content(p.text,files),false,files); }
+      catch (err) { rollback(); throw err; }
     }
     return this.view(t,false,agent);
   }

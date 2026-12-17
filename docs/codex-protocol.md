@@ -17,7 +17,7 @@
 
 ## 运行中纠偏：只投递给指定轮次
 
-主脑调用 `codex_steer({taskId, text, turnId, attachmentIds})`，或由用户在右栏「实时纠偏」中插话。仅 `running`、`waiting` 且已取得真实 `turnId` 的任务可接收；正在停止或收尾时拒绝。调用方可省略 `turnId`，传入时必须匹配当前轮。下发的 `turn/steer` 参数示例：
+主脑调用 `codex_steer({taskId, text, turnId, attachments, attachmentIds})`，或由用户在右栏「实时纠偏」中插话。文字和附件至少提供一种。仅 `running`、`waiting` 且已取得真实 `turnId` 的任务可接收；正在停止或收尾时拒绝。调用方可省略 `turnId`，传入时必须匹配当前轮。下发的 `turn/steer` 参数示例：
 
 ```json
 {
@@ -84,7 +84,7 @@
 
 1. 派单设 `requireReview: true`。Codex 成功结束后，任务进入 `review_pending`，等待方收到 `review_required`。此时停止计时，释放并发槽和写锁，但不放行依赖、不自动发布，也不能用普通续聊绕过验收。
 2. 主脑用 `codex_inspect` 核对该轮，再调用 `codex_review`。建议始终传入核过的 `expectedTurnNumber`：这是可选的乐观锁，提供时必须等于当前轮号。仅主脑能处理待验收任务；检查到落库之间没有异步等待。
-3. `decision: "approve"` 将本轮标为 `approved`，任务变为 `completed`，`approvedTurnNumber` 和 `deliverableTurn` 指向当前轮。批准不能改配置。`decision: "reject"` 须附非空 `feedback`（也接受 `note`），记录 `changes_requested`，原线程排队返工，可指定下一轮配置；成功后重新验收。
+3. `decision: "approve"` 将本轮标为 `approved`，任务变为 `completed`，`approvedTurnNumber` 和 `deliverableTurn` 指向当前轮。批准不能改配置，也不能传 `attachments` 或 `attachmentIds`。`decision: "reject"` 须附非空 `feedback`（也接受 `note`），可同时附上截图或参考文件，指定下一轮配置。调度器记录 `changes_requested`，将反馈和附件一起送回原线程排队返工；成功后重新验收。
 
 指定 `publishKey` 时，普通任务成功即尝试发布，需验收的任务延迟到批准时才发布。批准事务内用 `SAVEPOINT review_publish` 隔离资料写入：发布失败只回滚该步骤，记录 `publishStatus` 和失败原因，验收仍可提交。`RELEASE` 不是独立提交；外层任务或审计事件写入失败，资料和验收一并回滚。
 
@@ -127,12 +127,27 @@
 
 任务视图、状态和等待的 `reports` 为跨轮元数据数组，`inspect` 只列所查轮。每项 `{id,name,title,path,size,turnNumber,createdAt}`，大小为字节，时间为毫秒时间戳。时间线以 `{kind:"report",reportId,title,text}` 引用，`text` 为文件名。正文仅按 ID 获取。
 
-### 先上传，再把 ID 随消息发送
+### 主脑可直接转交本机文件
+
+用户给了截图、图片或参考文件时，用 `attachments` 传本机路径，让 Codex 查看原件。例如：
+
+```js
+codex_dispatch({prompt: "对照截图检查布局", attachments: ["设计/窄屏.png", "验收标准.md"]})
+codex_steer({taskId, attachments: ["设计/宽屏.png"]})
+codex_review({taskId, decision: "reject", expectedTurnNumber: 1, feedback: "修正截图中的裁切", attachments: ["复现.png"]})
+```
+
+- `codex_dispatch`、`codex_steer` 和 `codex_reply`（自由文本追问或终态续聊）都能只发附件。答复追问仍须带 `requestId`。纯附件派单未指定标题时，取第一个附件名。
+- 路径支持绝对路径、相对任务工作目录的路径和本机 `file://` URL，每条最多 32767 个字符。可与已上传的 `attachmentIds` 混用，先取 ID 再导入路径，**合计最多 10 个，单文件最多 20 MiB**。ID 仍须属于当前父会话和适用的任务。
+- 仅验签后的主脑能传路径。调度器核对真实路径和常规文件，允许工作区、Antigravity 的 `.user_uploaded` 和产物目录、桌面、下载、图片及临时目录，也允许显式转发 `<home>/reports/` 和 `<home>/attachments/` 的文件。
+- 禁止导入插件数据根目录的 `history.sqlite*`、`daemon.json`、`daemon.lock`、`ipc.ticket`、`maintenance.lock`、`host-binding.key` 和 `updater/` 内的文件。用户主目录下的 `.codex/auth.json`、`.ssh/`、`.aws/`、`.gnupg/`、`.npmrc`、`.netrc`、`.git-credentials` 也不转发。任意目录下的 `.env` 和 `.env.*` 均拒绝，示例文件 `.env.example`、`.env.sample`、`.env.template` 除外。
+
+### 面板先上传，再把 ID 随消息发送
 
 1. 新任务用 `window.summonBridge.uploadAttachment(file,{parentId})`；已有任务用 `{taskId,parentId}`，有任务 ID 时父 ID 可省略。返回 `Attachment = {id,name,mime,size,isImage,width,height,previewable}`。非图片的宽高为 `null`。
-2. `bridge.action("dispatch",{parentId,prompt,attachmentIds,...})`、`bridge.action("reply",{taskId,text,attachmentIds,...})`、`bridge.action("steer",{taskId,text,attachmentIds,turnId?})`；对应 MCP 工具字段相同，父会话由宿主绑定。每次最多 10 个 ID；有附件时可空文本或省略文本。用户事件（含纠偏）的 `attachments?: Attachment[]` 不包含文件正文。
+2. `bridge.action("dispatch",{parentId,prompt,attachmentIds,...})`、`bridge.action("reply",{taskId,text,attachmentIds,...})`、`bridge.action("steer",{taskId,text,attachmentIds,turnId?})`。面板只能传 ID，不能用 `attachments` 指定路径。每次最多 10 个 ID；有附件时可空文本或省略文本。两种来源写入相同的用户事件，事件中的 `attachments?: Attachment[]` 是展示信息，不含源路径或文件正文。
 3. `turn/start` 和 `turn/steer` 共用 `input`：文字为 `{type:"text",text,text_elements:[]}`，图片为 `{type:"localImage",path}`；纯图不发空文本。普通文件按名称、MIME、字节数、受控路径拼为参考说明。模型目录有 `inputModalities` 时原样保留。待答的普通文本问题使用文件引用；审批或结构化答题不能携带附件，可另用纠偏。
-4. 文件保存在 `<home>/attachments/<id><ext>`，随消息事务绑定任务，排队和重启均可恢复。启动及每 6 小时清理超过 24 小时的未提交草稿，不扫描删除已提交附件、报告或工具图片。
+4. 文件独占复制到 `<home>/attachments/<id><ext>`，随消息事务绑定任务。即使原图被清理，排队、重启或查看历史时仍能读取副本。导入或提交失败只清理本次新建且未绑定的副本和草稿。启动及每 6 小时清理超过 24 小时的未提交草稿，不扫描删除已提交附件、报告或工具图片。
 
 ### 预览只按登记 ID 读取
 

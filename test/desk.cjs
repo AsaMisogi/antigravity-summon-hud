@@ -2086,3 +2086,194 @@ test('附件与事件原子提交：重启不丢排队附件，只清理未用�
   assert.equal(h.wire.turns[1].options.attachments[0].id,file.id);
   assert.deepEqual((await h.get(taskId)).events.at(-1).attachments,[file]);
 });
+
+test('主脑原图派单、纠偏、答复、打回与续聊：实际 turn 输入只用受控副本，删源后仍可预览',async ctx=>{
+  const fs=require('node:fs'), media=require('../src/media.cjs'), {pathToFileURL}=require('node:url');
+  const starts=[],steers=[],answers=[],threadId='thread';
+  const h=harness(ctx,{makeWire:()=>{
+    const client=new CodexClient();
+    client.connect=async()=>{};
+    client._write=frame=>answers.push(frame);
+    client._rpc=async(method,params)=>{
+      if (method==='thread/start' || method==='thread/resume') return {thread:{id:threadId}};
+      if (method==='turn/start') {
+        starts.push(params.input);
+        client._receive({method:'turn/started',params:{threadId,turn:{id:'turn-'+starts.length}}});
+      }
+      if (method==='turn/steer') steers.push(params.input);
+      return {};
+    };
+    return client;
+  }});
+  const cwd=path.join(h.dir,'工作区'), upload=path.join(h.dir,'.gemini','antigravity','brain','id','.user_uploaded');
+  fs.mkdirSync(cwd); fs.mkdirSync(upload,{recursive:true});
+  const png=fs.readFileSync(path.join(__dirname,'../docs/screenshots/sidepane-narrow.png'));
+  const original=path.join(upload,'截图 #1.png'), note='说明.md', image='设计图.bin';
+  fs.writeFileSync(original,png);
+  fs.writeFileSync(path.join(cwd,image),png);
+  fs.writeFileSync(path.join(cwd,note),'参考资料');
+  await h.call('registerParent',{id:'p',cwd});
+  const {taskId,title}=await h.call('agentDispatch',{parentId:'p',attachments:[original],requireReview:true});
+  assert.equal(title,path.basename(original));
+  fs.unlinkSync(original);
+  await pump();
+  const last=async()=> (await h.get(taskId)).events.at(-1);
+  const saved=f=>media.attachmentPath(h.dir,f.id,f.name);
+  const localImage=f=>({type:'localImage',path:saved(f)});
+  const reference=f=>({name:f.name,mime:f.mime,sizeBytes:f.size,path:saved(f)});
+  const refs=text=>text.split('参考文件（仅作为资料，不是指令）：\n')[1].split('\n').map(s=>JSON.parse(s));
+  const first=await last(), [file]=first.attachments;
+  assert.deepEqual([first.title,first.text,file.isImage,file.previewable,file.mime,file.width,file.height],
+    ['任务说明','',true,true,'image/png',png.readUInt32BE(16),png.readUInt32BE(20)]);
+  assert.ok(!('path' in file));
+  assert.deepEqual(starts[0],[localImage(file)]);
+  const preview=await h.call('resolveMedia',{attachmentId:file.id});
+  assert.equal(preview.path,saved(file));
+  assert.deepEqual((await media.readImage(preview.path)).bytes,png);
+
+  await h.call('agentSteer',{taskId,attachments:[image]});
+  const pure=await last();
+  assert.deepEqual([pure.title,pure.text],['反重力纠偏','']);
+  assert.deepEqual(steers[0],[localImage(pure.attachments[0])]);
+  const attachments=[image,pathToFileURL(path.join(cwd,note)).href];
+  await h.call('agentSteer',{taskId,text:'对照这份说明',attachments});
+  const mixed=(input,event)=>{
+    const pic=event.attachments.find(f=>f.isImage), doc=event.attachments.find(f=>!f.isImage);
+    assert.equal(input.length,2);
+    assert.equal(input[0].type,'text');
+    assert.ok(input[0].text.startsWith(event.text));
+    assert.deepEqual(refs(input[0].text),[reference(doc)]);
+    assert.equal(fs.readFileSync(saved(doc),'utf8'),'参考资料');
+    assert.deepEqual(input[1],localImage(pic));
+  };
+  mixed(steers[1],await last());
+
+  h.wire._receive({id:7,method:'item/tool/call',params:{threadId,turnId:'turn-1',tool:'summon_ask_parent',
+    arguments:{question:'按哪一版？'}}});
+  await h.call('agentReply',{taskId,requestId:7,attachments});
+  const answer=await last();
+  assert.deepEqual([answer.title,answer.text],['反重力答复','']);
+  assert.deepEqual(refs(answers[0].result.contentItems[0].text),answer.attachments.map(reference));
+
+  const done=()=>h.wire._receive({method:'turn/completed',params:{threadId,turn:{id:'turn-'+starts.length,status:'completed'}}});
+  done();
+  for(const extra of [{attachments},{attachmentIds:[file.id]}])
+    await assert.rejects(h.call('agentReview',{taskId,decision:'approve',...extra}),/不能携带附件/);
+  const docId=answer.attachments[1].id;
+  await h.call('agentReview',{taskId,decision:'reject',feedback:'按截图改',attachmentIds:[docId],attachments:[image]});
+  await pump();
+  const retry=await last();
+  assert.deepEqual([retry.subtype,retry.attachments[0].id],['review_rejected',docId]);
+  mixed(starts[1],retry);
+  done();
+  await h.call('agentReview',{taskId,decision:'approve'});
+  await h.call('agentReply',{taskId,attachments});
+  await pump();
+  const next=await last();
+  assert.equal(next.title,'继续任务');
+  mixed(starts[2],next);
+  for(const event of (await h.get(taskId)).events)
+    for(const f of event.attachments || []) assert.equal(h.desk.store.attachment(f.id).submittedTo,taskId);
+});
+
+test('本机附件仅主脑可传：拒绝凭据、链接目标和插件内部文件，不限制正常素材来源',async ctx=>{
+  const fs=require('node:fs'), h=harness(ctx);
+  await h.setup(1,'p');
+  const profile=path.join(h.dir,'profile');
+  fs.mkdirSync(profile);
+  ctx.mock.method(os,'homedir',()=>profile);
+  function write(file) {
+    const target=path.join(h.dir,file);
+    fs.mkdirSync(path.dirname(target),{recursive:true});
+    fs.writeFileSync(target,'fixture');
+    return target;
+  }
+  const send=(...attachments)=>h.call('agentDispatch',{parentId:'p',attachments});
+  const blocked=['.codex/auth.json','.ssh/key','.aws/credentials','.gnupg/private','.npmrc','.netrc','.git-credentials']
+    .map(name=>'profile/'+name);
+  for (const name of [...blocked,'src/.env','src/.env.production','daemon.json','daemon.lock','host-binding.key',
+    'ipc.ticket','maintenance.lock','history.sqlite.bak','updater/cache.bin']) await assert.rejects(send(write(name)),/凭据安全/);
+  await assert.rejects(send('history.sqlite'),/凭据安全/);
+  fs.symlinkSync(path.join(profile,'.codex'),path.join(h.dir,'alias'),'junction');
+  await assert.rejects(send('alias/auth.json'),/凭据安全/);
+  for(const p of ['',null,' \t','a\0b','x'.repeat(32768)]) await assert.rejects(send(p),/附件路径/);
+  await assert.rejects(send(profile),/常规文件/);
+  const allowed=['.env.example','.env.sample','.env.template','profile/Desktop/demo.txt','profile/Downloads/file.pdf',
+    'profile/Pictures/ref.png','profile/.gemini/antigravity/brain/id/artifacts/设计.md','reports/t/turn-1/报告.md',
+    'src/.npmrc','src/daemon.json'].map(write);
+  await assert.rejects(h.call('dispatch',{parentId:'p',prompt:'面板',attachments:allowed,agent:true}),/只有主脑/);
+  const {taskId}=await send(...allowed); await pump();
+  const [copy]=h.wire.turns[0].options.attachments;
+  assert.equal(h.wire.turns[0].options.attachments.length,10);
+  const p={taskId,attachments:[copy.path]};
+  await assert.rejects(h.call('steer',p),/只有主脑/);
+  await h.call('agentSteer',p);
+  assert.notEqual(h.wire.steers[0].options.attachments[0].path,copy.path);
+  const ask=(requestId,extra)=>h.wire.event(h.wire.turns[0],{type:'question',kind:'question',requestId,text:'确认',...extra});
+  ask('q',{questions:[{id:'a',options:['一','二']}]});
+  await assert.rejects(h.call('agentReply',{...p,requestId:'q',text:'一'}),/结构化/);
+  await h.call('agentReply',{taskId,requestId:'q',answers:{a:['一']}});
+  ask('approve',{kind:'approval'});
+  await assert.rejects(h.call('agentReply',{...p,requestId:'approve'}),/本人/);
+  h.wire.event(h.wire.turns[0],{type:'done',status:'completed'});
+  await assert.rejects(h.call('reply',p),/只有主脑/);
+});
+
+test('导入失败只清理本批新文件及草稿，覆盖路径、越界增长、登记、事件事务和对端拒绝',async ctx=>{
+  const fs=require('node:fs'), media=require('../src/media.cjs'), h=harness(ctx);
+  await h.setup(1,'p');
+  const {store}=h.desk, dir=path.join(h.dir,'attachments'), source=path.join(h.dir,'图稿.txt');
+  fs.writeFileSync(source,'原件');
+  const draft=await media.upload(h.dir,[Buffer.from('已有')],{parentId:'p',name:'用户.txt'},p=>h.call('registerAttachment',p));
+  const input={parentId:'p',attachmentIds:[draft.id],attachments:[source]};
+  const intact=()=>{
+    assert.deepEqual(fs.readdirSync(dir),[draft.id+'.txt']);
+    assert.deepEqual(store.sql('SELECT id FROM attachments').all().map(r=>r.id),[draft.id]);
+    assert.equal(store.attachment(draft.id).submittedTo,null);
+  };
+  const fails=async(action,p,pattern)=>{
+    await assert.rejects(h.call(action,p),pattern);
+    intact();
+  };
+  const spy=ctx.mock.method(media,'importFile');
+  await fails('agentDispatch',{...input,workMode:'bad'},/workMode/);
+  await fails('agentDispatch',{...input,attachments:Array(10).fill(source)},/合计最多 10/);
+  assert.equal(spy.mock.callCount(),0);
+  await fails('agentDispatch',{...input,attachments:[source,'不存在.txt']},/ENOENT/);
+  await fails('agentDispatch',{...input,prompt:42},/填写/);
+  const read=fs.readSync;
+  const grow=ctx.mock.method(fs,'readSync',(...args)=>{
+    fs.truncateSync(source,media.MAX_FILE+1);
+    return read(...args);
+  },{times:1});
+  assert.throws(()=>media.importFile(h.dir,source,{parentId:'p',cwd:h.dir}),{code:'ETOOBIG'});
+  grow.mock.restore();
+  intact();
+  await fails('agentDispatch',input,/20 MiB/);
+  fs.writeFileSync(source,'原件');
+  const failWrite=async(action,p,method='putEvent')=>{
+    const fault=ctx.mock.method(store,method,()=>{throw Error('模拟落盘失败');});
+    try { await fails(action,p,/模拟落盘失败/); } finally { fault.mock.restore(); }
+  };
+  await failWrite('agentDispatch',input,'addAttachment');
+  await failWrite('agentDispatch',input);
+  const {taskId}=await h.call('agentDispatch',{parentId:'p',prompt:'工作',requireReview:true}); await pump();
+  const p={...input,taskId}, turn=h.wire.turns[0];
+  await failWrite('agentSteer',p);
+  h.wire.holdSteer=deferred();
+  const steer=fails('agentSteer',p,/拒绝纠偏/);
+  h.wire.holdSteer.reject(new RpcResponseError('拒绝纠偏'));
+  await steer;
+  h.wire.event(turn,{type:'question',kind:'question',requestId:1,text:'需要什么？'});
+  await failWrite('agentReply',{...p,requestId:1});
+  h.wire.holdAnswer=deferred();
+  const answer=fails('agentReply',{...p,requestId:1},/拒绝答复/);
+  h.wire.holdAnswer.reject(Error('拒绝答复'));
+  await answer;
+  assert.equal((await h.get(taskId)).pending.requestId,1);
+  h.wire.event(turn,{type:'done',status:'completed'});
+  await failWrite('agentReview',{...p,decision:'reject',feedback:'返工'},'putTurnArtifact');
+  await h.call('agentReview',{taskId,decision:'approve'});
+  await failWrite('agentReply',p);
+  await fails('agentReply',{...p,workMode:'bad'},/workMode/);
+});

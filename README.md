@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <img alt="Version 2.5.2" src="docs/badges/version.svg">
+  <img alt="Version 2.5.3" src="docs/badges/version.svg">
   <a href="LICENSE"><img alt="License MIT" src="docs/badges/license.svg"></a>
   <img alt="Node.js &gt;=22.13" src="docs/badges/node.svg">
   <img alt="Antigravity Plugin" src="docs/badges/platform.svg">
@@ -43,7 +43,7 @@
 
    > **提示**：仓库已内置打包好的宿主依赖（`host/dist/`），安装前**无需运行 `npm install`**。若直接下载 GitHub Release / 源码 ZIP 解压，在解压根目录运行 `npm run install:local` 即可，同样支持后续在面板中在线增量更新。
    >
-   > **从旧版本升级**：**v2.1.2 / v2.2.0 / v2.3.x / v2.4.0 / v2.5.x** 用户均可点击顶栏「有更新」，或进入 **设置中心 → 协作与关于 → 版本与更新**，一键增量升级至 **v2.5.2**，保留任务历史、设置和协作资料。**v2.1.1 或更早版本**请等待运行中任务结束并退出 Antigravity，再用新版源码运行 `npm run install:local`。
+   > **从旧版本升级**：**v2.1.2 / v2.2.0 / v2.3.x / v2.4.0 / v2.5.x** 用户均可点击顶栏「有更新」，或进入 **设置中心 → 协作与关于 → 版本与更新**，一键增量升级至 **v2.5.3**，保留任务历史、设置和协作资料。**v2.1.1 或更早版本**请等待运行中任务结束并退出 Antigravity，再用新版源码运行 `npm run install:local`。
 
 2. 重新打开 Antigravity，在对话右侧选择 **+ → 插件 → agy召唤符**。也可以在对话里直接说「打开 agy召唤符」，点击回复中的 **agy召唤符** 链接即可唤出右栏。
 
@@ -91,7 +91,9 @@ npm run uninstall:local
 
 ---
 
-## v2.5.2 / v2.5.x 新特性亮点
+## v2.5.3 / v2.5.x 新特性亮点
+
+- **反重力主脑直传原图与附件**：`codex_dispatch`、`codex_steer`、`codex_reply` 与 `codex_review`（打回返工）新增 `attachments` 本机路径参数。主脑收到用户的截图或参考文件后可直接原样交给 Codex（图片原生走 `localImage` 多模态直看，不再干巴巴转述），受控副本同步留存至历史记录，面板时间线直接显示缩略图并支持点击放大 Lightbox，同时拦截凭据与插件敏感文件。
 
 - **Windows 商店版 Codex 热更新自动无感切换**：商店版客户端升级替换旧目录后，插件在空闲连接与健康检测时自动识别原安装路径失效或新版本目录并平滑重连新版，彻底避免旧常驻进程找不到 `codex-code-mode-host.exe` 导致工具启动失败，同时绝不中断运行中任务。
 

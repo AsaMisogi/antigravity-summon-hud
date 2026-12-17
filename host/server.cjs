@@ -18,8 +18,11 @@ const id={taskId:str}, bound=(props,req)=>obj({...props,hostBinding:binding},req
 const nonBlank={...str,pattern:'\\S'}, turn={type:'integer',minimum:1};
 const limit={...turn,maximum:64000};
 const attachmentIds={...strings,maxItems:10,items:nonBlank,description:'本会话已上传的附件 ID，支持仅发送附件。'};
+const attachments={...strings,maxItems:10,items:{...nonBlank,maxLength:32767},
+  description:'要直接交给 Codex 的本机图片或附件文件路径（支持绝对路径或相对当前工作目录路径，最多 10 个，单文件不超过 20 MiB；图片会原样展示在面板并支持大图预览）。支持仅发送附件。'};
+const fileInputs={attachmentIds,attachments};
 const inputRequired=key=>({anyOf:[{required:[key],properties:{[key]:nonBlank}},
-  {required:['attachmentIds'],properties:{attachmentIds:{minItems:1}}}]});
+  ...Object.keys(fileInputs).map(k=>({required:[k],properties:{[k]:{minItems:1}}}))]});
 const config={
   workMode:{...str,enum:['read','write'],description:'本轮工作意图。read 不占写锁，不改变系统权限。省略时按 permission 推断。'},
   permission:{enum:['read-only','workspace-write','danger-full-access'],type:'string'},
@@ -32,16 +35,16 @@ const task={taskId:nonBlank};
 const toolDefs=[
   {name:PANEL,title:'agy召唤符',description:'提供打开右栏 agy召唤符 的链接。',inputSchema:bound({})},
   {name:'codex_capabilities',description:'只读查询当前目录可用模型、各模型推理强度及速度档位、默认设置、技能、插件与工具。force 刷新缓存。',inputSchema:bound({force:bool})},
-  {name:'codex_dispatch',description:'向当前父会话派单，返回 taskId 和后台等待命令。省略 permission 继承面板权限。纯分析、调研、审阅用 workMode: "read"，不占写锁，不依赖系统只读沙箱；要求强制只读时另设 permission: "read-only"。修改文件按实际目标声明 writePaths。确有前置依赖才用 dependsOn 跟踪最新交付，fromTaskIds 引用固定版本。重要交付设 requireReview: true。省略 model、effort、serviceTier 继承用户设置，选型先查 codex_capabilities。',inputSchema:{
-    ...bound({prompt:{...str,maxLength:150000},attachmentIds,title:str,...config,requireReview:bool,
+  {name:'codex_dispatch',description:'向当前父会话派单，返回 taskId 和后台等待命令。用户提供截图、图片或参考文件时，用 attachments 传本机路径，把原件交给 Codex，无需只用文字转述。省略 permission 继承面板权限。纯分析、调研、审阅用 workMode: "read"，不占写锁，不依赖系统只读沙箱；要求强制只读时另设 permission: "read-only"。修改文件按实际目标声明 writePaths。确有前置依赖才用 dependsOn 跟踪最新交付，fromTaskIds 引用固定版本。重要交付设 requireReview: true。省略 model、effort、serviceTier 继承用户设置，选型先查 codex_capabilities。',inputSchema:{
+    ...bound({prompt:{...str,maxLength:150000},...fileInputs,title:str,...config,requireReview:bool,
       dependsOn:strings,contextIds:strings,fromTaskIds:strings,publishKey:str,sharedContextEnabled:bool}),...inputRequired('prompt')}},
-  {name:'codex_steer',description:'向运行或等待中的任务实时纠偏；可附 turnId 防止串轮。不能改变工作范围、回答问题或替代人工审批；送达未知时不要自动重发。',inputSchema:{
-    ...bound({...task,text:{...str,maxLength:150000},attachmentIds,turnId:nonBlank},['taskId']),...inputRequired('text')}},
-  {name:'codex_review',description:'仅主脑可验收 review_pending 任务。独立核验后传 expectedTurnNumber；approve 批准，reject 附 feedback 原线程返工，仅返工可调整下轮配置。',inputSchema:{
-    ...bound({...task,decision:{...str,enum:['approve','reject']},expectedTurnNumber:turn,note:str,feedback:str,...config},['taskId','decision']),
+  {name:'codex_steer',description:'向运行或等待中的任务实时纠偏；可附 turnId 防止串轮。用户补充截图、图片或参考文件时，用 attachments 传本机路径让 Codex 直接查看原件。不能改变工作范围、回答问题或替代人工审批；送达未知时不要自动重发。',inputSchema:{
+    ...bound({...task,text:{...str,maxLength:150000},...fileInputs,turnId:nonBlank},['taskId']),...inputRequired('text')}},
+  {name:'codex_review',description:'仅主脑可验收 review_pending 任务。独立核验后传 expectedTurnNumber；approve 批准，reject 附 feedback 原线程返工。仅返工可调整下轮配置或附文件；用 attachments 传用户截图、图片或参考文件的本机路径，让 Codex 对照原件修改。',inputSchema:{
+    ...bound({...task,decision:{...str,enum:['approve','reject']},expectedTurnNumber:turn,note:str,feedback:str,...fileInputs,...config},['taskId','decision']),
     // 避免批准时携带无效配置，打回必须给出可执行的反馈。
     anyOf:[
-      {properties:{decision:{enum:['approve']}},not:{anyOf:Object.keys(config).map(key=>({required:[key]}))}},
+      {properties:{decision:{enum:['approve']}},not:{anyOf:Object.keys({...config,...fileInputs}).map(key=>({required:[key]}))}},
       {properties:{decision:{enum:['reject']}},anyOf:['feedback','note'].map(key=>({required:[key],properties:{[key]:nonBlank}}))}
     ]
   }},
@@ -53,8 +56,8 @@ const toolDefs=[
       since:{anyOf:[int,{type:'object',additionalProperties:int}]},timeoutMs:{...int,maximum:waitMaxMs}}),
     anyOf:[{required:['taskId']},{required:['taskIds']}]
   }},
-  {name:'codex_reply',description:'回答普通问题或继续已结束的 Codex 会话；人工审批交给用户。仅终态续聊可调整权限和运行配置。纯分析、调研、审阅本轮用 workMode: "read"，写入按实际目标声明 writePaths。模型、强度、速度省略继承，传 "" 回到 Codex 默认。',inputSchema:bound(
-    {...id,...config,text:str,attachmentIds,requestId:{type:['string','integer']},answers:{type:'object',additionalProperties:{type:'array',items:str}}},['taskId'])},
+  {name:'codex_reply',description:'回答普通问题或继续已结束的 Codex 会话；人工审批交给用户。自由文本答复或续聊可用 attachments 传用户截图、图片或参考文件的本机路径，供 Codex 直接查看。仅终态续聊可调整权限和运行配置。纯分析、调研、审阅本轮用 workMode: "read"，写入按实际目标声明 writePaths。模型、强度、速度省略继承，传 "" 回到 Codex 默认。',inputSchema:bound(
+    {...id,...config,text:str,...fileInputs,requestId:{type:['string','integer']},answers:{type:'object',additionalProperties:{type:'array',items:str}}},['taskId'])},
   {name:'codex_cancel',description:'停止当前父会话的指定任务。',inputSchema:bound(id,['taskId'])},
   {name:'codex_context_publish',description:'在当前父会话发布资料，或从已完成任务摘取最终回复。',inputSchema:{
     ...bound({key:str,kind:{type:'string',enum:['note','decision','artifact','task_summary','file_ref']},
@@ -124,6 +127,8 @@ function createServer({call=(...args)=>require('../src/client.cjs').call(...args
     const env=verify(name,args,dir), now=Date.now();
     if(isSubagent(env.parent))throw Error(SUBAGENT);
     const payload={...withoutBinding(args),parentId:env.parent.id};
+    if(name==='codex_review' && payload.decision==='approve' && (payload.attachments!==undefined || payload.attachmentIds!==undefined))
+      throw Error('验收通过不能携带附件；请在打回返工时提供。');
     if(name==='codex_wait'){
       // MCP 前台预算比后台 CLI 短。即使宿主没校验 JSON Schema，也不能绕过上限。
       if(!payload.taskId&&!payload.taskIds?.length)throw Error('请提供至少一个等待任务。');

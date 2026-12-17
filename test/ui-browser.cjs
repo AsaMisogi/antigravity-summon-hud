@@ -251,7 +251,7 @@ test('真实 Sidecar 页面：新对话首单进入正确项目，右栏仍可�
   rows.set(child,{id:child,parentConversationId:ids[0],nestingDepth:1});
   const store=new Store(dir);
   store.parent({id:'legacy-empty',title:'旧的空会话',createdAt:Date.now()});
-  const codex=Object.assign(new EventEmitter(),{async open(){return {threadId:randomUUID()}},async turn(){return {turnId:'fixture'}},
+  const codex=Object.assign(new EventEmitter(),{async connect(){},async open(){return {threadId:randomUUID()}},async turn(){return {turnId:'fixture'}},
     async limits(){return {}},async capabilities(){return {}},close(){}});
   const desk=new Desk(store,codex,{projectsDir:path.join(dir,'projects'),titleRetryMs:[],conversationReader:id=>rows.get(id)});
   t.after(async()=>{await desk.close();fs.rmSync(dir,{recursive:true,force:true});});
@@ -318,6 +318,66 @@ test('真实 Sidecar 页面：新对话首单进入正确项目，右栏仍可�
   for (const i of [1,2]) await page.locator('#tree').getByText('新对话 '+i,{exact:true}).waitFor();
   assert.equal(requests.findLast(([action])=>action==='snapshot')[1].conversation.id,ids[0]);
   assert.equal((await page.request.get(base+'/workspace')).status(),404);
+  await t.test('主脑 codex_dispatch：删源后长说明折叠、展开和纯图均可从缩略图打开原图',async()=>{
+    const {issue}=require('../host/binding.cjs'), {createServer}=require('../host/server.cjs');
+    const {invoke}=createServer({dir,call:(action,payload)=>desk.call(action,payload)});
+    const dispatch=async args=>{
+      const hostBinding=issue({conversationId:ids[1],cwd:roots[1],toolCall:{id:randomUUID()}},'codex_dispatch',args,dir);
+      return JSON.parse((await invoke('codex_dispatch',{...args,hostBinding})).content[0].text).taskId;
+    };
+    const upload=path.join(dir,'.user_uploaded');
+    fs.mkdirSync(upload);
+    const source=path.join(upload,'窄屏.png'), second=path.join(roots[1],'宽屏.png');
+    fs.copyFileSync(path.join(root,'../docs/screenshots/sidepane-narrow.png'),source);
+    fs.copyFileSync(path.join(root,'../docs/screenshots/workspace-wide.png'),second);
+    const long=await dispatch({prompt:'对照截图检查布局\n'+'核对标题、按钮和输入框。\n'.repeat(20),attachments:[source,'宽屏.png']});
+    const pure=await dispatch({attachments:[source]});
+    fs.unlinkSync(source);
+    fs.unlinkSync(second);
+    await page.goto(base+'/?conv='+ids[1]+'&root=1');
+    const select=async id=>page.locator('.task-row[data-key="'+id+'"]').click();
+    const bubble=page.locator('.kind-user'), thumbs=bubble.locator('.attachments .thumbnail');
+    const box=page.locator('#lightbox');
+    const open=async()=>{
+      const thumb=thumbs.first();
+      await thumb.locator('img').waitFor();
+      const dimensions=img=>[img.naturalWidth,img.naturalHeight];
+      const size=await thumb.locator('img').evaluate(dimensions);
+      assert(size.every(n=>n>0));
+      await thumb.click();
+      assert.deepEqual(await box.locator('img[alt="窄屏.png"]').evaluate(dimensions),size);
+    };
+    const close=async()=>{
+      await page.keyboard.press('Escape');
+      await box.waitFor({state:'hidden'});
+    };
+    await select(long);
+    await bubble.locator('.foldable:not(.reading)').waitFor();
+    await thumbs.nth(1).locator('img').waitFor();
+    await page.screenshot({path:path.join(captureDir(),'sidecar-agent-folded.png'),animations:'disabled'});
+    await open();
+    await page.keyboard.press('ArrowRight');
+    await box.locator('img[alt="宽屏.png"]').waitFor();
+    await box.locator('.actual').click();
+    assert(await box.locator('img').evaluate(n=>n.clientWidth===n.naturalWidth));
+    await box.locator('[title="放大"]').click();
+    assert(await box.locator('img').evaluate(n=>n.clientWidth>n.naturalWidth));
+    await close();
+    await bubble.locator('.prompt-toggle').click();
+    await bubble.locator('.foldable.reading').waitFor();
+    await open();
+    await close();
+    await select(pure);
+    await page.getByRole('heading',{name:'窄屏.png'}).waitFor();
+    assert.equal(await bubble.locator('.prompt-scroll:visible,.prompt-toggle:visible,.full-toggle:visible').count(),0);
+    await thumbs.locator('img').waitFor();
+    await page.screenshot({path:path.join(captureDir(),'sidecar-agent-image.png'),animations:'disabled'});
+    await open();
+    await close();
+    const [{attachments}]=store.events(pure);
+    const loads=requests.filter(([action,p])=>action==='resolveMedia' && p.attachmentId===attachments[0].id);
+    assert(loads.length>=2 && loads.every(([,p])=>Object.keys(p).length===1));
+  });
   assert.deepEqual(errors,[]);
 });
 
@@ -2448,7 +2508,7 @@ test('v2.5 阅读、协作、媒体和附件', { ...browserOptions, timeout: 900
         {id:'one',kind:'tool',subtype:'imageView',media:[img('first')]},
         {id:'two',kind:'tool',media:[img('second'),img('missing'),img('gone')]},
         {id:'report',kind:'report',reportId:'doc',title:report.title,text:report.name},
-        {id:'upload',kind:'user',subtype:'steer',deliveryStatus:'accepted',attachments:[
+        {id:'upload',kind:'user',subtype:'steer',text:'  \n',deliveryStatus:'accepted',attachments:[
           {id:'clip',name:'演示.png',previewable:true},{id:'text',name:'备注.txt',size:400}]},
         {id:'current',kind:'tool',subtype:'imageView',phase:'started',media:[img('last')]},
       ]});
@@ -2498,6 +2558,7 @@ test('v2.5 阅读、协作、媒体和附件', { ...browserOptions, timeout: 900
     assert.equal(await $('#content').evaluate(n=>n.scrollTop),y);
     assert((await sent('media')).some(p => p.eventId === 'two' && p.mediaId === 'second' && p.variant === 'original'));
     assert((await sent('media')).some(p => p.eventId === 'one' && p.mediaId === 'first' && p.variant === 'thumbnail'));
+    assert.equal(await $('.kind-user .prompt-scroll:visible').count(),0);
     await $('.attachments .thumbnail').click();
     await $('#lightbox img').waitFor();
     const clipRequests = (await sent('media')).filter(p => p.attachmentId);

@@ -2,7 +2,9 @@
 // 文件正文只留在磁盘。浏览器用 ID，调度器核对记录后才解析文件；
 // imageView 可以指向项目外的真实截图，上传和报告则必须留在专用目录内。
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const {fileURLToPath} = require('node:url');
 const {randomUUID} = require('node:crypto');
 const {attachmentsDir,reportsDir} = require('./paths.cjs');
 const {uuid} = require('./antigravity-conversations.cjs');
@@ -111,6 +113,49 @@ function attachmentPath(home,id,name) {
   if (typeof id !== 'string' || !uuid.test(id)) throw Error('附件 ID 无效。');
   const ext = path.extname(fileLabel(name));
   return path.join(directory(attachmentsDir(home)),id+(/^\.[a-z0-9]{1,16}$/i.test(ext) ? ext.toLowerCase() : '.bin'));
+}
+// 截图和资料可以在项目外。只拦截明确的敏感文件，分别核对传入路径与链接指向。
+function checkImport(file,home,profile) {
+  const relative = root => path.relative(root,file).split(path.sep).join('/').toLowerCase();
+  const data = relative(home), user = relative(profile), name = path.basename(file).toLowerCase();
+  if (['daemon.json','daemon.lock','ipc.ticket','maintenance.lock','host-binding.key'].includes(data) ||
+      /^history\.sqlite[^/]*$/.test(data) || data.startsWith('updater/') ||
+      ['.codex/auth.json','.npmrc','.netrc','.git-credentials'].includes(user) || /^\.(ssh|aws|gnupg)\//.test(user) ||
+      (/^\.env(?:\.|$)/.test(name) && !['.env.example','.env.sample','.env.template'].includes(name)))
+    throw Error('为保护凭据安全，未导入该文件：不能转发凭据或插件敏感数据。');
+}
+function copyBounded(source,out,size) {
+  const fd = fs.openSync(source,fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const buf = Buffer.allocUnsafe(65536);
+    let total = 0, n;
+    while ((n = fs.readSync(fd,buf,0,buf.length,null))) {
+      total += n;
+      if (total > MAX_FILE) throw oversize();
+      fs.writeFileSync(out,buf.subarray(0,n));
+    }
+    if (total !== size) throw Error('附件在导入时已改变，请重试。');
+  } finally { fs.closeSync(fd); }
+}
+function importFile(home,filePath,{cwd,parentId,taskId}) {
+  if (typeof filePath !== 'string' || !filePath.trim() || filePath.includes('\0') || filePath.length > 32767)
+    throw Error('附件路径须为非空本机路径，不能含空字符或超过 32767 个字符。');
+  const source = /^file:\/\//i.test(filePath) ? fileURLToPath(filePath) : path.resolve(cwd,filePath);
+  const profile = os.homedir();
+  checkImport(source,home,profile);
+  const {path:real,size} = regular(source);
+  const id = randomUUID(), name = fileLabel(path.basename(real));
+  const file = attachmentPath(home,id,name);
+  checkImport(real,fs.realpathSync.native(home),fs.realpathSync.native(profile));
+  const out = fs.openSync(file,'wx',0o600);
+  try {
+    try { copyBounded(real,out,size); }
+    finally { fs.closeSync(out); }
+    return attachment(home,{id,name,parentId,taskId});
+  } catch (err) {
+    fs.rmSync(file,{force:true});
+    throw err;
+  }
 }
 // Sidecar 在鉴权后才打开文件。逐块等待写入，既支持原生 HTTP，也支持 Fetch Request。
 async function upload(home,chunks,meta,register) {
@@ -225,5 +270,5 @@ function readReport(home,taskId,row) {
   return {...row,content:fs.readFileSync(file,'utf8')};
 }
 
-module.exports = {MAX_FILE,imageInfo,readImage,upload,attachment,attachmentPath,attachmentView,inputFile,
+module.exports = {MAX_FILE,imageInfo,readImage,upload,importFile,attachment,attachmentPath,attachmentView,inputFile,
   localImage,toolImage,eventView,resolveImage,saveReport,readReport};
