@@ -773,16 +773,25 @@ test('工具注册不依赖资料板，启动与纠偏共用多模态输入，�
     if (method==='turn/start') server('turn/started',{threadId:'a',turn:{id:'t'}});
     return {};
   };
-  await client.open({cwd:process.cwd(),executionTool:(name,args,turnId)=>({name,args,turnId})});
+  await client.open({cwd:process.cwd(),permission:'read-only',executionTool:(name,args,turnId)=>({name,args,turnId})});
   assert.deepEqual(calls[0].params.dynamicTools.map(t=>t.name),['summon_ask_parent','summon_workspace_status','summon_save_report']);
+  const report = calls[0].params.dynamicTools.find(t=>t.name==='summon_save_report');
+  assert.match(report.description,/HUD host.*outside the project.*read mode.*read-only sandbox.*path/i);
+  assert.doesNotMatch(report.description,/only if file delivery is allowed/i);
   const file={name:'图.png',mime:'image/png',size:20,isImage:true,path:'C:\\cache\\1.png'};
   const doc={name:'记录.txt',mime:'text/plain',size:42,isImage:false,path:'C:\\cache\\2.txt'};
   const execution={parentId:'p',parentTitle:'宿主标题',parentTitleSource:'antigravity',workMode:'read',effectiveWritePaths:[],activePeers:[]};
-  await client.turn('a','',{attachments:[file],execution});
+  await client.turn('a','',{attachments:[file],execution,permission:'read-only'});
   const {input,additionalContext}=calls.at(-1).params;
   assert.deepEqual(input,[{type:'localImage',path:file.path}]);
   assert.match(additionalContext['antigravity-summon:execution'].value,/宿主标题/);
-  assert.match(additionalContext['antigravity-summon:delivery'].value,/summon_save_report/);
+  assert.match(additionalContext['antigravity-summon:execution'].value,
+    /In read mode do not modify project files;.*still use summon_save_report.*outside the project/);
+  const delivery = additionalContext['antigravity-summon:delivery'].value;
+  assert.match(delivery,/2000.*3000.*must use summon_save_report.*one or more Markdown/);
+  assert.match(delivery,/only a concise summary.*saved paths/);
+  assert.match(delivery,/read-only sandbox.*do not prohibit summon_save_report/);
+  assert.doesNotMatch(delivery,/when file delivery is allowed|if writing files is prohibited/);
   await client.steer('a','t','',{attachments:[doc,file]});
   const mixed=calls.at(-1).params.input;
   assert.deepEqual(mixed[1],input[0]);

@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <img alt="Version 2.5.3" src="docs/badges/version.svg">
+  <img alt="Version 2.5.4" src="docs/badges/version.svg">
   <a href="LICENSE"><img alt="License MIT" src="docs/badges/license.svg"></a>
   <img alt="Node.js &gt;=22.13" src="docs/badges/node.svg">
   <img alt="Antigravity Plugin" src="docs/badges/platform.svg">
@@ -43,7 +43,7 @@ Antigravity の会話から解析・実装・リファクタリング・検証�
 
    > **ヒント**：ビルド済みホスト依存（`host/dist/`）を同梱しているため、**事前の `npm install` は不要**です。GitHub Release やソース ZIP を展開してルートで `npm run install:local` を実行しても同様に導入できます。
    >
-   > **旧バージョンからの更新**：**v2.1.2 / v2.2.0 / v2.3.x / v2.4.0 / v2.5.x** をお使いの場合は、**設定センター → 連携と情報 → バージョンと更新** からワンクリックで **v2.5.3** に差分更新できます。履歴・設定・共有資料は引き継がれます。**v2.1.1 以前**の場合は、実行中のタスクが終わってから Antigravity を終了し、最新ソースで `npm run install:local` を実行してください。
+   > **旧バージョンからの更新**：**v2.1.2 / v2.2.0 / v2.3.x / v2.4.0 / v2.5.x** をお使いの場合は、**設定センター → 連携と情報 → バージョンと更新** からワンクリックで **v2.5.4** に差分更新できます。履歴・設定・共有資料は引き継がれます。**v2.1.1 以前**の場合は、実行中のタスクが終わってから Antigravity を終了し、最新ソースで `npm run install:local` を実行してください。
 
 2. Antigravity を再起動し、会話右上の **+ → プラグイン → agy召唤符** から開きます（チャットで「agy召喚符を開いて」と伝えてリンクをクリックしても開けます）。
 
@@ -91,7 +91,10 @@ npm run uninstall:local
 
 ---
 
-## v2.5.3 / v2.5.x の主な新機能
+## v2.5.4 / v2.5.x の主な新機能
+
+- **長文の読み取り分析を確実にレポート保存（明確な指針＋自動アーカイブ保険）**：`summon_save_report` はプロジェクト外に保存するため読み取り専用タスクや `read-only` サンドボックスでも利用可能であることを明記し、長文がチャット欄にそのまま流れる問題を解消。12,000 文字以上の読み取り返信には自動アーカイブ保険も備えました。
+- **左上の戻るボタンを視認性アップ**：`#back` に背景・枠線・くっきりした矢印を与え、365px 幅の追従バー表示時でも「← 戻る」を維持、320px 極狭幅でも見つけやすい独立アイコンボタンに改善しました。
 
 - **Antigravity 親エージェントからの画像・ファイル直接添付**：`codex_dispatch`・`codex_steer`・`codex_reply`・`codex_review`（差し戻し時）にローカルパス指定の `attachments` を追加。ユーザーから受け取ったスクリーンショットや資料を文章で言い換えず原本のまま Codex へ渡せ、管理コピーが履歴に保存されるため右ペインでもサムネイルと Lightbox 拡大表示が使えます（認証情報やプラグイン内部ファイルは保護対象として拒否）。
 

@@ -33,6 +33,7 @@
         </symbol>
         <symbol id="icon-folder" viewBox="0 0 24 24"><path d="M3 7V5h6l2 3h9v11H3z" /></symbol>
         <symbol id="icon-go" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6" /></symbol>
+        <symbol id="icon-back" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7" /></symbol>
         <symbol id="icon-send" viewBox="0 0 24 24"><path d="m5 17 14-12m-10 0h10v10" /></symbol>
         <symbol id="icon-cross" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18" /></symbol>
         <symbol id="icon-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
@@ -174,7 +175,11 @@
         <!-- 两个滚动容器始终独立；返回目录不会重建搜索栏或重置列表位置。 -->
         <main id="stage">
           <nav class="crumb">
-            <button id="back" aria-label="返回会话目录" data-i18n-aria="stage.backAria"><span data-i18n="stage.back">返回目录</span></button><span id="crumb-text"></span>
+            <button id="back" aria-label="返回会话目录" data-i18n-aria="stage.backAria" data-i18n-title="stage.backAria">
+              <span class="back-full" data-i18n="stage.back">返回目录</span>
+              <span class="back-short" data-i18n="stage.backShort">返回</span>
+            </button>
+            <span id="crumb-text"></span>
             <button id="crumb-status" hidden>
               <span class="crumb-state"></span>
               <span class="crumb-runtime">

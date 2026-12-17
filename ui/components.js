@@ -398,6 +398,7 @@
       'error.noEvidence': '未找到该轮证据，记录可能缺失或损坏。',
 
       'stage.back': '返回目录',
+      'stage.backShort': '返回',
       'stage.backAria': '返回会话目录',
       'stage.workbench': '工作台',
       'stage.sessionDetail': '会话详情',
@@ -1110,6 +1111,7 @@
       'error.noEvidence': 'Evidence for this turn is missing or damaged.',
 
       'stage.back': 'History',
+      'stage.backShort': 'Back',
       'stage.backAria': 'Back to conversations',
       'stage.workbench': 'Workbench',
       'stage.sessionDetail': 'Conversation',
@@ -1822,6 +1824,7 @@
       'error.noEvidence': 'このターンの記録が見つからないか、破損しています。',
 
       'stage.back': '一覧へ',
+      'stage.backShort': '戻る',
       'stage.backAria': '会話一覧へ戻る',
       'stage.workbench': 'ワークベンチ',
       'stage.sessionDetail': '会話詳細',

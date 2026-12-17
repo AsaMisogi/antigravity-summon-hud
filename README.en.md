@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <img alt="Version 2.5.3" src="docs/badges/version.svg">
+  <img alt="Version 2.5.4" src="docs/badges/version.svg">
   <a href="LICENSE"><img alt="License MIT" src="docs/badges/license.svg"></a>
   <img alt="Node.js &gt;=22.13" src="docs/badges/node.svg">
   <img alt="Antigravity Plugin" src="docs/badges/platform.svg">
@@ -43,7 +43,7 @@ Dispatch analysis, coding, refactoring, and verification tasks straight from you
 
    > **Note**: Prebuilt host dependencies (`host/dist/`) are bundled in the repo — **no `npm install` needed**. You can also download a GitHub Release / source ZIP, extract it, and run `npm run install:local` from the extracted root.
    >
-   > **Upgrading**: From **v2.1.2 / v2.2.0 / v2.3.x / v2.4.0 / v2.5.x**, you can upgrade directly to **v2.5.3** with one click under **Settings → Collab & About → Version & Updates**. The incremental update keeps your task history, settings, and shared notes. On **v2.1.1 or earlier**, wait for active tasks to finish, quit Antigravity, and run `npm run install:local` from the latest source.
+   > **Upgrading**: From **v2.1.2 / v2.2.0 / v2.3.x / v2.4.0 / v2.5.x**, you can upgrade directly to **v2.5.4** with one click under **Settings → Collab & About → Version & Updates**. The incremental update keeps your task history, settings, and shared notes. On **v2.1.1 or earlier**, wait for active tasks to finish, quit Antigravity, and run `npm run install:local` from the latest source.
 
 2. Reopen Antigravity and open **+ → Plugins → agy召唤符** from the right side of any conversation (or simply say *"Open Summon HUD"* and click the returned sidecar link).
 
@@ -91,7 +91,10 @@ Uninstalling removes only the plugin runtime entrypoints and **preserves** all t
 
 ---
 
-## What's New in v2.5.3 / v2.5.x
+## What's New in v2.5.4 / v2.5.x
+
+- **Reliable long-report file delivery (clear guidance + auto-archive safety net)**: Clarified that `summon_save_report` writes outside the project and works even in `workMode: "read"` or `read-only` sandboxes, eliminating over-defensive chat dumps; added an automatic 12,000-char read-only fallback archiver that saves the full Markdown report and leaves a clean outline summary + report card in chat.
+- **Clearer top-left Back button**: Styled `#back` as a distinct bordered button with a bolder left arrow; standard 365px narrow panes keep compact `← Back` text alongside the sticky status pill, while ultra-narrow 320px panes use a prominent square icon button.
 
 - **Direct image & file forwarding from Antigravity**: `codex_dispatch`, `codex_steer`, `codex_reply`, and `codex_review` (on reject) now accept local file paths via `attachments`. When you share screenshots or files with Antigravity, it can forward the originals straight to Codex (`localImage` for images) with managed copies preserved in history and clickable thumbnails/Lightbox in the side pane, while blocking credentials and internal plugin files.
 

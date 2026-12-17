@@ -3567,7 +3567,7 @@
       button.disabled = false;
     }
   };
-  $('back').prepend(ico('go'));
+  $('back').prepend(ico('back'));
   $('back').onclick = () => {
     toggleDirectory(true);
     enter(document.querySelector('.directory'));

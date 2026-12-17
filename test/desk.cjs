@@ -503,7 +503,7 @@ test('完整证据链：实际设置与改派、命令全文引用、补丁状�
 
 test('累计 diff 以 200 KiB 为字节上限，空值覆盖；长回复保留空白并安全分页，跨轮读取不混用',async ctx => {
   const h = harness(ctx); await h.setup(1,'p');
-  const taskId = await h.dispatch('p','任务'); await pump();
+  const taskId = await h.dispatch('p','请将全文直接输出在聊天框'); await pump();
   const p = {taskId,includeDiff:true}, t = h.wire.turns[0], limit = 200*1024;
   const prefix = 'a😀'+'甲'.repeat(Math.floor((limit-6)/3));
   const huge = prefix + '😀尾巴', bytes = Buffer.byteLength(prefix);
@@ -963,7 +963,10 @@ test('首个任务可向空资料板发布；排队下游不抢名额，只摘�
   h.wire.event(first,{type:'delta',itemId:'late-command',kind:'tool',text:'命令结果不能作为最终回复'});
   h.wire.event(first,{type:'done',status:'completed'});
   await pump();
-  assert.equal((await h.call('listContext',{parentId:'p',key:'api',full:true}))[0].content,'结果'.repeat(6000));
+  const {finalMessage,reports} = await h.call('inspect',{taskId:root.id});
+  assert(finalMessage.startsWith('结果') && finalMessage.includes(reports[0].path));
+  assert.equal((await h.call('listContext',{parentId:'p',key:'api',full:true}))[0].content,finalMessage);
+  assert(h.wire.turns.at(-1).options.sharedContext.includes(finalMessage));
   assert.equal(h.wire.turns.at(-1).prompt,'使用接口');
   assert.equal((await h.get(downstream.id)).sharedContextEnabled,true);
   assert.equal(typeof h.wire.opened.at(-1).contextTool,'function');
@@ -2042,6 +2045,102 @@ test('报告由本轮工具绑定，正文不进事件或快照；文件去重�
   await h.call('reply',{taskId,text:'续聊'}); await pump();
   assert.deepEqual((await h.call('inspect',{taskId,turnNumber:1})).reports,[one,two]);
   assert.deepEqual((await h.call('inspect',{taskId})).reports,[]);
+});
+
+test('只读超长回复自动归档：合并末批增量、保留全文，摘要与逐轮证据、预览一致', async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  const {taskId} = await h.call('agentDispatch',{parentId:'p',title:'接口审计',requireReview:true,
+    prompt:'只读，不要修改项目文件。',workMode:'read',permission:'read-only'});
+  await pump();
+  const turn = h.wire.turns[0], fs = require('node:fs');
+  const first = '  # 接口审计\r\n\r\n主要发现：重复请求。\r\n\n## 证据\n```sh\n# 这不是章节\n```\n' + '原文'.repeat(25000);
+  const tail = '\n### 建议\n末批证据 😃  \r\n', full = first + tail;
+  h.wire.event(turn,{type:'item',kind:'message',itemId:'m',text:first});
+  h.wire.event(turn,{type:'delta',kind:'message',itemId:'m',text:tail});
+  h.wire.event(turn,{type:'done',status:'completed'});
+  const task = await h.get(taskId), [report] = task.reports;
+  assert.equal(task.status,'review_pending');
+  assert.equal(task.reports.length,1);
+  assert.equal(report.path,path.join(fs.realpathSync.native(h.dir),'reports',taskId,'turn-1','接口审计.md'));
+  assert.equal(fs.readFileSync(report.path,'utf8'),full);
+  assert.equal(report.size,Buffer.byteLength(full));
+  assert.deepEqual(task.events.filter(e=>e.kind==='report').map(e=>[e.reportId,e.turnNumber,e.text]),[[report.id,1,report.name]]);
+  const msg = task.events.find(e=>e.id==='m');
+  assert(msg.text.length < 2000 && msg.text.includes(report.path));
+  assert.match(msg.text,/主要发现.*报告提纲.*接口审计.*证据.*建议/s);
+  assert(msg.text.includes(String(full.length)) && msg.text.includes('自动归档'));
+  assert.doesNotMatch(JSON.stringify(task),/这不是章节|末批证据/);
+  assert.equal(task.summary,msg.text.replace(/\s+/g,' ').slice(0,140));
+  assert.equal(h.desk.store.finalMessage(taskId),msg.text);
+  assert.equal(h.desk.store.turnArtifact(taskId,1).finalMessageLength,msg.text.length);
+  await h.restart();
+  const a = await h.call('inspect',{taskId});
+  assert.deepEqual([a.reports,a.finalMessage,a.finalMessageEventId,a.nextMessageOffset],[[report],msg.text,'m',null]);
+  assert.equal((await h.call('readReport',{taskId,reportId:report.id})).content,full);
+});
+
+test('自动归档只看本轮：11999 不归档，12000 归档；已有报告、写任务、失败和显式禁令保留原回复', async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  await h.call('settings',{permission:'workspace-write'});
+  const {taskId} = await h.call('dispatch',{parentId:'p',workMode:'read',prompt:'禁止保存报告'});
+  const full = '字'.repeat(12000);
+  async function finish(text, {status='completed',manual=false,archive=false} = {}) {
+    await pump();
+    const turn = h.wire.turns.at(-1);
+    if (manual) h.wire.opened.at(-1).executionTool('summon_save_report',{title:'手动报告',content:'详细证据'});
+    h.wire.event(turn,{type:'delta',kind:'message',itemId:'m',text});
+    h.wire.event(turn,{type:'done',status});
+    const a = await h.call('inspect',{taskId});
+    assert.equal(a.reports.length,archive || manual ? 1 : 0,turn.prompt);
+    if (archive) {
+      assert(a.finalMessage.includes(a.reports[0].path));
+      assert.equal((await h.call('readReport',{taskId,reportId:a.reports[0].id})).content,text);
+    } else assert.equal(a.finalMessage,text,turn.prompt);
+  }
+  await finish(full);
+  for (const [text,opts] of [
+    ['禁止生成文件'],['不要调用 `summon_save_report`'],['全文直接输出在聊天框'],['请在回复中贴出全文'],
+    ['Do not save a report.'],['Give the full report directly in chat.'],['ファイルを作成しないでください。'],
+    ['写代码',{workMode:'write'}],['未完成',{status:'failed'}],['简答',{short:true}],
+    ['主动保存',{manual:true}],['只读分析，不要修改文件。不要把全文贴进聊天框，只在聊天中给摘要。',{archive:true}],
+  ]) {
+    await h.call('reply',{taskId,text,workMode:opts?.workMode || 'read'});
+    await finish(opts?.short ? full.slice(1) : full,opts);
+  }
+  const t = await h.get(taskId);
+  assert.equal(t.reports.length,2);
+  assert.equal(t.events.filter(e=>e.kind==='report').length,2);
+  assert.equal(t.reports[1].turnNumber,t.turnNumber);
+});
+
+test('自动归档失败保留全文；数据库回滚后重试只交付一份报告', async ctx => {
+  const h = harness(ctx); await h.setup(1,'p');
+  const taskId = await h.dispatch('p','分析'); await pump();
+  const fs = require('node:fs'), text = '内容'.repeat(6500);
+  ctx.mock.method(console,'error',()=>{});
+  const save = ctx.mock.method(require('../src/media.cjs'),'saveReport',()=>{throw Error('不可写');});
+  function complete() {
+    const turn = h.wire.turns.at(-1);
+    h.wire.event(turn,{type:'delta',kind:'message',itemId:'m',text});
+    h.wire.event(turn,{type:'done',status:'completed'});
+  }
+  complete();
+  assert.equal(save.mock.callCount(),1);
+  save.mock.restore();
+  const a = await h.call('inspect',{taskId});
+  assert.deepEqual([a.status,a.reports,a.finalMessage],['completed',[],text]);
+  await h.call('reply',{taskId,text:'再分析'}); await pump();
+  const fault = ctx.mock.method(h.desk.store,'task',()=>{throw Error('模拟 SQLite 故障');});
+  ctx.mock.timers.enable({apis:['setTimeout']});
+  complete();
+  fault.mock.restore();
+  assert.equal((await h.get(taskId)).status,'running');
+  ctx.mock.timers.tick(2000); await pump();
+  const b = await h.call('inspect',{taskId});
+  assert.equal(b.status,'completed');
+  assert.equal(b.reports.length,1);
+  assert.deepEqual(fs.readdirSync(path.dirname(b.reports[0].path)),['分析.md']);
+  assert.equal(fs.readFileSync(b.reports[0].path,'utf8'),text);
 });
 
 test('附件与事件原子提交：重启不丢排队附件，只清理未用草稿，纠偏和续聊可单独发文件',async ctx=>{

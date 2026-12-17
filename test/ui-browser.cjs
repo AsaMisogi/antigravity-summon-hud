@@ -2898,5 +2898,78 @@ test('v2.5 阅读、协作、媒体和附件', { ...browserOptions, timeout: 900
     assert.equal(await $('.crumb-usage .tokens').innerText(), '108k');
     assert(await crumb.evaluate(n => n.scrollWidth <= n.clientWidth + 1));
   });
+  await t.test('v2.5.4 吸顶导航：三语返回键、键盘焦点与操作区在深浅主题下保持可用', async () => {
+    const back = $('#back'), crumb = $('#crumb-status');
+    await page.emulateMedia({reducedMotion:'reduce'});
+    await push(() => {
+      fixture.uiPrefs.fontScale = 'md';
+      const task = fixture.tasks[1];
+      const report = {id:'doc',title:'侧栏布局检查',name:'侧栏布局检查.md',size:48320,path:'E:/reports/侧栏布局检查.md'};
+      Object.assign(task, {status:'completed',waitingReason:null,actualEffort:'medium',reports:[report], events:[
+        ...task.events.slice(0,3),
+        {id:'followup',kind:'user',title:'继续任务',text:'请整理检查结果，把完整记录保存为报告。'},
+        {id:'result',kind:'message',title:'Codex',text:'已核对四种窗口宽度。\n\n**检查结果**\n\n- 窄屏可从会话返回目录。\n- 分栏时目录与详情并排显示。\n- 完整模型名可在状态栏悬停查看。'},
+        {id:'report',kind:'report',reportId:report.id,title:report.title,text:report.name},
+      ]});
+      tick();
+    });
+    await page.mouse.move(0,0);
+    for (const [locale,short,full] of [['en','Back','History'],['ja','戻る','一覧へ'],['zh-CN','返回','返回目录']]) {
+      await page.evaluate(lang => { fixture.uiPrefs.locale = lang; tick(); },locale);
+      for (const width of [1120,780,320,365]) {
+        await page.setViewportSize({width,height:780});
+        await $('#content').evaluate(n => { n.scrollTop = n.scrollHeight; });
+        await crumb.waitFor();
+        for (const theme of ['light','dark']) {
+          await page.emulateMedia({colorScheme:theme});
+          await $('html[data-color-scheme="'+theme+'"]').waitFor();
+          const name = 'back-' + width + '-' + locale.split('-')[0] + '-' + theme;
+          assert.equal(await back.isVisible(),width < 780,name);
+          assert.equal(await $('#task-actions button:visible').count(),3);
+          assert(await $('.crumb').evaluate(n => {
+            const buttons = [...n.querySelectorAll('button')].filter(b => b.checkVisibility());
+            const box = n.getBoundingClientRect(), center = box.top + box.height / 2;
+            let edge = box.left;
+            return n.scrollWidth <= n.clientWidth + 1 && buttons.every(b => {
+              const r = b.getBoundingClientRect(), left = edge;
+              edge = r.right;
+              return r.left >= left && r.right <= box.right + 1 && b.scrollWidth <= b.clientWidth + 1 &&
+                Math.abs(r.top + r.height / 2 - center) <= 1;
+            });
+          }),name + ' 导航栏按钮对齐、无重叠或溢出');
+          if (width < 780) {
+            assert.equal((await back.innerText()).trim(),width === 320 ? '' : short,name);
+            assert.equal(await back.getAttribute('title'),await back.getAttribute('aria-label'));
+            const size = await back.boundingBox();
+            assert(size.width >= 34 && size.height >= 32,name);
+            assert(await back.evaluate(n => getComputedStyle(n).backgroundColor !== 'rgba(0, 0, 0, 0)' &&
+              n.querySelector('svg').getBoundingClientRect().width >= 16));
+            const checks = await measureContrast(page, [['文字和箭头','#back'],['边框','#back','borderTopColor',null,true]]);
+            for (const c of checks) assert(c.ratio >= c.threshold,name + c.label + ' ' + c.ratio);
+            if (locale === 'zh-CN' && theme === 'dark')
+              t.diagnostic(name + ' ' + size.width + '×' + size.height + 'px，文字/边框对比度 ' + checks.map(c=>c.ratio.toFixed(2)).join(' / '));
+          }
+          if (width === 365 || ['back-320-en-light','back-780-ja-dark','back-1120-en-light'].includes(name))
+            await shot(name,'v254');
+        }
+        if (width < 780) {
+          await crumb.click();
+          await crumb.waitFor({state:'hidden'});
+          await page.mouse.move(0,0);
+          assert.equal((await back.innerText()).trim(),full);
+          if (width === 365 && locale === 'zh-CN') await shot('back-365-zh-dark-top','v254');
+        }
+      }
+    }
+    await $('#bottom').click();
+    await crumb.waitFor();
+    await crumb.focus();
+    await page.keyboard.press('Shift+Tab');
+    const [focus] = await measureContrast(page,[['焦点','#back','outlineColor',null,true]]);
+    assert(focus.ratio >= focus.threshold);
+    await page.keyboard.press('Enter');
+    await $('.directory').waitFor();
+    assert(await row('b').evaluate(n => n === document.activeElement));
+  });
   assert.deepEqual(errors,[]);
 });

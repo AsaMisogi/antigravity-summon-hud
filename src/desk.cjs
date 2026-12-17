@@ -80,6 +80,32 @@ function options(input, base) {
   return out;
 }
 const line = (kind, title, text, at = Date.now()) => ({ id: randomUUID(), kind, title, text, time: at });
+const reportEntry = r => ({...line('report',r.title,r.name,r.createdAt),reportId:r.id,turnNumber:r.turnNumber});
+
+// 「只读」「不要修改项目文件」不是拒绝交付报告。只匹配针对报告、生成文件或聊天全文的指示。
+function declinesReport(prompt = '') {
+  const text = prompt.replace(/[`*]/g,'').toLowerCase();
+  const compact = text.replace(/\s+/g,'');
+  const ban = /(?:禁止|严禁|不要|不得|不许|不准|不允许|不用|无需|不必|不可|别|勿|不)(?:再|自动)?/;
+  if (compact.split(ban).slice(1).some(s =>
+    /^(?:(?:调用|使用|用)?summon_save_report|落盘)/.test(s) ||
+    /^(?:保存|生成|创建|新建|输出|写入|写|导出|归档|另存)(?:任何|新的?)?(?:分析|审计|调研|markdown|md)?(?:报告|文档|文件)/.test(s)
+  )) return true;
+  if (/\bno (?:reports?|files?)\b/.test(text) || text.split(/\b(?:do not|don't|never|no)\s+/).slice(1).some(s =>
+    /^(?:(?:use|call)\s+)?summon_save_report\b/.test(s) ||
+    /^(?:save|create|generate|write|export|archive)\s+(?:(?:a|any|the|new|markdown|report)\s+)*(?:reports?|files?|documents?)\b/.test(s)
+  )) return true;
+  if (/(?:レポート|ファイル|summon_save_report)(?:を|は)?(?:保存|作成|生成|使用|使わ|呼び出さ)(?:し)?(?:ない|ず|禁止)/.test(compact)) return true;
+
+  // 区分「在聊天框贴全文」和「不要在聊天框贴全文」。
+  return text.split(/[，,。.；;！？!?\n]/).some(part => {
+    if (ban.test(part) || /\b(?:not|don't|never)\b|しない/.test(part)) return false;
+    const chat = /聊天|(?:对话|会话|回复|消息)(?:框|中|里|窗口|内)|\bchat\b|チャット/;
+    const full = /全文|完整(?:内容|报告|正文)|全部内容|\b(?:full|entire) (?:text|report|response|answer)\b/;
+    const chatOnly = /只在(?:聊天|对话|会话)|\bchat only\b/.test(part) && !/摘要|简述|要点|结论|路径|summary/.test(part);
+    return chat.test(part) && (full.test(part) || chatOnly);
+  });
+}
 // 旧库只有 title/hasTitle；按原义解释，不需要打开数据库就重写历史。
 const parentView = p => ({id:p.id,title:p.title,hasTitle:Boolean(p.hasTitle),cwd:p.cwd || '',
   workspacePaths:p.workspacePaths || [],createdAt:p.createdAt,url:p.url ?? null,
@@ -150,6 +176,32 @@ function page(text, offset = 0, limit = 18000) {
   let end = Math.min(text.length,offset + Math.min(limit,64000));
   if (splits(end)) end += end === offset+1 ? 1 : -1;
   return {text:text.slice(offset,end),offset,next:end < text.length ? end : null};
+}
+
+// 仅摘录，不改写原文。跳过围栏代码（其中的 # 常是注释）和表格，限制提纲与导语的总量。
+function reportPreview(text, file) {
+  const headings = [];
+  let intro = '', fence = '';
+  for (const raw of text.split(/\r?\n/)) {
+    const row = raw.trim();
+    if (fence) {
+      if (row.startsWith(fence) && /^(`+|~+)$/.test(row)) fence = '';
+      continue;
+    }
+    fence = /^(?:`{3,}|~{3,})/.exec(row)?.[0] || '';
+    if (fence || !row || row.startsWith('|')) continue;
+    const title = /^#{1,3}\s+(.+)/.exec(row)?.[1];
+    if (title) {
+      if (headings.length < 8) headings.push('- ' + page(title,0,72).text + (title.length > 72 ? '…' : ''));
+    } else if (intro.length < 900) {
+      intro += (intro ? ' ' : '') + row;
+    }
+    if (headings.length === 8 && intro.length >= 900) break;
+  }
+  const lead = page(intro,0,900).text.trimEnd() + (intro.length > 900 ? '…' : '');
+  const outline = headings.length && '**报告提纲**\n\n' + headings.join('\n');
+  const note = `> 完整报告共 ${text.length} 字符，已自动归档为 Markdown 文档：\`${file}\`。可在报告卡片中阅读全文或复制路径。`;
+  return [lead,outline,note].filter(Boolean).join('\n\n');
 }
 
 // 按文件段筛选，而不是在补丁正文中做子串搜索。重命名的旧、新路径都可命中。
@@ -592,8 +644,7 @@ class Desk extends EventEmitter {
     if (tool !== 'summon_save_report') fail('未知执行工具。');
     const report = media.saveReport(this.store.dir,t.id,t.turnNumber,args);
     try {
-      this.save(t,[{...line('report',report.title,report.name,report.createdAt),reportId:report.id}],
-        {reports:[...t.reports,report]});
+      this.save(t,[reportEntry(report)],{reports:[...t.reports,report]});
     } catch (err) {
       if (!t.reports.includes(report)) fs.rmSync(report.path,{force:true});
       throw err;
@@ -849,8 +900,8 @@ class Desk extends EventEmitter {
       const scope = effectiveScope(t);
       if (this.blockers(t,scope).waitingReason) continue;
       const frozen = scopeFields(t,scope);
-      const runId = {turnId:null,workspace:normalizeWritePaths(['.'],t.cwd)[0],...frozen};
-      const prompt = t.nextText;
+      // 启动落库会清空 nextText；归档只看实际发给本轮的指令，不沿用首轮 t.prompt。
+      const runId = {turnId:null,workspace:normalizeWritePaths(['.'],t.cwd)[0],...frozen,prompt:t.nextText};
       let sharedContext,attachments;
       try {
         sharedContext = this.collaborationText(t);
@@ -868,7 +919,7 @@ class Desk extends EventEmitter {
           this.runs.set(t.id,runId);
           this.busy.add(t.id);
         },undefined,next => this.updateArtifact(next));
-      this.run(t,runId,prompt,sharedContext,attachments).catch(err => {
+      this.run(t,runId,sharedContext,attachments).catch(err => {
         if (!this.closing && this.runs.get(t.id) === runId)
           this.finishFromCodex(t,t.stopRequested ? 'cancelled' : 'failed',String(err.message || err));
       });
@@ -877,7 +928,7 @@ class Desk extends EventEmitter {
   cancelDependent(t,dep) {
     this.finish(t,'cancelled',`前置任务「${dep.title}」未成功（${dep.status}），已取消依赖任务。`);
   }
-  async run(t, runId, prompt, sharedContext,attachments) {
+  async run(t, runId, sharedContext,attachments) {
     const current = () => !this.closing && this.runs.get(t.id) === runId;
     await this.codex.connect();
     if (!current()) return;
@@ -916,7 +967,7 @@ class Desk extends EventEmitter {
       return;
     }
     runId.turnRequested = true;
-    const { turnId } = await this.codex.turn(t.threadId, prompt, {
+    const { turnId } = await this.codex.turn(t.threadId, runId.prompt, {
       model: t.model || undefined,
       effort: t.effort || undefined,
       // 恢复线程可能沿用上轮加速状态；仅在明确清除加速时补发一次标准档。
@@ -990,6 +1041,16 @@ class Desk extends EventEmitter {
     if (next.publishStatus.ok) next.publishStatus.turnNumber = next.turnNumber;
     else this.store.putEvent(next.id,{...line('progress','自动发布未完成',next.publishStatus.error),turnNumber:next.turnNumber});
   }
+  autoReport(t, text) {
+    if (text.length < 12000 || t.workMode !== 'read' || t.reports.some(r => r.turnNumber === t.turnNumber) ||
+        declinesReport(this.runs.get(t.id).prompt)) return;
+    try {
+      return media.saveReport(this.store.dir,t.id,t.turnNumber,{title:t.title || '分析报告',content:text});
+    } catch (err) {
+      // 超出报告大小上限或目录不可写时，仍按原样交付最终回复。
+      console.error('自动归档失败，保留完整回复：',err.message);
+    }
+  }
   finish(t, status, msg, at = Date.now()) {
     const lines = this.buffered(t);
     if (msg) lines.push(line(status === 'failed' ? 'error' : 'progress', status === 'failed' ? '执行失败' : '任务状态',msg,at));
@@ -998,23 +1059,42 @@ class Desk extends EventEmitter {
     const patch = {status:pending ? 'review_pending' : status,questions:[],stopRequested:false,finishedAt:at,
       reviewStatus:pending ? 'pending' : 'none',completedOnce:delivered,deliverableTurn:delivered ? t.turnNumber : null,
       lastEventAt:Math.max(at,this.streams.get(t.id)?.lastEventAt ?? 0)};
-    // 结束和停表发生在 Codex 完成时，而非主脑批准时。只有提交成功后才释放名额和写锁。
-    this.save(t,lines,patch,() => {
-      this.clearBuffer(t);
-      this.pendingFinishes.delete(t.id);
-      this.runs.delete(t.id);
-      this.busy.delete(t.id);
-    },undefined,next => {
+    let archived;
+    const finishEvents = next => {
       // 排队中直接取消/被权限拦截不产生轮次，更不能覆盖上一轮证据。
       if (ACTIVE.has(t.status)) this.updateArtifact(next,a => {
-        const final = this.store.finalMessageInfo(t.id);
+        // 待最后一批增量入库后取本轮原文，不能用已截短的 finalMessage() 归档。
+        const final = this.store.finalMessageInfo(t.id,t.turnNumber);
+        if (status === 'completed' && final) archived = this.autoReport(next,final.text);
+        if (archived) {
+          const message = this.store.event(t.id,final.eventId);
+          message.text = reportPreview(final.text,archived.path);
+          this.store.putEvent(t.id,message);
+          this.store.putEvent(t.id,reportEntry(archived));
+          next.reports = [...next.reports,archived];
+          setSummary(next,message);
+          final.text = message.text;
+        }
         a.finishedAt = at;
         a.durationMs = t.turnStartedAt == null ? null : Math.max(0,at-t.turnStartedAt);
         a.finalMessageEventId = final?.eventId ?? null;
         a.finalMessageLength = final?.text.length ?? 0;
       });
       if (delivered) this.autoPublish(next);
-    });
+    };
+    // 结束和停表发生在 Codex 完成时，而非主脑批准时。只有提交成功后才释放名额和写锁。
+    try {
+      this.save(t,lines,patch,() => {
+        this.clearBuffer(t);
+        this.pendingFinishes.delete(t.id);
+        this.runs.delete(t.id);
+        this.busy.delete(t.id);
+      },undefined,finishEvents);
+    } catch (err) {
+      // 数据库回滚后由 pendingFinishes 重新交付，不留下重复文档。
+      if (archived && !t.reports.includes(archived)) fs.rmSync(archived.path,{force:true});
+      throw err;
+    }
     this.schedule();
   }
   // 完成通知不会重发；写盘失败就保留结果，重试成功后再释放名额。

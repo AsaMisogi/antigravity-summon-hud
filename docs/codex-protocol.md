@@ -123,7 +123,11 @@
 
 ### 报告只存一份正文
 
-`additionalContext["antigravity-summon:delivery"]` 引导短分析直接回复；长篇、多章节或代码证据较多的分析在允许写文件时调用 `summon_save_report({title,filename?,content})`，最终回复给出摘要、建议和路径。用户禁止写文件或指定仓库输出路径时遵从用户要求。工具绑定当前任务与轮次，在 `<home>/reports/<taskId>/turn-<n>/` 独占创建 Markdown，重名追加序号，正文按 UTF-8 最多 2 MiB。
+`additionalContext["antigravity-summon:delivery"]` 约定：简短答复（几段、约 2000 字符以内）直接回复。长篇分析、调研、审计、方案和只读汇报（预计超过约 3000 字符，或包含多章节、大表格、大量逐项证据）必须用 `summon_save_report({title,filename?,content})` 保存全文，可按主题拆成多份 Markdown。聊天只列核心结论、关键发现或建议和各份报告路径。
+
+报告由 HUD 宿主写入项目外的 `<home>/reports/<taskId>/turn-<n>/`，不修改工作区。**「不要修改项目文件」、`workMode:"read"` 和 `permission:"read-only"` 都不限制报告工具。** 每次调用独占创建一个文件，重名追加序号，正文按 UTF-8 最多 2 MiB。用户指定了授权范围内的仓库输出路径时改用该路径；明确禁用 `summon_save_report` 或要求全文直接发到聊天时才在聊天交付全文。
+
+旧线程可能没有报告工具。成功结束时（含待验收），仅当本轮为读模式、尚无本轮报告、最终回复达到 12,000 个 UTF-16 码元且本轮输入未明确禁止保存报告、生成文件或要求聊天全文时，调度器自动归档原文。原消息改为带导语、章节提纲（如有）、长度和路径的摘要，`codex_inspect` 的 `finalMessage` 和分页长度也以此为准。归档失败（如超出 2 MiB）则保留原回复。
 
 任务视图、状态和等待的 `reports` 为跨轮元数据数组，`inspect` 只列所查轮。每项 `{id,name,title,path,size,turnNumber,createdAt}`，大小为字节，时间为毫秒时间戳。时间线以 `{kind:"report",reportId,title,text}` 引用，`text` 为文件名。正文仅按 ID 获取。
 

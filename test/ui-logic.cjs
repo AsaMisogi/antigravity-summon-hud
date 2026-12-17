@@ -360,7 +360,9 @@ test('图片从步骤中独立出来：按连续事件合并，保留各自归�
 test('面板新增词条：三语的插值参数、设置和静态无障碍文案均可解析', () => {
   const html = require('node:fs').readFileSync(require.resolve('../ui/index.html'), 'utf8');
   const params = value => [...value.matchAll(/\{(\w+)\}/g)].map(m => m[1]).sort();
+  const backLabels = {'zh-CN':['返回目录','返回'],en:['History','Back'],ja:['一覧へ','戻る']};
   for (const [locale, dict] of Object.entries(i18n.messages)) {
+    assert.deepEqual([dict['stage.back'],dict['stage.backShort']],backLabels[locale]);
     for (const [, key] of html.matchAll(/data-i18n(?:-[a-z]+)?="([^"]+)"/g))
       assert.ok(dict[key], locale + ': ' + key);
     // 动态轨道和用量提示没有 data-i18n 标记，无上限时也不应留下分母或百分比。

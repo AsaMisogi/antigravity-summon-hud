@@ -621,7 +621,7 @@ dialog[open],
   min-height: 37px;
   background: none;
 }
-/* 目录、工具、运行信息与返回导航共享同一条 13px 线性折角。 */
+/* 目录、工具和运行信息共享同一条 13px 线性折角。 */
 .ico.chevron {
   width: 13px;
   height: 13px;
@@ -632,9 +632,6 @@ dialog[open],
 [aria-expanded='true'] > .chevron,
 details[open] > summary > .chevron {
   transform: rotate(90deg);
-}
-#back .chevron {
-  transform: rotate(180deg);
 }
 .project > .branch-line .ico:nth-child(2) {
   color: var(--hud-accent-text);
@@ -850,7 +847,28 @@ details[open] > summary > .chevron {
 }
 .crumb #back {
   display: none;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 34px;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--hud-control-border);
+  border-radius: 8px;
+  background: var(--hud-input-bg);
+  color: var(--hud-text);
+  font-weight: 600;
 }
+#back .ico { stroke-width: 2.25; }
+#back .back-short { display: none; }
+#back:is(:hover, :focus-visible) {
+  background: var(--hud-selected-bg);
+  border-color: var(--hud-accent-text);
+  color: var(--hud-accent-text);
+}
+#back:active { background: color-mix(in srgb, var(--hud-accent) 25%, transparent); }
+#back:focus-visible { outline-offset: 2px; }
 #task-actions button:last-child {
   background: var(--hud-selected-bg);
   color: var(--hud-accent-text);
@@ -1580,12 +1598,21 @@ details[open] > summary > .chevron {
 /* 分栏后看详情区的实际可用宽度，而非窗口宽度。窄栏的完整读数仍可悬停或读屏。 */
 @container (max-width: max(640px, 44rem)) {
   .crumb:has(#crumb-status:not([hidden])) #crumb-text,
-  .crumb:has(#crumb-status:not([hidden])) #back span { display: none; }
-  .crumb:has(#crumb-status:not([hidden])) #task-actions button { font-size: 0; padding: 6px; }
+  .crumb:has(#crumb-status:not([hidden])) #back .back-full { display: none; }
+  .crumb:has(#crumb-status:not([hidden])) #back .back-short { display: inline; }
+  .crumb:has(#crumb-status:not([hidden])) #task-actions button { font-size: 0; min-height: 32px; padding: 6px; }
   .crumb:has(#crumb-status:not([hidden])) #task-actions button .ico { display: block; }
+  .crumb #crumb-status { min-height: 32px; }
+}
+/* 侧栏两边各留 10px：窗口宽 350px 及以下、且状态吸顶时才只显示箭头。 */
+@container (max-width: 330px) {
+  .crumb:has(#crumb-status:not([hidden])) #back .back-short { display: none; }
 }
 @container (max-width: max(390px, 28rem)) {
   .crumb #crumb-status { gap: 4px; padding-inline: 6px; }
+  .crumb-runtime > span::before { margin-right: 3px; }
+  /* 用量环本身已能分隔读数，窄栏把圆点的空间让给模型名。 */
+  .crumb-usage:has(.usage-ring)::before { content: none; }
   .crumb-usage .token-limit { display: none; }
   .crumb-effort:lang(en) { display: none; }
 }
@@ -2529,17 +2556,12 @@ dialog::backdrop {
   .directory {
     padding-inline: 10px;
   }
-  .crumb #back {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-  }
+  .crumb #back { display: inline-flex; }
   .crumb > span {
     display: none;
   }
   .crumb { align-items: flex-start; gap: 4px; min-height: 38px; padding-block: 4px; }
   #task-actions { flex: 0 1 auto; flex-wrap: wrap; justify-content: flex-end; }
-  #back { flex: none; }
   #stage { --hud-composer-gap: 5px; padding: 0 10px max(6px, env(safe-area-inset-bottom)); }
   .crumb button {
     padding-inline: 4px;
