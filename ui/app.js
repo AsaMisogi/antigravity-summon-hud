@@ -73,33 +73,64 @@
   }
   // 只把本轮运行/等待时上报的数字称作实时窗口。续聊排队时后端尚未递增轮号。
   const currentUsage = (t) => ui.isLiveTask(t) && t.context?.turnNumber === t.turnNumber;
-  const compactTokens = (v) => v >= 1000 ? num(Math.round(v / 100) / 10) + 'k' : num(v);
-  const percent = ({ used, limit }) => Math.floor(100 * used / limit) + '%';
-  function paintUsage(node, t, detail = false) {
+  // 十万以上取整到千，精确值保留在悬停提示和读屏名称里。
+  const compactTokens = (v) => v < 1000 ? num(v) :
+    num(v >= 100000 ? Math.round(v / 1000) : Math.round(v / 100) / 10) + 'k';
+  function usageRing(ratio) {
+    const ring = $('usage-ring').content.firstElementChild.cloneNode(true);
+    const arc = ring.querySelector('.usage-arc');
+    // 圆头在零长度时仍会画出一个点。真零只留底环；超过上限最多画一圈。
+    if (ratio > 0) arc.setAttribute('stroke-dasharray', Math.min(100, ratio * 100) + ' 100');
+    else arc.remove();
+    return ring;
+  }
+  function paintUsage(node, t, place = 'task') {
     const { used, limit } = t.context || {};
-    node.hidden = !Number.isFinite(used) || (!detail && !prefs.showTaskContext);
-    if (node.hidden) return;
-    const stale = !currentUsage(t);
+    node.hidden = !Number.isFinite(used) || (place === 'task' && !prefs.showTaskContext);
+    if (node.hidden) {
+      // 吸顶按钮跨任务复用，新任务尚未上报时不能留下上一任务的用量。
+      if (place === 'crumb' && node.dataset.key) {
+        node.replaceChildren();
+        delete node.dataset.key;
+        delete node.dataset.level;
+      }
+      return;
+    }
+    const stale = !currentUsage(t), detail = place === 'detail';
     const key = JSON.stringify([used, limit, stale, i18n.getLocale()]);
     if (node.dataset.key === key) return;
     node.dataset.key = key;
-    const exact = limit > 0 ? tr('stage.contextUsage', { used: num(used), limit: num(limit) }) :
-      tr('stage.used', { used: num(used) });
-    node.title = (stale ? tr('stage.previous') + ' · ' : '') + exact;
-    node.setAttribute('aria-label', node.title);
+    const bounded = Number.isFinite(limit) && limit > 0;
+    const ratio = bounded ? used / limit : 0;
+    // 吸顶栏的整颗按钮共用完整提示，子元素不能盖掉模型、推理强度或回顶操作。
+    if (place !== 'crumb') {
+      const exact = bounded ? tr('stage.contextUsage', { used: num(used), limit: num(limit) }) :
+        tr('stage.used', { used: num(used) });
+      node.title = (stale ? tr('stage.previous') + ' · ' : '') + exact;
+      node.setAttribute('aria-label', node.title);
+    }
     node.replaceChildren();
     if (detail) node.append(el('span', '', tr('stage.context')));
-    if (detail || !(limit > 0)) node.append(el('span', 'tokens',
-      compactTokens(used) + (limit > 0 ? ' / ' + compactTokens(limit) : '')));
-    node.dataset.level = limit > 0 && used >= limit * .9 ? 'high' : limit > 0 && used >= limit * .75 ? 'warn' : '';
-    if (limit > 0) {
-      const meter = el('progress');
-      meter.max = limit;
-      meter.value = used;
-      meter.setAttribute('aria-label', node.title);
-      node.append(meter, el('b', '', percent(t.context)));
-    }
+    node.dataset.level = ratio >= .9 ? 'high' : ratio >= .75 ? 'warn' : '';
+    if (bounded) node.append(usageRing(ratio));
+    const tokens = el('span', 'tokens', compactTokens(used));
+    if (bounded && place !== 'task')
+      tokens.append(el('span', 'token-limit', (detail ? ' / ' : '/') + compactTokens(limit)));
+    node.append(tokens);
+    // 只有带「上下文」明示的详情行才写百分比，不与任务状态并列。
+    if (detail && bounded) node.append(el('b', '', Math.floor(100 * used / limit) + '%'));
     if (detail && stale) node.append(el('span', 'previous', tr('stage.previous')));
+  }
+  function paintCrumb(t, st, detailUsage) {
+    const crumb = $('crumb-status'), status = statusLabel(st);
+    const { model, effort } = runtime(t), strength = effortName(effort);
+    put(crumb.querySelector('.crumb-state'), status);
+    put(crumb.querySelector('.crumb-model'), model);
+    put(crumb.querySelector('.crumb-effort'), strength);
+    paintUsage(crumb.querySelector('.crumb-usage'), t, 'crumb');
+    crumb.title = [tr('nav.top'), status, model, tr('settings.effort') + ' ' + strength,
+      !detailUsage.hidden && detailUsage.title].filter(Boolean).join(' · ');
+    crumb.setAttribute('aria-label', crumb.title);
   }
   function scopeLabel(t) {
     if (t.workMode === 'read' && t.scopeMode === 'none')
@@ -743,7 +774,7 @@
                 const refs = b.refs = { name: el('strong'), tag: el('span'), summary: el('small', 'task-row-summary'),
                   time: el('time'), model: el('span', 'task-model'), quiet: el('span', 'task-quiet'),
                   usage: el('span', 'usage task-usage') };
-                // 数字和时间作为一个整体折行，不让百分比被挤掉或时间单独掉到下一行。
+                // 上下文用量和耗时作为一个整体折行，不让时间单独掉到下一行。
                 const readings = el('span', 'task-readings');
                 readings.append(refs.usage, refs.time);
                 footer.append(refs.model, readings);
@@ -1896,8 +1927,13 @@
       const result = el('div', 'result-preview');
       result.id = 'result';
       result.append(el('h2', '', tr('stage.taskSummary')), el('p'));
+      // 轨道和列表并排叠放，不把提示当作事件参与分页、节点调和或末项追随。
+      const track = el('div', 'timeline-track'), rail = el('div', 'timeline-rail');
+      rail.title = tr('nav.scrollRail');
+      rail.setAttribute('aria-hidden', 'true');
       const list = el('ol', 'timeline');
       list.id = 'timeline';
+      track.append(rail, list);
       const empty = el('div', 'aside-msg');
       empty.id = 'event-empty';
       empty.append(el('p'), skeleton('stage.loadingTimeline', 2));
@@ -1906,7 +1942,7 @@
       indicator.id = 'work-status';
       indicator.setAttribute('role', 'status');
       indicator.append(el('i'), el('span'));
-      inner.append(head, section(tr('stage.timeline')), list, empty, indicator);
+      inner.append(head, section(tr('stage.timeline')), track, empty, indicator);
       readingObserver.observe(inner);
       c.replaceChildren(inner);
       const stop = btn(tr('stage.stop'), 'danger', () => askCancel(taskIndex.get(taskId)));
@@ -1943,7 +1979,9 @@
     paintTaskInfo(head, t);
     head.querySelector('.evidence').paint(t);
     // 窗口、累计计费量、持久目标预算是三个独立读数；后两者不参与窗口预警。
-    paintUsage(head.querySelector('.detail-usage'), t, true);
+    const detailUsage = head.querySelector('.detail-usage');
+    paintUsage(detailUsage, t, 'detail');
+    paintCrumb(t, st, detailUsage);
     const context = head.querySelector('.context'), total = t.context?.total;
     const ctxKey = JSON.stringify([t.cwd, total]);
     if (context.dataset.key !== ctxKey) {
@@ -1953,10 +1991,6 @@
       if (t.cwd) context.append(el('code', 'workdir', t.cwd));
       if (Number.isFinite(total)) context.append(el('span', '', tr('stage.total', { total: num(total) })));
     }
-    const crumb = $('crumb-status'), usage = t.context;
-    put(crumb, [statusLabel(st), usage?.limit > 0 && Number.isFinite(usage.used) ? percent(usage) : ''].filter(Boolean).join(' · '));
-    crumb.title = [tr('nav.top'), head.querySelector('.detail-usage:not([hidden])')?.title].filter(Boolean).join(' · ');
-    crumb.setAttribute('aria-label', crumb.textContent + ' · ' + crumb.title);
     // 只从当前轮兜底取回复，避免上轮成功内容混进新一轮失败摘要。
     const eventsForSummary = t.events || [];
     const last = !active(t) && eventsForSummary.findLast((e) => e.kind === 'message' ||
@@ -2012,7 +2046,12 @@
     streaming = false;
     pruneThumbnails();
     paintWork(t);
-    if (!opening && old !== c.scrollTop) c.scrollTop = old;
+    if (!opening && old !== c.scrollTop) {
+      c.scrollTop = old;
+      // 乱序快照可能暂时只剩骨架，浏览器会把位置压到 0。若同帧又恢复正文，
+      // 延迟到达的 scroll 不代表用户向上滚动，须以实际能恢复的位置为准。
+      lastTop = c.scrollTop;
+    }
     syncBottom();
   }
 

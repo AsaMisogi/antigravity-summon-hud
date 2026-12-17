@@ -7,7 +7,7 @@
 </p>
 
 <p>
-  <img alt="Version 2.5.0" src="docs/badges/version.svg">
+  <img alt="Version 2.5.1" src="docs/badges/version.svg">
   <a href="LICENSE"><img alt="License MIT" src="docs/badges/license.svg"></a>
   <img alt="Node.js &gt;=22.13" src="docs/badges/node.svg">
   <img alt="Antigravity Plugin" src="docs/badges/platform.svg">
@@ -43,7 +43,7 @@ Dispatch analysis, coding, refactoring, and verification tasks straight from you
 
    > **Note**: Prebuilt host dependencies (`host/dist/`) are bundled in the repo — **no `npm install` needed**. You can also download a GitHub Release / source ZIP, extract it, and run `npm run install:local` from the extracted root.
    >
-   > **Upgrading**: From **v2.1.2 / v2.2.0 / v2.3.x / v2.4.0**, you can upgrade directly to **v2.5.0** with one click under **Settings → Collab & About → Version & Updates**. The incremental update keeps your task history, settings, and shared notes. On **v2.1.1 or earlier**, wait for active tasks to finish, quit Antigravity, and run `npm run install:local` from the latest source.
+   > **Upgrading**: From **v2.1.2 / v2.2.0 / v2.3.x / v2.4.0 / v2.5.0**, you can upgrade directly to **v2.5.1** with one click under **Settings → Collab & About → Version & Updates**. The incremental update keeps your task history, settings, and shared notes. On **v2.1.1 or earlier**, wait for active tasks to finish, quit Antigravity, and run `npm run install:local` from the latest source.
 
 2. Reopen Antigravity and open **+ → Plugins → agy召唤符** from the right side of any conversation (or simply say *"Open Summon HUD"* and click the returned sidecar link).
 
@@ -91,7 +91,7 @@ Uninstalling removes only the plugin runtime entrypoints and **preserves** all t
 
 ---
 
-## What's New in v2.5.0
+## What's New in v2.5.1 / v2.5.0
 
 - **Decoupled `workMode` & workspace peer awareness**: Declare `workMode: "read"` for analysis, audits, and reviews so read tasks never take write locks (even on Store Codex builds without OS read-only sandboxes). Reads run freely alongside writes; only overlapping write scopes queue. Active same-directory peers are injected into execution context and queryable via `summon_workspace_status`.
 - **Automatic Markdown reports for long analyses**: When read/analysis output is lengthy, Codex can save structured reports via `summon_save_report` under a managed directory (keeping your Git working tree clean) and return a concise summary with file paths. Short answers still reply directly in chat.
@@ -100,7 +100,8 @@ Uninstalling removes only the plugin runtime entrypoints and **preserves** all t
 - **Paste, drag & upload images and attachments**: Live guidance, follow-ups, free-text replies, and manual dispatches all support `Ctrl+V` screenshot paste, drag-and-drop, and multi-file upload (up to 20 MiB/file, image-only or mixed). Images use native `localImage` input; other files pass managed path references.
 - **Refined reading, header & live-feedback UX**:
   - Open tasks at the **latest messages (bottom)** by default (configurable in Settings), paired bottom-right **Top / Latest** jump buttons, and a live breadcrumb status pill when scrolled down;
-  - Task list shows **reasoning effort, speed, and context usage meters** with per-item visibility toggles in Settings;
+  - Task list and detail views show context usage with crisp **SVG circular rings** and compact token counts (with 3-tier warning colors, never confused with task completion), sticky breadcrumb pills show status, model, reasoning effort, and compact tokens, and list badges can be toggled per item in Settings;
+  - Seamless nested wheel scrolling across collapsed prompts, Markdown tables, and code blocks, plus a subtle left timeline rail hover cue for reliable full-page scrolling;
   - Cleaner 3-layer detail header with always-visible context usage, collapsible scope/dependency/reference/report summary pill, and explicit blocker task names;
   - Scrollable max-height Codex replies plus **Expand fully / Restore height** for both coordinator prompts and Codex replies; **Next turn** selectors now display actual current values directly;
   - Live working indicator row at the timeline tail, subtle pulsing icon on the active node, and smooth fade-in transitions for newly streamed Markdown output (respecting `prefers-reduced-motion`).

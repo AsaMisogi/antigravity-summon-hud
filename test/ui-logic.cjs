@@ -363,6 +363,11 @@ test('面板新增词条：三语的插值参数、设置和静态无障碍文�
   for (const [locale, dict] of Object.entries(i18n.messages)) {
     for (const [, key] of html.matchAll(/data-i18n(?:-[a-z]+)?="([^"]+)"/g))
       assert.ok(dict[key], locale + ': ' + key);
+    // 动态轨道和用量提示没有 data-i18n 标记，无上限时也不应留下分母或百分比。
+    assert.ok(dict['nav.scrollRail']?.trim(), locale + ': nav.scrollRail');
+    assert.deepEqual(params(dict['stage.used']), ['used']);
+    assert.deepEqual(params(dict['stage.contextUsage']), ['limit', 'used']);
+    assert.doesNotMatch(dict['stage.used'] + dict['stage.contextUsage'], /[%％]/);
     for (const [key, value] of Object.entries(i18n.messages['zh-CN'])) {
       if (/^(media|file|scope|report|work|nav|iface|composer|stage)\./.test(key)) {
         assert.ok(dict[key], locale + ': ' + key);

@@ -2265,11 +2265,11 @@ test('v2.5 阅读、协作、媒体和附件', { ...browserOptions, timeout: 900
     assert(gaps.stacked);
     return gaps;
   };
-  const shot = async name => {
+  const shot = async (name, version = 'v250') => {
     const overflow = await page.evaluate(() => [...document.querySelectorAll(
-      'html,.crumb,#task-actions,.task-row,.task-footer,#stage,#content,.identity,.detail-head,.event-body,#composer,.next-turn,.next-turn .select-value,#lightbox,.draft-file'
+      'html,.crumb,#crumb-status,#task-actions,.task-row,.task-footer,#stage,#content,.identity,.detail-head,.usage,.timeline-track,.timeline-rail,.event-body,#composer,.next-turn,.next-turn .select-value,#lightbox,.draft-file'
     )].filter(n => n.clientWidth && n.scrollWidth > n.clientWidth + 1).map(n => n.id || n.className || n.tagName));
-    await page.screenshot({ path:path.join(captureDir(),'v250-' + name + '.png'), animations:'disabled' });
+    await page.screenshot({ path:path.join(captureDir(),version + '-' + name + '.png'), animations:'disabled' });
     assert.deepEqual(overflow, [], name);
   };
   await page.goto(base);
@@ -2278,7 +2278,19 @@ test('v2.5 阅读、协作、媒体和附件', { ...browserOptions, timeout: 900
     assert.equal(await $('.stream-in').count(), 0);
     assert.equal(await $('#top').isVisible(), true);
     assert.equal(await $('#bottom').isVisible(), false);
-    assert.match(await $('#crumb-status').innerText(), /42%/);
+    const crumb = $('#crumb-status');
+    assert.doesNotMatch(await crumb.innerText(), /[%％]/);
+    assert.match(await crumb.innerText(), /进行中.*GPT-6\.3-Astra.*高.*108k\/258k/s);
+    assert.equal(await $('.usage progress').count(), 0);
+    const taskUsage = row('a').locator('.task-usage');
+    assert.equal(await taskUsage.innerText(), '108k');
+    assert.match(await taskUsage.getAttribute('aria-label'), /上下文窗口占用 108,360 \/ 258,000 tokens/);
+    for (const usage of [taskUsage, $('.detail-usage'), $('.crumb-usage')]) {
+      const ring = usage.locator('svg.usage-ring');
+      assert.equal(await ring.locator('circle').count(), 2);
+      assert.equal(await ring.locator('.usage-arc').getAttribute('stroke-dasharray'), '42 100');
+      assert(await ring.evaluate(n => n.clientWidth >= 14 && n.clientWidth <= 16 && n.clientHeight === n.clientWidth));
+    }
     assert.match(await $('#work-status').innerText(), /生成回复/);
     assert.equal(await $('.glyph.working').count(), 1);
     assert.equal(await $('.glyph.working').evaluate(n => getComputedStyle(n).animationName), 'hud-breathe');
@@ -2292,6 +2304,7 @@ test('v2.5 阅读、协作、媒体和附件', { ...browserOptions, timeout: 900
     await $('#crumb-status').click();
     await $('#top').waitFor({ state:'hidden' });
     assert.equal(await $('#content').evaluate(n => n.scrollTop), 0);
+    assert.match(await $('.detail-usage').innerText(), /上下文.*108k \/ 258k.*42%/s);
     await push(() => { fixture.tasks[0].events.at(-1).text += '增量'; tick(); });
     await $('#bottom[data-unread]').waitFor();
     await $('#content').evaluate(n => { n.scrollTop = 80; });
@@ -2303,6 +2316,12 @@ test('v2.5 阅读、协作、媒体和附件', { ...browserOptions, timeout: 900
     await $('#bottom').click();
     await end();
     assert.equal(await $('#bottom').getAttribute('data-unread'), null);
+    // 在内层读到一半再往上滚，外层仍应追随下一条实时消息。
+    await $('.reply-scroll').hover();
+    await page.mouse.wheel(0, 260);
+    await page.waitForFunction(() => document.querySelector('.reply-scroll').scrollTop > 200);
+    await page.mouse.wheel(0, -140);
+    await page.waitForFunction(() => document.querySelector('.reply-scroll').scrollTop < 180);
     await push(() => { fixture.tasks[0].events.push({id:'new',kind:'progress',text:'补充结果'}); tick(); });
     await end();
     await $('#content').hover({ position:{x:14,y:200} });
@@ -2318,6 +2337,9 @@ test('v2.5 阅读、协作、媒体和附件', { ...browserOptions, timeout: 900
     await push(() => { tick('c'); tick('b'); });
     await $('#event-empty').waitFor();
     await push(() => { window.delay = false; tick('a'); });
+    await end();
+    // 已经吸底后，在一帧内先收到别的任务摘要再恢复详情，布局收缩不能中断追随。
+    await push(() => { tick('b'); tick('a'); });
     await end();
     assert.equal(await $('.stream-in').count(), 0);
   });
@@ -2344,7 +2366,7 @@ test('v2.5 阅读、协作、媒体和附件', { ...browserOptions, timeout: 900
     assert(await $('.previous').isVisible());
     assert(await $('#top').isHidden() && await $('#bottom').isHidden());
     await push(() => { fixture.tasks[2].context.limit = null; tick(); });
-    assert.equal(await $('.detail-usage progress').count(), 0);
+    assert.equal(await $('.detail-usage svg, .crumb-usage svg, .task-row[data-key="c"] .task-usage svg').count(), 0);
     assert.match(await $('.detail-usage').innerText(), /9k/);
     await row('a').click();
     await $('#bottom').waitFor();
@@ -2644,6 +2666,176 @@ test('v2.5 阅读、协作、媒体和附件', { ...browserOptions, timeout: 900
       document.querySelector('.section-title').getBoundingClientRect().top)/innerHeight);
     t.diagnostic('365×780 完成任务（含轮次、上下文和证据）时间线高度：'+(100*ratio).toFixed(1)+'%');
     assert(ratio > .55);
+  });
+  await t.test('v2.5.1 真实滚轮：无内滚的答复、宽表、代码和气泡边界', async () => {
+    await page.setViewportSize({width:1120,height:800});
+    await row('b').click();
+    await push(() => {
+      // 同一张宽表分别走反重力答复和 Codex 回复的 Markdown 渲染路径。
+      const table = [
+        '| 编号 | 检查项 | 320px 窄侧栏 | 365px 标准侧栏 | 780px 分栏视图 | 1120px 宽屏视图 | 检查结果 |',
+        '| --- | --- | --- | --- | --- | --- | --- |',
+        ...Array.from({length:24}, (_, i) =>
+          '| ' + (i+1) + ' | ' + ['任务列表','上下文窗口','会话顶栏','执行时间线'][i%4] +
+          ' | 返回键可用 | 操作按钮可见 | 目录与详情并排 | 模型与推理强度可见 | 通过 |'),
+      ].join('\n');
+      const code = '~~~js\nconst widths = [320, 365, 780, 1120];\n~~~';
+      Object.assign(fixture.tasks[1], {
+        actualModel:'astra', model:'mini', context:{used:108360,limit:120000,turnNumber:2},
+        events:[
+          {id:'host',kind:'user',title:'反重力答复',text:'请按下表逐项核对布局和滚动。\n\n' + table},
+          {id:'note',kind:'user',title:'继续任务',text:'也请检查深色与浅色主题。'},
+          {id:'answer',kind:'message',text:'已核对以下四个窗口宽度：\n\n' + code + '\n\n' + table},
+          ...Array.from({length:12}, (_, i) => ({id:'tail'+i,kind:'progress',text:'已核对第 ' + (i+1) + ' 组布局。'})),
+        ],
+      });
+      tick();
+    });
+    const preview = $('.kind-user').first(), prompt = preview.locator('.prompt-scroll');
+    const reply = $('.reply-scroll'), content = $('#content');
+    const top = node => node.evaluate(n => n.scrollTop);
+    // 先完成定位再取基线，防止 Playwright 自动滚入视口被误算为滚轮位移。
+    const center = async target => {
+      const box = await target.boundingBox();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      assert(await target.evaluate(n => n.matches(':hover')), '鼠标必须命中 ' + target);
+    };
+    const moved = (selector, before) => page.waitForFunction(([sel,y]) =>
+      document.querySelector(sel).scrollTop > y + 120, [selector,before]);
+    await preview.locator('.foldable:not(.reading) .prompt-scroll').waitFor();
+    assert.equal(await preview.locator('strong').first().innerText(),'任务说明 · 反重力答复');
+    assert.equal(await prompt.evaluate(n => getComputedStyle(n).overflowY), 'hidden');
+    await shot('context-detail', 'v251');
+    await center(prompt);
+    let outer = await top(content);
+    await page.mouse.wheel(0, 320);
+    await moved('#content', outer);
+    assert.equal(await top(prompt), 0);
+
+    await $('#top').click();
+    const short = $('.kind-user').last().locator('.prompt-scroll');
+    assert(await short.evaluate(n => n.scrollHeight <= n.clientHeight));
+    await center(short);
+    outer = await top(content);
+    await page.mouse.wheel(0, 320);
+    await moved('#content', outer);
+
+    await $('#top').click();
+    await preview.locator('.prompt-toggle').click();
+    await preview.locator('.inner-scroll').waitFor();
+    for (const field of [prompt, reply]) {
+      const table = field.locator('.table-scroll');
+      assert(await table.evaluate(n => n.scrollWidth > n.clientWidth && n.scrollHeight === n.clientHeight),
+        '测试表格必须仅横向溢出');
+      await field.evaluate(n => n.scrollIntoView({block:'center'}));
+      await center(table.locator('td').first());
+      outer = await top(content);
+      const before = await top(field);
+      await page.mouse.wheel(0, 260);
+      await moved(field === reply ? '.reply-scroll' : '.prompt-scroll', before);
+      assert.equal(await top(content), outer, '有内滚余量时只滚动气泡');
+    }
+    // 用滚轮到达原生边界，避免直接赋 scrollHeight 与合成器取整相差 1px。
+    // 再从末行单元格向下滚必须交还整页，不能只在表格外成功。
+    await page.mouse.wheel(0, 800);
+    await page.waitForFunction(() => {
+      const n = document.querySelector('.reply-scroll');
+      return n.scrollHeight - n.clientHeight - n.scrollTop < 2;
+    });
+    await center(reply.locator('tbody tr:last-child td:first-child'));
+    outer = await top(content);
+    await page.mouse.wheel(0, 260);
+    await moved('#content', outer);
+    assert(await reply.evaluate(n => n.scrollHeight - n.clientHeight - n.scrollTop < 2));
+
+    await reply.evaluate(n => { n.scrollTop = 0; n.scrollIntoView({block:'center'}); });
+    await center(reply.locator('.code-block pre'));
+    outer = await top(content);
+    await page.mouse.wheel(0, 260);
+    await moved('.reply-scroll', 0);
+    assert.equal(await top(content), outer);
+  });
+  await t.test('v2.5.1 吸顶用量、长模型名和时间线整页滚动轨道', async () => {
+    const rail = $('.timeline-rail'), crumb = $('#crumb-status');
+    for (const [width,locale,theme,status,effort] of [
+      [320,'en','light','Completed','Medium'], [365,'zh-CN','dark','已完成','中'],
+      [780,'ja','light','完了','中'], [1120,'zh-CN','dark','已完成','中'],
+    ]) {
+      await page.setViewportSize({width,height:780});
+      await page.emulateMedia({colorScheme:theme});
+      await page.evaluate(lang => { fixture.uiPrefs.locale = lang; tick(); }, locale);
+      await $('.reply-scroll.inner-scroll').waitFor();
+      await $('.reply-scroll').evaluate(n => {
+        n.scrollTop = 0;
+        n.scrollIntoView({block:'center'});
+      });
+      await crumb.waitFor();
+      const label = await crumb.getAttribute('aria-label');
+      assert.equal(await crumb.getAttribute('title'), label);
+      for (const part of [status,'GPT-6.3-Astra',effort,'108,360 / 120,000']) assert(label.includes(part), label);
+      assert.doesNotMatch(await crumb.innerText(), /[%％]/);
+      assert.equal(await $('.crumb-state').innerText(), status);
+      assert.equal(await $('.crumb-usage .tokens').innerText(),width < 390 ? '108k' : '108k/120k');
+      assert.equal(await $('.crumb-usage').getAttribute('data-level'), 'high');
+      assert(await $('.crumb-usage svg').isVisible());
+      if (width >= 365) assert.equal(await $('.crumb-effort:visible').innerText(),effort);
+      assert.equal(await $('#back').isVisible(), width < 780);
+      assert.equal(await $('#task-actions button:visible').count(), 3);
+      const channel = await rail.boundingBox(), answer = await $('.reply-scroll').boundingBox();
+      assert(channel.width >= 30 && channel.width <= 36);
+      assert(await rail.evaluate(n => n.title === summonI18n.t('nav.scrollRail') &&
+        [...document.querySelectorAll('#timeline > .event > .event-body')].every(body =>
+          body.getBoundingClientRect().left >= n.getBoundingClientRect().right)));
+      const line = () => $('.kind-message').evaluate(n => getComputedStyle(n,'::before').backgroundColor);
+      await page.mouse.move(answer.x + 20, answer.y + 30);
+      const idle = await line();
+      await page.mouse.move(channel.x + 12, answer.y + answer.height / 2);
+      assert(await rail.evaluate(n => n.matches(':hover') && getComputedStyle(n).backgroundColor !== 'rgba(0, 0, 0, 0)' &&
+        getComputedStyle(n).transitionDuration === '0s'), '减少动态效果时轨道仍有静态提示');
+      assert.notEqual(await line(), idle);
+      await shot('rail-' + width + '-' + locale + '-' + theme, 'v251');
+      const y = await $('#content').evaluate(n => n.scrollTop);
+      await page.mouse.wheel(0, 320);
+      await page.waitForFunction(top => document.getElementById('content').scrollTop > top + 160, y);
+      assert.equal(await $('.reply-scroll').evaluate(n => n.scrollTop), 0);
+
+      // 超长实际模型不能把左右按钮推走，精确名称仍要可查。
+      const long = 'GPT-6.3-Astra-' + 'LongModelName'.repeat(8);
+      await page.evaluate(id => { fixture.tasks[1].actualModel = id; tick(); }, long);
+      assert((await crumb.getAttribute('title')).includes(long));
+      assert(await $('.crumb-model').evaluate(n => n.clientWidth > 0 && n.scrollWidth > n.clientWidth &&
+        getComputedStyle(n).textOverflow === 'ellipsis'));
+      assert(await $('.crumb').evaluate(n => {
+        const rect = n.getBoundingClientRect();
+        const buttons = [...n.querySelectorAll('button')].filter(b => b.checkVisibility());
+        return n.scrollWidth <= n.clientWidth + 1 && buttons.every(b => {
+          const r = b.getBoundingClientRect();
+          return r.width > 0 && r.left >= rect.left && r.right <= rect.right + 1 && b.scrollWidth <= b.clientWidth + 1;
+        });
+      }), width + 'px 吸顶按钮必须都在可见范围');
+      await push(() => { fixture.tasks[1].actualModel = 'astra'; tick(); });
+    }
+    await push(() => { fixture.tasks[1].context.limit = null; tick(); });
+    assert.equal(await $('.crumb-usage').innerText(), '108k');
+    assert.equal(await $('.crumb-usage svg').count(), 0);
+    assert.match(await crumb.getAttribute('title'), /上下文窗口已用 108,360 tokens/);
+    await push(() => { fixture.tasks[1].context = null; tick(); });
+    assert.doesNotMatch(await crumb.textContent(), /108k/);
+    assert.doesNotMatch(await crumb.getAttribute('aria-label'), /108,360/);
+
+    // 详情区刚过 390px 时，英文的长状态和持久模式在大字号下仍须给模型留出空间。
+    await page.setViewportSize({width:415,height:780});
+    await push(() => {
+      Object.assign(fixture.uiPrefs, {locale:'en',fontScale:'lg'});
+      Object.assign(fixture.tasks[1], {status:'queued',waitingReason:'dependency_review',actualEffort:'persistent',
+        context:{used:108360,limit:258000,turnNumber:2}});
+      tick();
+    });
+    await crumb.waitFor();
+    assert.match(await crumb.getAttribute('title'), /Awaiting review.*GPT-6\.3-Astra.*Persistent.*108,360 \/ 258,000/);
+    assert(await $('.crumb-model').evaluate(n => n.clientWidth >= 32));
+    assert.equal(await $('.crumb-usage .tokens').innerText(), '108k');
+    assert(await crumb.evaluate(n => n.scrollWidth <= n.clientWidth + 1));
   });
   assert.deepEqual(errors,[]);
 });

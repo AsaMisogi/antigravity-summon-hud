@@ -76,6 +76,13 @@
         </symbol>
       </defs>
     </svg>
+    <!-- 圆周归一到 100，弧长直接取占用百分数；圆的起点从 3 点转到 12 点。 -->
+    <template id="usage-ring">
+      <svg class="usage-ring" viewBox="0 0 16 16" fill="none" stroke-width="2" aria-hidden="true">
+        <circle cx="8" cy="8" r="6.5" />
+        <circle class="usage-arc" cx="8" cy="8" r="6.5" pathLength="100" stroke-linecap="round" transform="rotate(-90 8 8)" />
+      </svg>
+    </template>
     <template id="first-use-art"
       ><svg class="diagram" viewBox="0 0 133 58" aria-hidden="true">
         <path fill="none" d="M29 29h20c11 0 11-15 20-15h21M49 29c11 0 11 15 20 15h36" />
@@ -168,7 +175,14 @@
         <main id="stage">
           <nav class="crumb">
             <button id="back" aria-label="返回会话目录" data-i18n-aria="stage.backAria"><span data-i18n="stage.back">返回目录</span></button><span id="crumb-text"></span>
-            <button id="crumb-status" hidden data-i18n-title="nav.top"></button>
+            <button id="crumb-status" hidden>
+              <span class="crumb-state"></span>
+              <span class="crumb-runtime">
+                <span class="crumb-model"></span>
+                <span class="crumb-effort"></span>
+              </span>
+              <span class="usage crumb-usage"></span>
+            </button>
             <div id="task-actions"></div>
           </nav>
           <div id="content" tabindex="-1"></div>

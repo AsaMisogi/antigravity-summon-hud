@@ -757,20 +757,16 @@ details[open] > summary > .chevron {
 }
 .usage[data-level=warn] { --hud-level: var(--hud-warn); }
 .usage[data-level=high] { --hud-level: var(--hud-bad); }
-.usage b { color: var(--hud-level); font-weight: 600; }
-.usage progress {
-  appearance: none;
-  height: 4px;
-  width: 38px;
-  border-radius: 4px;
-  overflow: hidden;
+.usage b, .task-usage .tokens { color: var(--hud-level); font-weight: 600; }
+.usage-ring {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  stroke: var(--hud-meter-track);
 }
-.usage progress::-webkit-progress-bar { background: var(--hud-meter-track); }
-.usage progress::-webkit-progress-value { background: var(--hud-level); border-radius: 4px; }
-.usage progress::-moz-progress-bar { background: var(--hud-level); }
-.task-usage { flex: none; gap: 7px; }
+.usage-arc { stroke: var(--hud-level); }
+.task-usage, .crumb-usage { flex: none; gap: 4px; }
 .detail-usage { grid-column: 1/-1; flex-wrap: wrap; font-size: .85rem; gap: 3px 8px; }
-.detail-usage progress { flex: 1; min-width: 32px; max-width: 180px; height: 5px; }
 .detail-usage .tokens { color: var(--hud-text-secondary); }
 .previous { color: var(--hud-text-muted); font-size: .8rem; }
 
@@ -1066,6 +1062,19 @@ details[open] > summary > .chevron {
 .section-title {
   margin: 14px 2px 10px;
 }
+/* 热区只覆盖原有的左边距、图标列和列间距。它本身不滚动，滚轮直接落到 #content。 */
+.timeline-track {
+  --hud-event-gap: 9px;
+  position: relative;
+}
+.timeline-rail {
+  position: absolute;
+  z-index: 1;
+  inset: 0 auto 0 0;
+  width: calc(1px + 24px + var(--hud-event-gap));
+  border-radius: 12px;
+  transition: background-color 140ms;
+}
 .timeline {
   list-style: none;
   padding: 0;
@@ -1073,18 +1082,26 @@ details[open] > summary > .chevron {
 .event {
   display: grid;
   grid-template-columns: 24px minmax(0, 1fr);
-  gap: 9px;
+  gap: var(--hud-event-gap);
   position: relative;
   padding: 0 1px 16px;
 }
-.event:not(:last-child):before {
+.timeline > .event::before {
   content: '';
   position: absolute;
   left: 12px;
   top: 26px;
   bottom: 2px;
   width: 1px;
-  background: var(--hud-line);
+  transition: background-color 140ms;
+}
+.timeline > .event:not(:last-child)::before { background: var(--hud-line); }
+/* 末条消息可能比整个视口还长。悬停时让引导线也延伸到末条，移开即恢复留白。 */
+@media (hover: hover) {
+  .timeline-rail:hover { background-color: color-mix(in srgb, var(--hud-accent) 6%, transparent); }
+  .timeline-rail:hover + .timeline > .event::before {
+    background-color: color-mix(in srgb, var(--hud-accent-text) 36%, var(--hud-line));
+  }
 }
 .glyph {
   display: grid;
@@ -1182,9 +1199,7 @@ details[open] > summary > .chevron {
 }
 .tool-block .raw {
   margin: 3px 0 0;
-  overflow: auto;
   white-space: pre;
-  overscroll-behavior: contain;
 }
 .tool-block .command-text {
   max-height: 130px;
@@ -1196,7 +1211,7 @@ details[open] > summary > .chevron {
   content: attr(data-empty);
   color: var(--hud-text-muted);
 }
-/* 任务说明像一张便签：预览留三行；展开后只滚动气泡内部，正文和复制使用同一份原文。 */
+/* 任务说明像一张便签：预览留三行；展开后优先滚动气泡内部，正文和复制使用同一份原文。 */
 .kind-user .event-body {
   background: color-mix(in srgb, var(--hud-accent) 6%, var(--hud-panel));
   border-radius: 4px 12px 12px 12px;
@@ -1217,7 +1232,6 @@ details[open] > summary > .chevron {
 .prompt-scroll {
   margin-top: 5px;
   line-height: 1.6;
-  overscroll-behavior: contain;
 }
 .prompt-text {
   display: flow-root;
@@ -1229,6 +1243,7 @@ details[open] > summary > .chevron {
   mask-image: linear-gradient(to bottom, #000 58%, transparent 100%);
   transition: max-height 180ms var(--hud-ease-modern);
 }
+.foldable:not(.reading) .prompt-scroll { overscroll-behavior: auto; }
 .foldable.reading .prompt-scroll {
   max-height: 260px;
   overflow-y: auto;
@@ -1258,7 +1273,11 @@ details[open] > summary > .chevron {
 .full-toggle[aria-expanded='true'] .ico { transform: rotate(180deg); }
 .full-toggle:is(:hover, :focus-visible) { background: var(--hud-selected-bg); }
 .reply-scroll { margin-top: 5px; max-height: clamp(240px, 46vh, 420px); overflow-y: auto; }
-.inner-scroll, .prose pre, .table-scroll { overscroll-behavior: contain; }
+/* 横向留在本块，纵向交给原生滚动链。即使没有纵向滚动条，contain 也会阻断父级。 */
+.prompt-scroll, .reply-scroll, .inner-scroll, .raw, .code-block pre, .table-scroll {
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
+}
 .reply-scroll .prose { margin-top: 0; }
 .reply-scroll.more-below { mask-image: linear-gradient(#000 calc(100% - 32px), transparent); }
 .event-body.full :is(.reply-scroll,.prompt-scroll) { max-height: none; overflow: visible; mask-image: none; }
@@ -1401,14 +1420,9 @@ details[open] > summary > .chevron {
   border-radius: 8px;
 }
 .raw,
-.code-block pre,
-.table-scroll {
+.code-block pre {
   overflow: auto;
   max-width: 100%;
-  overscroll-behavior: contain;
-}
-.raw,
-.code-block pre {
   padding: 0.75em;
   font: calc(var(--hud-fs) * 0.9)/1.55 ui-monospace, Consolas, monospace;
 }
@@ -1440,7 +1454,13 @@ details[open] > summary > .chevron {
   white-space: pre;
 }
 .code-block pre code { font: inherit; }
-.table-scroll { border: 1px solid var(--hud-line); border-radius: 8px; }
+.table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: visible;
+  border: 1px solid var(--hud-line);
+  border-radius: 8px;
+}
 .prose :is(pre, .table-scroll, a):focus-visible {
   outline: 2px solid var(--hud-focus-ring);
   outline-offset: -2px;
@@ -1525,8 +1545,14 @@ details[open] > summary > .chevron {
   background: var(--hud-accent);
   outline: 2px solid var(--hud-panel);
 }
+/* 吸顶时会话标题先让位，再省略模型名；返回键、操作键和用量各保留自己的宽度。 */
+.crumb:has(#crumb-status:not([hidden])) #crumb-text { flex: 1 1 0; }
+.crumb:has(#crumb-status:not([hidden])) #task-actions { flex: none; }
 .crumb #crumb-status {
-  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 1 auto;
   padding: 5px 8px;
   border-radius: 24px;
   background: var(--hud-selected-bg);
@@ -1534,11 +1560,41 @@ details[open] > summary > .chevron {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
+.crumb-state, .crumb-model, .crumb-effort {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.crumb-state { flex: none; max-width: 9em; }
+/* 模型和强度只分配状态、用量之外的空间。长译名遇到大字号时不能挤走模型。 */
+.crumb-runtime { display: flex; gap: inherit; }
+.crumb-effort { flex: none; max-width: 7em; }
+.crumb-model { max-width: 16em; }
+.crumb-runtime > span::before, .crumb-usage::before {
+  content: '·';
+  color: var(--hud-text-muted);
+  margin-right: 5px;
+}
+.crumb-usage { color: var(--hud-text-secondary); }
+.crumb-usage::before { margin-right: 1px; }
 #stage { container-type: inline-size; }
-@container (max-width: 510px) {
+/* 分栏后看详情区的实际可用宽度，而非窗口宽度。窄栏的完整读数仍可悬停或读屏。 */
+@container (max-width: max(640px, 44rem)) {
+  .crumb:has(#crumb-status:not([hidden])) #crumb-text,
   .crumb:has(#crumb-status:not([hidden])) #back span { display: none; }
   .crumb:has(#crumb-status:not([hidden])) #task-actions button { font-size: 0; padding: 6px; }
   .crumb:has(#crumb-status:not([hidden])) #task-actions button .ico { display: block; }
+}
+@container (max-width: max(390px, 28rem)) {
+  .crumb #crumb-status { gap: 4px; padding-inline: 6px; }
+  .crumb-usage .token-limit { display: none; }
+  .crumb-effort:lang(en) { display: none; }
+}
+@container (max-width: 24rem) {
+  .crumb-effort { display: none; }
+}
+@container (max-width: 510px) {
+  .crumb-state { max-width: 44%; }
+  .crumb-effort { max-width: 45%; }
   .identity h1 { font-size: 1.05rem; }
   .detail-model { row-gap: 3px; }
 }
@@ -2201,7 +2257,6 @@ dialog::backdrop {
 .step-stat { flex: none; white-space: nowrap; color: var(--hud-text-muted); }
 .step-events { padding: 5px 3px 0 6px; list-style: none; }
 .step-events .event { padding-bottom: 6px; }
-.step-events .event:before { display: none; }
 .timeline-pager { padding-left: 33px; }
 #elapsed, [data-task-clock] .status-tag, [data-event-clock] time { font-variant-numeric: tabular-nums; }
 .meta { flex-wrap: wrap; }
@@ -2496,9 +2551,7 @@ dialog::backdrop {
   .result-preview { padding-top: 4px; line-height: 1.5; }
   .section-title { margin-block: 10px 8px; }
   #composer:not(:empty) { padding: 6px; }
-  .event {
-    gap: 6px;
-  }
+  .timeline-track { --hud-event-gap: 6px; }
 }
 @media (max-width: 400px) {
   .topbar { padding-inline: 8px; gap: 4px; height: 44px; }
